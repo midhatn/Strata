@@ -1714,6 +1714,14 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         std::deque<Act*> pipe_wait;
         bool pipe_slot_used[8] = {};
         const int pipe_min = std::getenv("DS4_PIPE_MIN") ? std::max(2, std::atoi(std::getenv("DS4_PIPE_MIN"))) : 8;
+        const bool pipe_pf_on = std::getenv("DS4_PIPE_PREFILL") == nullptr || std::atoi(std::getenv("DS4_PIPE_PREFILL")) != 0;
+        const int pipe_pf_vmax = std::max(1, m.verify_max());
+        const int pipe_pf_bs = std::getenv("DS4_PIPE_FEED_BS")
+                                   ? std::clamp(std::atoi(std::getenv("DS4_PIPE_FEED_BS")), 1, pipe_pf_vmax)
+                                   : pipe_pf_vmax;
+        const size_t pipe_pf_max = std::getenv("DS4_PIPE_FEED_MAX")
+                                       ? (size_t) std::max(1, std::atoi(std::getenv("DS4_PIPE_FEED_MAX")))
+                                       : (size_t) (pipe_pf_vmax >= 64 ? 1024 : 256);
         const auto pipe_put = [&](std::vector<Act*> grp) -> bool {
             int sl = -1;
             const int nsl = std::min(8, m.pipe_slots());
@@ -2269,11 +2277,13 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             a->seq = best;
             a->reading = true;
-            static const bool pipe_pf_admit = std::getenv("DS4_PIPE_PREFILL") == nullptr || std::atoi(std::getenv("DS4_PIPE_PREFILL")) != 0;
+            while (a->P.next_cut < a->P.cuts.size() && (size_t) a->P.cuts[a->P.next_cut].pos <= a->P.done) ++a->P.next_cut;
             const bool no_pen_admit = r.pen_n == 0 || (r.pen_repeat == 1.0f && r.pen_freq == 0.0f && r.pen_present == 0.0f);
-            const bool defer_pipe_pf = pipe_pf_admit && m.pipe_ready() && a->P.pics.empty() && a->P.next_cut >= a->P.cuts.size() &&
-                                       no_pen_admit && r.ids.size() > a->P.done && (r.ids.size() - a->P.done <= 256);
-            if ((!read_pieces && !defer_pipe_pf) || !a->P.pics.empty()) {   // (pictures: the prompt whole now)
+            const bool defer_pipe_pf = pipe_pf_on && m.pipe_ready() && a->P.pics.empty() &&
+                                       no_pen_admit && r.ids.size() > a->P.done && (r.ids.size() - a->P.done <= pipe_pf_max);
+            // Never run synchronous read_turn() inside admit() (kLine priority) while other prompts/answers are active,
+            // preventing long/marked prompts from starving queued short prompts in read_line (BUG-29).
+            if ((!read_pieces && !defer_pipe_pf && read_line.empty() && acts.empty()) || !a->P.pics.empty()) {   // (pictures: the prompt whole now)
                 read_turn(*a, r.ids.size(), false);
                 if (a->ended) {
                     in.forget(rid);
@@ -2345,26 +2355,33 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // until a line comes (a request: the run ends at the next chunk all stages reach, and pieces again)
         const auto read_turn_next = [&](bool answering) {
             pipe_drain();
-            static const bool pipe_pf_on = std::getenv("DS4_PIPE_PREFILL") == nullptr || std::atoi(std::getenv("DS4_PIPE_PREFILL")) != 0;
-            static const int pipe_pf_bs = std::getenv("DS4_PIPE_FEED_BS") ? std::clamp(std::atoi(std::getenv("DS4_PIPE_FEED_BS")), 1, 64) : 16;
             if (pipe_pf_on && m.pipe_ready() && read_line.size() >= 2) {
                 std::deque<Act*> elig;
                 std::deque<Act*> rest;
                 while (!read_line.empty()) {
                     Act* x = read_line.front();
                     read_line.pop_front();
+                    while (x->P.next_cut < x->P.cuts.size() && (size_t) x->P.cuts[x->P.next_cut].pos <= x->P.done)
+                        ++x->P.next_cut;
                     const bool no_pen = x->r.pen_n == 0 || (x->r.pen_repeat == 1.0f && x->r.pen_freq == 0.0f && x->r.pen_present == 0.0f);
-                    const bool ok_e = !x->done && x->reading && x->P.pics.empty() && x->P.next_cut >= x->P.cuts.size() && no_pen &&
-                                      (x->r.ids.size() > x->P.done) && (x->r.ids.size() - x->P.done <= 256);
+                    const bool ok_e = !x->done && x->reading && x->P.pics.empty() && no_pen &&
+                                      (x->r.ids.size() > x->P.done) && (x->r.ids.size() - x->P.done <= pipe_pf_max);
                     if (ok_e) elig.push_back(x);
                     else rest.push_back(x);
                 }
                 if (elig.size() >= 2) {
                     const int nsl = std::min(8, m.pipe_slots());
-                    const int wmax = std::min(pipe_pf_bs, std::max(1, m.verify_max()));
-                    struct PfSlot { int slot = 0; Act* act = nullptr; int n = 0; bool last = false; };
+                    const int wmax = std::min(pipe_pf_bs, pipe_pf_vmax);
+                    static bool logged_pf = false;
+                    if (!logged_pf) {
+                        logged_pf = true;
+                        std::fprintf(stderr, "ds4: pipe_feed (DS4_PIPE_PREFILL=1): bs=%d max_rem=%zu slots=%d (interior marks supported)\n",
+                                     wmax, pipe_pf_max, nsl);
+                    }
+                    struct PfSlot { int slot = 0; Act* act = nullptr; int n = 0; bool last = false; bool hit_cut = false; };
                     std::deque<PfSlot> pq;
                     std::vector<Act*> pf_done;
+                    std::vector<Act*> pf_cut;
                     bool used[8] = {};
                     const auto pf_take = [&]() {
                         if (pq.empty()) return;
@@ -2388,38 +2405,68 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                             x->limit = x->r.max_new > 0 ? x->r.max_new : m.max_context() - (long long) x->r.ids.size();
                             x->tok = tok;
                             pf_done.push_back(x);
+                        } else if (ps.hit_cut) {
+                            pf_cut.push_back(x);
                         } else {
-                            elig.push_back(x);
+                            // Keep active multi-chunk prompts at front (distinct seqs in pq) to avoid N-way FIFO TTFT stall (BUG-29).
+                            elig.push_front(x);
                         }
                     };
-                    while (!elig.empty() || !pq.empty()) {
-                        while ((int) pq.size() < nsl && !elig.empty()) {
-                            Act* x = elig.front();
-                            elig.pop_front();
-                            if (in.stopped(x->r.rid)) {
-                                x->finish = "cancel";
-                                x->done = true;
-                                continue;
+                    while (!elig.empty() || !pq.empty() || !pf_cut.empty()) {
+                        while (!elig.empty() || !pq.empty()) {
+                            while ((int) pq.size() < nsl && !elig.empty()) {
+                                Act* x = elig.front();
+                                elig.pop_front();
+                                if (in.stopped(x->r.rid)) {
+                                    x->finish = "cancel";
+                                    x->done = true;
+                                    continue;
+                                }
+                                int sl = -1;
+                                for (int k = 0; k < nsl; ++k) if (!used[k]) { sl = k; break; }
+                                if (sl < 0) { elig.push_front(x); break; }
+                                while (x->P.next_cut < x->P.cuts.size() && (size_t) x->P.cuts[x->P.next_cut].pos <= x->P.done)
+                                    ++x->P.next_cut;
+                                const size_t total = x->r.ids.size();
+                                size_t stop_at = total;
+                                bool has_cut = false;
+                                if (x->P.next_cut < x->P.cuts.size() && (size_t) x->P.cuts[x->P.next_cut].pos + 1 < total) {
+                                    stop_at = (size_t) x->P.cuts[x->P.next_cut].pos;
+                                    has_cut = true;
+                                }
+                                const size_t rem = stop_at - x->P.done;
+                                const int n = (int) std::min<size_t>((size_t) wmax, rem);
+                                const bool hit_cut = has_cut && (x->P.done + (size_t) n == stop_at);
+                                const bool last = !has_cut && (x->P.done + (size_t) n == total);
+                                std::string perr;
+                                const uint64_t ctr = last ? x->counter++ : 0;
+                                if (!m.pipe_feed_submit(sl, x->seq, x->r.ids.data() + x->P.done, n, last,
+                                                        x->r.temperature, x->r.top_p, x->r.top_k, x->r.min_p, x->r.seed, ctr, perr)) {
+                                    std::fprintf(stderr, "ds4: %s\n", perr.c_str());
+                                    x->finish = "cancel";
+                                    x->done = true;
+                                    continue;
+                                }
+                                used[sl] = true;
+                                pq.push_back({sl, x, n, last, hit_cut});
                             }
-                            int sl = -1;
-                            for (int k = 0; k < nsl; ++k) if (!used[k]) { sl = k; break; }
-                            if (sl < 0) { elig.push_front(x); break; }
-                            const size_t rem = x->r.ids.size() - x->P.done;
-                            const int n = (int) std::min<size_t>((size_t) wmax, rem);
-                            const bool last = (x->P.done + (size_t) n == x->r.ids.size());
-                            std::string perr;
-                            const uint64_t ctr = last ? x->counter++ : 0;
-                            if (!m.pipe_feed_submit(sl, x->seq, x->r.ids.data() + x->P.done, n, last,
-                                                    x->r.temperature, x->r.top_p, x->r.top_k, x->r.min_p, x->r.seed, ctr, perr)) {
-                                std::fprintf(stderr, "ds4: %s\n", perr.c_str());
-                                x->finish = "cancel";
-                                x->done = true;
-                                continue;
-                            }
-                            used[sl] = true;
-                            pq.push_back({sl, x, n, last});
+                            if (!pq.empty()) pf_take();
                         }
-                        if (!pq.empty()) pf_take();
+                        // pq is empty -> pipe_live_n == 0 (unparked): safe to bind() & snapshot interior marks before continuing.
+                        if (!pf_cut.empty()) {
+                            std::vector<Act*> cut_batch = std::move(pf_cut);
+                            pf_cut.clear();
+                            for (Act* x : cut_batch) {
+                                if (x->done || x->ended) continue;
+                                bind(x->seq);
+                                while (x->P.next_cut < x->P.cuts.size() && (size_t) x->P.cuts[x->P.next_cut].pos <= x->P.done) {
+                                    const bool sh = x->P.cuts[x->P.next_cut++].shared;
+                                    if (m.marks_cap() > 0 && (size_t) m.pos() == x->P.done) m.mark(sh);
+                                    if (sh && x->P.from == 0 && x->P.next_cut == 1 && x->P.pics.empty()) prefix_keep();
+                                }
+                                if (x->P.done < x->r.ids.size()) elig.push_back(x);
+                            }
+                        }
                     }
                     // Finalize completed prompts only after pipe_feed drains (pipe_live_n == 0, unparked) with bind(x->seq)
                     for (Act* x : pf_done) {

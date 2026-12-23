@@ -15,13 +15,23 @@
 
 namespace strata::ds4 {
 
-constexpr int kPromptFlowMin = 96;   // tokens from which a prompt goes through the chunked pass
+constexpr int kPromptFlowMin = 96;     // tokens from which a prompt goes through the chunked pass
+constexpr int kBorrowFlowMin = 1024;   // with DS4_BORROW_ALL=1 + kWin>=64, avoid multi-GB PCIe borrow/restore thrash on short prompts
 
 // env: DS4_PICK_MIN (null: the default)
 inline int prompt_flow_min(const char* env) {
     if (env == nullptr || *env == 0) return kPromptFlowMin;
     const int v = std::atoi(env);
     return v < 1 ? 1 : v;
+}
+
+// Effective prompt-flow threshold: honors explicit DS4_PICK_MIN; otherwise raises the default
+// from 96 -> kBorrowFlowMin (1024) when DS4_BORROW_ALL=1 lends multi-GB expert VRAM and kWin >= 64,
+// so short/medium agentic turns use zero-borrow kWin=64 windows / pipe_feed instead of ~2.2s PCIe round-trips.
+inline int effective_prompt_flow_min(const char* env, bool has_borrow, bool borrow_all, int win_max) {
+    if (env != nullptr && *env != 0) return prompt_flow_min(env);
+    if (has_borrow && borrow_all && win_max >= 64) return kBorrowFlowMin;
+    return kPromptFlowMin;
 }
 
 inline bool prompt_uses_flow(int tokens, int flow_min) { return tokens >= flow_min; }

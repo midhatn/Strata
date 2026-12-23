@@ -17554,8 +17554,11 @@ struct Model::Impl {
     // The length from which the flow is taken: one number for every box (ds4_pick_rule.hpp says why 96), DS4_PICK_MIN=N overrides.
     int pick_flow_min() {
         if (pick_min_ > 0) return pick_min_;
-        pick_min_ = prompt_flow_min(std::getenv("DS4_PICK_MIN"));
-        std::fprintf(stderr, "ds4: prompt path: the chunked pass from %d tokens, windows of 16 below\n", pick_min_);
+        bool any_borrow = false;
+        for (const auto& cp : chunks) any_borrow = any_borrow || (cp != nullptr && cp->borrow);
+        pick_min_ = effective_prompt_flow_min(std::getenv("DS4_PICK_MIN"), any_borrow, borrow_all_on(), win_max());
+        std::fprintf(stderr, "ds4: prompt path: the chunked pass from %d tokens, windows of %d below\n",
+                     pick_min_, win_max());
         return pick_min_;
     }
     int pick_min_ = 0;
