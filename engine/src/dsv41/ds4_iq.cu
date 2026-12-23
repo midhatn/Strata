@@ -3180,7 +3180,7 @@ static bool dev_ready(int dev, cudaStream_t s) {
     }
     cudaGetLastError();
     ds.state.store(ok ? 2 : 1, std::memory_order_release);
-    if (ok) {
+    if (ok && mode() > 0) {
         static std::once_flag log_once;
         std::call_once(log_once, [] {
             if (mode() == 1)
@@ -3305,6 +3305,347 @@ static bool try_launch(const SetArgs& a, cudaStream_t s, const int* h_bounds) {
 }   // namespace v100_moe
 #endif
 
+
+// ---------------------------------------------------------------- Volta sm_70+ BK=128 SMEM-LUT IQ1_S / IQ1_M WMMA (DS4_IQ1S_WMMA=1)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+namespace iq1_wmma {
+
+static int mode() {
+    static const int m = [] {
+        const char* e = std::getenv("DS4_IQ1S_WMMA");
+        return (e != nullptr && *e) ? std::atoi(e) : 0;
+    }();
+    return m;
+}
+static bool enabled() { return mode() > 0; }
+
+// Exact zero-cancellation 0x4400 + HSUB2(5.0) + HFMA2(dl, +-0.125*dl) FP16x2 decode (0-ULP weight parity!)
+__device__ __forceinline__ uint4 iq1_8_to_u4(uint32_t g, __half2 dl_h2, __half2 delta_h2) {
+    const __half2 c5 = __float2half2_rn(5.0f);
+    const uint32_t t01 = __byte_perm(g, 0, 0x1404);
+    const uint32_t t23 = __byte_perm(g, 0, 0x3424);
+    const uint32_t u0 = (t01 & 0x03000300u) | 0x44004400u;
+    const uint32_t u1 = (t23 & 0x03000300u) | 0x44004400u;
+    const uint32_t u2 = ((t01 >> 4) & 0x03000300u) | 0x44004400u;
+    const uint32_t u3 = ((t23 >> 4) & 0x03000300u) | 0x44004400u;
+    const __half2 h0 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u0), c5), dl_h2, delta_h2);
+    const __half2 h1 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u1), c5), dl_h2, delta_h2);
+    const __half2 h2 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u2), c5), dl_h2, delta_h2);
+    const __half2 h3 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u3), c5), dl_h2, delta_h2);
+    return make_uint4(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
+                      *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
+}
+
+static constexpr size_t smem_bytes(int bm) {
+    return 8192u + (size_t) ((bm + 64) * 136 * 2) + (size_t) bm * sizeof(int);
+}
+
+// Unified 0-spill Volta sm_70+ BK=128 BN=64 8-KiB-SMEM-LUT IQ1_S / IQ1_M WMMA kernel (2 CTAs/SM in 96 KiB SMEM).
+// Supports both compacted h_bounds tile list (tiles != nullptr, zero empty CTAs) and dense grid fallback.
+template <bool IS_M, bool GU, int BM>
+__global__ void __launch_bounds__(kThreads, 2) iq1_bk128_kernel(
+    const SetArgs a, const int2* __restrict__ tiles, int n_m_tiles) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    namespace wm = nvcuda::wmma;
+    constexpr int BN = 64, BK = 128, LD = 136;
+    constexpr int WM = (BM == 32) ? 2 : 4;
+    constexpr int WN = 8 / WM;
+    constexpr int N_FRAGS = (BN / 16) / WN;
+    constexpr size_t kBlkBytes = IS_M ? 56 : 50;
+
+    extern __shared__ __align__(16) unsigned char sm_raw[];
+    uint32_t* tab = reinterpret_cast<uint32_t*>(sm_raw);
+    __half* sx = reinterpret_cast<__half*>(tab + 2048);
+    __half* sw = sx + BM * LD;
+    int* src = reinterpret_cast<int*>(sw + BN * LD);
+
+    int e, row_off;
+    if (tiles != nullptr) {
+        const int2 tl = tiles[blockIdx.y];
+        e = tl.x;
+        row_off = tl.y;
+    } else {
+        e = (int) blockIdx.y / n_m_tiles;
+        row_off = ((int) blockIdx.y % n_m_tiles) * BM;
+    }
+    const int lo = a.bounds[e] - a.row0, hi = a.bounds[e + 1] - a.row0;
+    const int tot_r = hi - lo;
+    if (tot_r <= a.skip_le || (a.skip_ge > 0 && tot_r >= a.skip_ge)) return;
+    const int r0 = lo + row_off;
+    if (r0 >= hi) return;
+
+    const int tid = (int) threadIdx.x, warp = tid >> 5;
+    const int nr = min(BM, hi - r0);
+    const int c0 = (int) blockIdx.x * BN;
+    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* w0_base = blob + a.tr[GU ? 0 : 2];
+    const uint8_t* w1_base = GU ? (blob + a.tr[1]) : nullptr;
+    const int K = GU ? a.n_embd : a.n_ff;
+    const size_t rb = (size_t) (K / 256) * kBlkBytes;
+    const uint16_t* x16 = GU ? a.xf16 : a.xh;
+
+    // Load 8 KiB iq1s_grid_gpu into SMEM (512 uint4 -> 2 per thread)
+    {
+        const uint4* src_t = reinterpret_cast<const uint4*>(iq1s_grid_gpu);
+        uint4* dst_t = reinterpret_cast<uint4*>(tab);
+        dst_t[tid] = src_t[tid];
+        dst_t[tid + 256] = src_t[tid + 256];
+    }
+    if constexpr (GU) {
+        if (tid < BM) src[tid] = tid < nr ? a.idx[r0 + tid] : -1;
+    }
+    __syncthreads();
+
+    const int wm_id = warp / WN, wn_id = warp % WN;
+    wm::fragment<wm::accumulator, 16, 16, 16, float> fg[N_FRAGS], fu[GU ? N_FRAGS : 1];
+#pragma unroll
+    for (int f = 0; f < N_FRAGS; ++f) {
+        wm::fill_fragment(fg[f], 0.0f);
+        if constexpr (GU) wm::fill_fragment(fu[f], 0.0f);
+    }
+
+    // 256 threads = 64 rows x 4 sub-blocks -> exact 1 sub-block (32 weights) per thread
+    const int wr = tid >> 2, sb4 = tid & 3;
+    const uint8_t* w0_row = w0_base + (size_t) (c0 + wr) * rb;
+    const uint8_t* w1_row = GU ? (w1_base + (size_t) (c0 + wr) * rb) : nullptr;
+    const int xr_base = tid >> 4, xc8 = tid & 15;
+    constexpr int X_PASSES = BM / 16;
+
+    auto unpack_one = [&](const uint8_t* b, int ib) {
+        __half* dst = sw + wr * LD + sb4 * 32;
+        if constexpr (!IS_M) {
+            const float d = h2f(b);
+            const uint32_t qs4 = ld2(b + 2 + 4 * ib);
+            const uint16_t qh = ((const uint16_t*) (b + 34))[ib];
+            const float dl = d * (float) (2 * (int) ((qh >> 12) & 7u) + 1);
+            const bool neg = (qh & 0x8000u) != 0;
+            const __half2 dl_h2 = __float2half2_rn(dl);
+            const __half2 delta_h2 = __float2half2_rn(dl * (neg ? -0.125f : 0.125f));
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t g = tab[((qs4 >> (8 * l)) & 255u) | (((qh >> (3 * l)) & 7u) << 8)];
+                *reinterpret_cast<uint4*>(dst + l * 8) = iq1_8_to_u4(g, dl_h2, delta_h2);
+            }
+        } else {
+            const float d = __half2float(__ushort_as_half(iq1m_d(b)));
+            const uint32_t qs4 = ld2(b + 4 * ib);
+            const uint16_t qh = ((const uint16_t*) (b + 32))[ib];
+            const uint16_t sc16 = ((const uint16_t*) (b + 48))[ib >> 1];
+            const int sc0 = (ib & 1) ? ((sc16 >> 6) & 7) : (sc16 & 7);
+            const int sc1 = (ib & 1) ? ((sc16 >> 9) & 7) : ((sc16 >> 3) & 7);
+            const float dl0 = d * (float) (2 * sc0 + 1);
+            const float dl1 = d * (float) (2 * sc1 + 1);
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const float dl = (l < 2) ? dl0 : dl1;
+                const bool neg = ((qh >> (4 * l + 3)) & 1u) != 0;
+                const __half2 dl_h2 = __float2half2_rn(dl);
+                const __half2 delta_h2 = __float2half2_rn(dl * (neg ? -0.125f : 0.125f));
+                const uint32_t g = tab[((qs4 >> (8 * l)) & 255u) | (((qh >> (4 * l)) & 7u) << 8)];
+                *reinterpret_cast<uint4*>(dst + l * 8) = iq1_8_to_u4(g, dl_h2, delta_h2);
+            }
+        }
+    };
+
+    const int nblk = K / 256;
+    for (int blk = 0; blk < nblk; ++blk) {
+        const uint8_t* b0 = w0_row + (size_t) blk * kBlkBytes;
+        const uint8_t* b1 = GU ? (w1_row + (size_t) blk * kBlkBytes) : nullptr;
+#pragma unroll 1
+        for (int hb = 0; hb < 2; ++hb) {
+            const int k0 = blk * 256 + hb * 128;
+            const int ib = hb * 4 + sb4;
+#pragma unroll
+            for (int p = 0; p < X_PASSES; ++p) {
+                const int rr = xr_base + p * 16;
+                const int sr = GU ? src[rr] : (rr < nr ? (r0 + rr) : -1);
+                *reinterpret_cast<uint4*>(sx + rr * LD + xc8 * 8) =
+                    (sr >= 0) ? *reinterpret_cast<const uint4*>(x16 + (size_t) sr * a.ldx + k0 + xc8 * 8)
+                              : make_uint4(0u, 0u, 0u, 0u);
+            }
+            unpack_one(b0, ib);
+            __syncthreads();
+#pragma unroll
+            for (int kk = 0; kk < BK; kk += 16) {
+                wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> fa;
+                wm::load_matrix_sync(fa, sx + wm_id * 16 * LD + kk, LD);
+#pragma unroll
+                for (int f = 0; f < N_FRAGS; ++f) {
+                    wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> fb;
+                    wm::load_matrix_sync(fb, sw + (wn_id * N_FRAGS + f) * 16 * LD + kk, LD);
+                    wm::mma_sync(fg[f], fa, fb, fg[f]);
+                }
+            }
+            __syncthreads();
+            if constexpr (GU) {
+                unpack_one(b1, ib);
+                __syncthreads();
+#pragma unroll
+                for (int kk = 0; kk < BK; kk += 16) {
+                    wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> fa;
+                    wm::load_matrix_sync(fa, sx + wm_id * 16 * LD + kk, LD);
+#pragma unroll
+                    for (int f = 0; f < N_FRAGS; ++f) {
+                        wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> fb;
+                        wm::load_matrix_sync(fb, sw + (wn_id * N_FRAGS + f) * 16 * LD + kk, LD);
+                        wm::mma_sync(fu[f], fa, fb, fu[f]);
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    float* wbuf_g = reinterpret_cast<float*>(sm_raw) + warp * (GU ? 512 : 256);
+    float* wbuf_u = GU ? (wbuf_g + 256) : nullptr;
+    const int lane = tid & 31;
+#pragma unroll
+    for (int f = 0; f < N_FRAGS; ++f) {
+        wm::store_matrix_sync(wbuf_g, fg[f], 16, wm::mem_row_major);
+        if constexpr (GU) wm::store_matrix_sync(wbuf_u, fu[f], 16, wm::mem_row_major);
+        __syncwarp();
+        const int r0_w = wm_id * 16, c0_w = c0 + (wn_id * N_FRAGS + f) * 16;
+#pragma unroll
+        for (int i = lane; i < 256; i += 32) {
+            const int r = r0_w + (i >> 4), c = c0_w + (i & 15);
+            if (r < nr) {
+                const size_t lr = (size_t) (r0 + r);
+                if constexpr (GU)
+                    a.h[lr * a.ldo + c] = __half_as_ushort(__float2half_rn(swiglu(wbuf_g[i], wbuf_u[i], a.limit)));
+                else
+                    a.y[lr * a.ldo + c] = wbuf_g[i];
+            }
+        }
+        __syncwarp();
+    }
+#else
+    (void) a; (void) tiles; (void) n_m_tiles;
+#endif
+}
+
+static std::atomic<uint64_t> g_checked{0}, g_ready{0};
+
+static bool dev_ready(int dev, cudaStream_t s) {
+    if (dev < 0 || dev >= 64) return false;
+    const uint64_t bit = 1ull << dev;
+    if ((g_checked.load(std::memory_order_acquire) & bit) != 0)
+        return (g_ready.load(std::memory_order_acquire) & bit) != 0;
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
+        auto cfg = [&](auto kfn, int bm) -> bool {
+            if (cudaFuncSetAttribute(kfn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_bytes(bm)) != cudaSuccess)
+                return false;
+            (void) cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            return true;
+        };
+        bool ok = (p.major >= 7) &&
+                  cfg(iq1_bk128_kernel<false, true, 32>, 32) && cfg(iq1_bk128_kernel<false, true, 64>, 64) &&
+                  cfg(iq1_bk128_kernel<false, false, 32>, 32) && cfg(iq1_bk128_kernel<false, false, 64>, 64) &&
+                  cfg(iq1_bk128_kernel<true, true, 32>, 32) && cfg(iq1_bk128_kernel<true, true, 64>, 64) &&
+                  cfg(iq1_bk128_kernel<true, false, 32>, 32) && cfg(iq1_bk128_kernel<true, false, 64>, 64);
+        // Share v100_moe's pre-allocated 128-slot tile ring when available (for zero-empty-CTA h_bounds dispatch)
+        if (ok) {
+            (void) v100_moe::dev_ready(dev, s);
+            static std::once_flag log_iq1;
+            std::call_once(log_iq1, [] {
+                std::fprintf(stderr, "ds4: Volta sm_70 SMEM-LUT BK=128 IQ1_S/IQ1_M WMMA prefill active (rows > 16, DS4_IQ1S_WMMA=%d)\n", mode());
+            });
+        }
+        if (ok) g_ready.fetch_or(bit, std::memory_order_relaxed);
+        g_checked.fetch_or(bit, std::memory_order_release);
+        return ok;
+    }
+    return false;
+}
+
+template <bool IS_M, bool GU>
+static bool dispatch_t(const SetArgs& a, cudaStream_t s, int dev, const int* h_bounds) {
+    const int n_out = GU ? a.n_ff : a.n_embd;
+    const int gx = n_out / 64;
+    if (h_bounds != nullptr && v100_moe::g_dev[dev].state.load(std::memory_order_acquire) == 2) {
+        int n32 = 0, n64 = 0;
+        for (int e = 0; e < a.n_exp; ++e) {
+            const int r = h_bounds[e + 1] - h_bounds[e];
+            if (r <= a.skip_le || (a.skip_ge > 0 && r >= a.skip_ge)) continue;
+            if (r <= 32) ++n32;
+            else n64 += (r + 63) >> 6;
+        }
+        const int total = n32 + n64;
+        if (total == 0) return true;
+        if (total <= v100_moe::kMaxTiles) {
+            v100_moe::DevState& ds = v100_moe::g_dev[dev];
+            int sl;
+            bool need_sync = false;
+            {
+                std::lock_guard<std::mutex> lk(ds.mu);
+                sl = ds.slot;
+                ds.slot = (ds.slot + 1) % v100_moe::kRingSlots;
+                need_sync = ds.ev_used[sl];
+                ds.ev_used[sl] = true;
+            }
+            if (need_sync && ds.ev[sl] != nullptr) (void) cudaEventSynchronize(ds.ev[sl]);
+            int2* ht = ds.h_ring + (size_t) sl * v100_moe::kMaxTiles;
+            int2* dt = ds.d_ring + (size_t) sl * v100_moe::kMaxTiles;
+            int o32 = 0, o64 = n32;
+            for (int e = 0; e < a.n_exp; ++e) {
+                const int r = h_bounds[e + 1] - h_bounds[e];
+                if (r <= a.skip_le || (a.skip_ge > 0 && r >= a.skip_ge)) continue;
+                if (r <= 32) ht[o32++] = make_int2(e, 0);
+                else {
+                    for (int off = 0; off < r; off += 64) ht[o64++] = make_int2(e, off);
+                }
+            }
+            if (cudaMemcpyAsync(dt, ht, (size_t) total * sizeof(int2), cudaMemcpyHostToDevice, s) != cudaSuccess)
+                return false;
+            if (n32 > 0)
+                strata_ds4_launch(iq1_bk128_kernel<IS_M, GU, 32>, dim3((unsigned) gx, (unsigned) n32), kThreads,
+                                  smem_bytes(32), s, a, dt, 1);
+            if (n64 > 0)
+                strata_ds4_launch(iq1_bk128_kernel<IS_M, GU, 64>, dim3((unsigned) gx, (unsigned) n64), kThreads,
+                                  smem_bytes(64), s, a, dt + n32, 1);
+            if (ds.ev[sl] != nullptr) (void) cudaEventRecord(ds.ev[sl], s);
+            return true;
+        }
+    }
+    if (a.max_rows <= 32) {
+        strata_ds4_launch(iq1_bk128_kernel<IS_M, GU, 32>, dim3((unsigned) gx, (unsigned) a.n_exp), kThreads,
+                          smem_bytes(32), s, a, (const int2*) nullptr, 1);
+    } else {
+        const int nmt = (a.max_rows + 63) / 64;
+        strata_ds4_launch(iq1_bk128_kernel<IS_M, GU, 64>, dim3((unsigned) gx, (unsigned) (a.n_exp * nmt)), kThreads,
+                          smem_bytes(64), s, a, (const int2*) nullptr, nmt);
+    }
+    return true;
+}
+
+template <bool GU>
+static bool try_launch(const SetArgs& a, cudaStream_t s, const int* h_bounds) {
+    const int vm = mode();
+    if (vm <= 0) return false;
+    if constexpr (!GU) {
+        if (vm == 2) return false;   // DS4_IQ1S_WMMA=2: gate+up only diagnostic
+    }
+    const int ty = GU ? a.tg : a.td;
+    if (ty != kIQ1_S && ty != kIQ1_M) return false;
+    const uint16_t* xptr = GU ? a.xf16 : a.xh;
+    if (xptr == nullptr || ((uintptr_t) xptr & 15u) != 0 || (a.ldx & 7) != 0) return false;
+    const int K = GU ? a.n_embd : a.n_ff;
+    const int N_out = GU ? a.n_ff : a.n_embd;
+    if (K % 256 != 0 || N_out % 64 != 0 || a.n_exp <= 0 || a.max_rows <= 0) return false;
+    if constexpr (GU) {
+        if (a.h == nullptr) return false;
+    } else {
+        if (a.y == nullptr) return false;
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || !dev_ready(dev, s)) return false;
+    if (ty == kIQ1_S) return dispatch_t<false, GU>(a, s, dev, h_bounds);
+    return dispatch_t<true, GU>(a, s, dev, h_bounds);
+}
+
+}  // namespace iq1_wmma
+#endif
+
 bool set_gate_up(const SetArgs& a, cudaStream_t s, const int* h_bounds) {
 #if defined(STRATA_METAL)
     if (a.hbounds != nullptr && ::strata::dsv41::metal_host::iq_set_gu(a.wbase, a.stride, a.tr, a.hbounds, a.n_exp, a.total_rows, a.n_embd, a.n_ff, a.limit, a.xf, a.ldx, a.idx, a.h, a.ldo, a.tg, a.td))
@@ -3318,6 +3659,7 @@ bool set_gate_up(const SetArgs& a, cudaStream_t s, const int* h_bounds) {
         t.skip_le = kLightRows;
     }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    if (iq1_wmma::try_launch<true>(t, s, h_bounds)) return true;
     if (v100_moe::try_launch<true>(t, s, h_bounds)) return true;
 #endif
     const dim3 grid((unsigned) ((a.max_rows + BM - 1) / BM), (unsigned) (a.n_ff / BN), (unsigned) a.n_exp);
@@ -3340,6 +3682,7 @@ bool set_down(const SetArgs& a, cudaStream_t s, const int* h_bounds) {
         t.skip_le = kLightRows;
     }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    if (iq1_wmma::try_launch<false>(t, s, h_bounds)) return true;
     if (v100_moe::try_launch<false>(t, s, h_bounds)) return true;
 #endif
     const dim3 grid((unsigned) ((a.max_rows + BM - 1) / BM), (unsigned) (a.n_embd / BN), (unsigned) a.n_exp);
@@ -3765,6 +4108,7 @@ void prepare_v100_moe(cudaStream_t s) {
     int dev = 0;
     if (cudaGetDevice(&dev) == cudaSuccess) {
         if (q5k_wmma_enabled()) (void) q5k_wmma::dev_ready(dev);
+        if (iq1_wmma::enabled()) (void) iq1_wmma::dev_ready(dev, s);
         if (v100_moe::enabled()) (void) v100_moe::dev_ready(dev, s);
     }
 #else
