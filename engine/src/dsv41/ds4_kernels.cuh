@@ -73,6 +73,18 @@ void hc_split(const float* mixes, const float* scale, const float* base, int hc,
 void hc_mix_split(const float* h, const float* fn, int hcdim, int n_mix, int T, float eps, float* mixes,
                   const float* scale, const float* base, int hc, int iters, float hc_eps, float* pre,
                   float* post, float* comb, cudaStream_t s);
+/// 16-bit weight variants of hc_mix / hc_mix_split (DS4_HC_FP16=1 / DS4_HC_BF16=1: 2x less VRAM, FP32 accumulation).
+void hc_mix_bf16(const float* h, const uint16_t* fn_bf16, int hcdim, int n_mix, int T, float eps, float* mixes,
+                 cudaStream_t s);
+void hc_mix_split_bf16(const float* h, const uint16_t* fn_bf16, int hcdim, int n_mix, int T, float eps, float* mixes,
+                       unsigned* cnt, const float* scale, const float* base, int hc, int iters, float hc_eps,
+                       float* pre, float* post, float* comb, cudaStream_t s);
+void hc_mix_fp16(const float* h, const uint16_t* fn_fp16, int hcdim, int n_mix, int T, float eps, float* mixes,
+                 cudaStream_t s);
+void hc_mix_split_fp16(const float* h, const uint16_t* fn_fp16, int hcdim, int n_mix, int T, float eps, float* mixes,
+                       unsigned* cnt, const float* scale, const float* base, int hc, int iters, float hc_eps,
+                       float* pre, float* post, float* comb, cudaStream_t s);
+void fp16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s);
 /// x[t][e] = sum_s mix[t][s] h[t][s][e], then x = rmsnorm(x) * w (w null: no norm).
 void hc_pre_norm(const float* h, const float* mix, const float* w, int dim, int hc, int T, float eps, float* x,
                  cudaStream_t s);

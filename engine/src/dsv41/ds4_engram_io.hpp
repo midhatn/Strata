@@ -415,7 +415,9 @@ public:
                     failed.store(true, std::memory_order_relaxed);
                     break;
                 }
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
                 (void) ::posix_fadvise((int) fd, (off_t) (off + rel), (off_t) n, POSIX_FADV_DONTNEED);
+#endif
             }
         };
         std::vector<std::thread> pool;

@@ -403,6 +403,76 @@ __global__ void __launch_bounds__(kThreads) hc_mix_split_kernel(const float* __r
     if (threadIdx.x == 0) cnt[t] = 0u;
 }
 
+template<bool kFP16>
+__device__ __forceinline__ float hc_unpack16(uint16_t u) {
+    if constexpr (kFP16) return __half2float(__ushort_as_half(u));
+    return __int_as_float((int) ((unsigned) u << 16));
+}
+
+template<bool kFP16>
+__global__ void __launch_bounds__(kThreads) hc_mix_16_kernel(const float* __restrict__ h, const uint16_t* __restrict__ fn,
+                                                             int hcdim, float eps, float* __restrict__ mixes) {
+    const int m = blockIdx.x, t = blockIdx.y;
+    const uint16_t* w = fn + (size_t) m * hcdim;
+    const float* x = h + (size_t) t * hcdim;
+    float acc = 0.0f, ss = 0.0f;
+    for (int k = threadIdx.x * 4; k < hcdim; k += kThreads * 4) {
+        const float4 hv = *(const float4*) (x + k);
+        const ushort4 wv = *(const ushort4*) (w + k);
+        acc += hv.x * hc_unpack16<kFP16>(wv.x) + hv.y * hc_unpack16<kFP16>(wv.y) +
+               hv.z * hc_unpack16<kFP16>(wv.z) + hv.w * hc_unpack16<kFP16>(wv.w);
+        ss += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
+    }
+    acc = block_sum(acc);
+    ss = block_sum(ss);
+    if (threadIdx.x == 0) mixes[(size_t) t * 32 + m] = acc * rsqrtf(ss / (float) hcdim + eps);
+}
+
+template<bool kFP16>
+__global__ void __launch_bounds__(kThreads) hc_mix_split_16_kernel(const float* __restrict__ h,
+                                                                   const uint16_t* __restrict__ fn,
+                                                                   int hcdim, float eps, float* mixes, unsigned* cnt,
+                                                                   const float* __restrict__ scale,
+                                                                   const float* __restrict__ base, int hc, int iters,
+                                                                   float hc_eps, float* pre, float* post, float* comb) {
+    const int m = blockIdx.x, t = blockIdx.y;
+    const uint16_t* w = fn + (size_t) m * hcdim;
+    const float* x = h + (size_t) t * hcdim;
+    float acc = 0.0f, ss = 0.0f;
+    for (int k = threadIdx.x * 4; k < hcdim; k += kThreads * 4) {
+        const float4 hv = *(const float4*) (x + k);
+        const ushort4 wv = *(const ushort4*) (w + k);
+        acc += hv.x * hc_unpack16<kFP16>(wv.x) + hv.y * hc_unpack16<kFP16>(wv.y) +
+               hv.z * hc_unpack16<kFP16>(wv.z) + hv.w * hc_unpack16<kFP16>(wv.w);
+        ss += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
+    }
+    acc = block_sum(acc);
+    ss = block_sum(ss);
+    __shared__ unsigned last;
+    __shared__ float smx[32];
+    if (threadIdx.x == 0) {
+        mixes[(size_t) t * 32 + m] = acc * rsqrtf(ss / (float) hcdim + eps);
+        __threadfence();
+        last = atomicAdd(cnt + t, 1u) == gridDim.x - 1 ? 1u : 0u;
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    if (threadIdx.x < 32) {
+        const int n = gridDim.x;
+        smx[threadIdx.x] = threadIdx.x < n ? *(const volatile float*) (mixes + (size_t) t * 32 + threadIdx.x) : 0.0f;
+        __syncwarp();
+        hc_split_body(smx, t, threadIdx.x, scale, base, hc, iters, hc_eps, pre, post, comb);
+    }
+    if (threadIdx.x == 0) cnt[t] = 0u;
+}
+
+__global__ void __launch_bounds__(kThreads) fp16_to_f32_kernel(const uint16_t* __restrict__ src,
+                                                               float* __restrict__ dst, size_t n) {
+    const size_t i = (size_t) blockIdx.x * kThreads + threadIdx.x;
+    if (i < n) dst[i] = __half2float(__ushort_as_half(src[i]));
+}
+
 __global__ void __launch_bounds__(1024) hc_pre_norm_kernel(const float* __restrict__ h, const float* __restrict__ mix,
                                                            const float* __restrict__ w, int dim, int hc, float eps,
                                                            float* __restrict__ x) {
@@ -3357,6 +3427,31 @@ void hc_mix_split(const float* h, const float* fn, int hcdim, int n_mix, int T, 
 #endif
     hc_mix(h, fn, hcdim, n_mix, T, eps, mixes, s);
     hc_split(mixes, scale, base, hc, iters, hc_eps, T, pre, post, comb, s);
+}
+void hc_mix_bf16(const float* h, const uint16_t* fn_bf16, int hcdim, int n_mix, int T, float eps, float* mixes,
+                 cudaStream_t s) {
+    strata_ds4_launch((hc_mix_16_kernel<false>), dim3(n_mix, T), kThreads, 0, s, h, fn_bf16, hcdim, eps, mixes);
+}
+void hc_mix_split_bf16(const float* h, const uint16_t* fn_bf16, int hcdim, int n_mix, int T, float eps, float* mixes,
+                       unsigned* cnt, const float* scale, const float* base, int hc, int iters, float hc_eps,
+                       float* pre, float* post, float* comb, cudaStream_t s) {
+    strata_ds4_launch((hc_mix_split_16_kernel<false>), dim3(n_mix, T), kThreads, 0, s, h, fn_bf16, hcdim, eps, mixes, cnt,
+                      scale, base, hc, iters, hc_eps, pre, post, comb);
+}
+void hc_mix_fp16(const float* h, const uint16_t* fn_fp16, int hcdim, int n_mix, int T, float eps, float* mixes,
+                 cudaStream_t s) {
+    strata_ds4_launch((hc_mix_16_kernel<true>), dim3(n_mix, T), kThreads, 0, s, h, fn_fp16, hcdim, eps, mixes);
+}
+void hc_mix_split_fp16(const float* h, const uint16_t* fn_fp16, int hcdim, int n_mix, int T, float eps, float* mixes,
+                       unsigned* cnt, const float* scale, const float* base, int hc, int iters, float hc_eps,
+                       float* pre, float* post, float* comb, cudaStream_t s) {
+    strata_ds4_launch((hc_mix_split_16_kernel<true>), dim3(n_mix, T), kThreads, 0, s, h, fn_fp16, hcdim, eps, mixes, cnt,
+                      scale, base, hc, iters, hc_eps, pre, post, comb);
+}
+void fp16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s) {
+    if (n == 0) return;
+    const unsigned blocks = (unsigned) ((n + kThreads - 1) / kThreads);
+    strata_ds4_launch(fp16_to_f32_kernel, blocks, kThreads, 0, s, src, dst, n);
 }
 
 void hc_pre_norm(const float* h, const float* mix, const float* w, int dim, int hc, int T, float eps, float* x,
