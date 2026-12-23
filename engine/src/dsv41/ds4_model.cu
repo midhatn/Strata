@@ -2723,7 +2723,7 @@ struct Model::Impl {
         const size_t step = std::max<size_t>(4, a.stride & ~(size_t) 3);
         for (size_t off = 0; off < n; off += step) {
             const int cnt_n = (int) std::min(step, n - off);
-            const unsigned sq = seq_ptr != nullptr ? 0u : ++seq;
+            const unsigned sq = ++seq;
             const unsigned s_off = (seq_ptr != nullptr && seq_off != nullptr) ? ++(*seq_off) : 0u;
             allreduce(x + off, cnt_n, a, mi, sq, cnt, s, seq_ptr, s_off);
         }
