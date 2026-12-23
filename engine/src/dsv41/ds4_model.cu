@@ -2825,14 +2825,23 @@ struct Model::Impl {
         return on;
 #endif
     }
-    static bool bal_heads_on() {
+    static bool bal_sfrot_on() {
         static const bool on = [] {
-            const char* e = std::getenv("DS4_BAL_HEADS");
-            if (e == nullptr) e = std::getenv("STRATA_DS4_BAL_HEADS");
+            const char* e = std::getenv("DS4_BAL_SFROT");
+            if (e == nullptr) e = std::getenv("STRATA_DS4_BAL_SFROT");
             return e != nullptr && std::atoi(e) != 0;
         }();
         return on;
     }
+    static int bal_heads_mode() {
+        static const int mode = [] {
+            const char* e = std::getenv("DS4_BAL_HEADS");
+            if (e == nullptr) e = std::getenv("STRATA_DS4_BAL_HEADS");
+            return e != nullptr ? std::max(0, std::atoi(e)) : 0;
+        }();
+        return mode;
+    }
+    static bool bal_heads_on() { return bal_heads_mode() > 0; }
     static bool mk_dedup_on() {
 #if defined(STRATA_METAL)
         return false;
@@ -3919,7 +3928,7 @@ struct Model::Impl {
             l.frot = l.nm > 1 ? ((l.mtp ? (l.il + 1) : l.il) % l.nm) : 0;
             l.s_frot = l.frot;
         }
-        if (bal_frot_on() || bal_heads_on()) {
+        if (bal_frot_on() || bal_sfrot_on() || bal_heads_on()) {
             const bool do_bal_frot = bal_frot_on();
             const bool dedup_mk = want_mk_split_dedup();
             for (size_t gi = 0; gi < groups.size(); ++gi) {
@@ -3993,10 +4002,9 @@ struct Model::Impl {
                         load[(size_t) m] += tot_b * ((double) n_m / (double) g.ff);
                     }
                 }
-                // DS4_BAL_HEADS=1: reclaim odd-layer 1280/1024 twin stranding (~220-277 MiB/pair) by greedily flipping
-                // shared-expert s_frot and shifting 1-2 attention head groups (8 heads = 10.1 MB shifted -> 20.2 MB skew cut)
-                // from the heavier twin to the lighter twin. Zero kernel changes, exact 0 ULP parity.
-                if (bal_heads_on() && gnm == 2 && g.o_groups >= 4 && g.heads % g.o_groups == 0) {
+                // DS4_BAL_SFROT=1: zero-prefill-penalty shared-expert s_frot balance (keeps attention heads 100% symmetric 4:4).
+                // DS4_BAL_HEADS=1|2: additionally shifts up to 1 (5:3) or 2 (6:2) attention head groups for max-reclaim configs.
+                if ((bal_sfrot_on() || bal_heads_on()) && gnm == 2) {
                     const double skew0 = std::abs(load[0] - load[1]);
                     int s_flips = 0;
                     for (Layer* lp : tp_layers) {
@@ -4020,46 +4028,55 @@ struct Model::Impl {
                             ++s_flips;
                         }
                     }
-                    // Track per-layer og_m0 (groups assigned to member 0; member 1 gets g.o_groups - og_m0)
-                    std::vector<int> og0_vec(tp_layers.size(), g.o_groups / 2);
                     int h_shifts = 0;
-                    auto shift_pass = [&](int lo_og, int hi_og) {
-                        bool moved = true;
-                        while (moved && std::abs(load[0] - load[1]) > 10.5e6) {
-                            moved = false;
-                            const int heavy = load[0] > load[1] ? 0 : 1;
-                            for (size_t k = 0; k < tp_layers.size() && std::abs(load[0] - load[1]) > 10.5e6; ++k) {
-                                Layer& l = *tp_layers[k];
-                                if (l.mtp) continue;
-                                const int cur0 = og0_vec[k];
-                                const int nxt0 = heavy == 0 ? cur0 - 1 : cur0 + 1;
-                                if (nxt0 < lo_og || nxt0 > hi_og) continue;
-                                const std::string A = l.name + "attn.";
-                                double attn_b = (double) mat_bytes(A + "wq_b") + (double) mat_bytes(A + "wo_b");
-                                for (int gi2 = 0; gi2 < g.o_groups; ++gi2)
-                                    attn_b += (double) mat_bytes(A + "wo_a.slice." + std::to_string(gi2));
-                                const double grp_b = attn_b / (double) g.o_groups;
-                                if (grp_b <= 0.0) continue;
-                                const double d0 = (double) (nxt0 - cur0) * grp_b;
-                                if (std::abs((load[0] + d0) - (load[1] - d0)) + 1e5 < std::abs(load[0] - load[1])) {
-                                    og0_vec[k] = nxt0;
-                                    load[0] += d0;
-                                    load[1] -= d0;
-                                    ++h_shifts;
-                                    moved = true;
+                    const int bh_mode = bal_heads_mode();
+                    if (bh_mode > 0 && g.o_groups >= 4 && g.heads % g.o_groups == 0 && g.o_lora % 256 == 0) {
+                        // Track per-layer og_m0 (groups assigned to member 0; member 1 gets g.o_groups - og_m0)
+                        std::vector<int> og0_vec(tp_layers.size(), g.o_groups / 2);
+                        auto shift_pass = [&](int lo_og, int hi_og) {
+                            bool moved = true;
+                            while (moved && std::abs(load[0] - load[1]) > 10.5e6) {
+                                moved = false;
+                                const int heavy = load[0] > load[1] ? 0 : 1;
+                                for (size_t k = 0; k < tp_layers.size() && std::abs(load[0] - load[1]) > 10.5e6; ++k) {
+                                    Layer& l = *tp_layers[k];
+                                    if (l.mtp) continue;
+                                    const int cur0 = og0_vec[k];
+                                    const int nxt0 = heavy == 0 ? cur0 - 1 : cur0 + 1;
+                                    if (nxt0 < lo_og || nxt0 > hi_og) continue;
+                                    const std::string A = l.name + "attn.";
+                                    double attn_b = (double) mat_bytes(A + "wq_b") + (double) mat_bytes(A + "wo_b");
+                                    for (int gi2 = 0; gi2 < g.o_groups; ++gi2)
+                                        attn_b += (double) mat_bytes(A + "wo_a.slice." + std::to_string(gi2));
+                                    const double grp_b = attn_b / (double) g.o_groups;
+                                    if (grp_b <= 0.0) continue;
+                                    const double d0 = (double) (nxt0 - cur0) * grp_b;
+                                    if (std::abs((load[0] + d0) - (load[1] - d0)) + 1e5 < std::abs(load[0] - load[1])) {
+                                        og0_vec[k] = nxt0;
+                                        load[0] += d0;
+                                        load[1] -= d0;
+                                        ++h_shifts;
+                                        moved = true;
+                                    }
                                 }
                             }
+                        };
+                        shift_pass(std::max(1, g.o_groups / 2 - 1), std::min(g.o_groups - 1, g.o_groups / 2 + 1));
+                        if (bh_mode >= 2)
+                            shift_pass(std::max(2, g.o_groups / 2 - 2), std::min(g.o_groups - 2, g.o_groups / 2 + 2));
+                        for (size_t k = 0; k < tp_layers.size(); ++k) {
+                            tp_layers[k]->ogn = og0_vec[k];   // temporarily stash member-0 group count on lead (applied below)
                         }
-                    };
-                    shift_pass(std::max(1, g.o_groups / 2 - 1), std::min(g.o_groups - 1, g.o_groups / 2 + 1));
-                    shift_pass(std::max(2, g.o_groups / 2 - 2), std::min(g.o_groups - 2, g.o_groups / 2 + 2));
-                    for (size_t k = 0; k < tp_layers.size(); ++k) {
-                        tp_layers[k]->ogn = og0_vec[k];   // temporarily stash member-0 group count on lead (applied below)
                     }
                     if (s_flips > 0 || h_shifts > 0) {
-                        std::fprintf(stderr, "ds4: DS4_BAL_HEADS=1 pair %zu (CUDA%d/CUDA%d): twin skew %.1f MB -> %.1f MB (s_frot_flips=%d, head_grp_shifts=%d)\n",
-                                     gi, devs[(size_t) groups[gi].mem[0]].id, devs[(size_t) groups[gi].mem[1]].id,
-                                     skew0 / 1e6, std::abs(load[0] - load[1]) / 1e6, s_flips, h_shifts);
+                        if (bh_mode > 0)
+                            std::fprintf(stderr, "ds4: DS4_BAL_HEADS=%d pair %zu (CUDA%d/CUDA%d): twin skew %.1f MB -> %.1f MB (s_frot_flips=%d, head_grp_shifts=%d)\n",
+                                         bh_mode, gi, devs[(size_t) groups[gi].mem[0]].id, devs[(size_t) groups[gi].mem[1]].id,
+                                         skew0 / 1e6, std::abs(load[0] - load[1]) / 1e6, s_flips, h_shifts);
+                        else
+                            std::fprintf(stderr, "ds4: DS4_BAL_SFROT=1 pair %zu (CUDA%d/CUDA%d): twin skew %.1f MB -> %.1f MB (s_frot_flips=%d, heads=4:4)\n",
+                                         gi, devs[(size_t) groups[gi].mem[0]].id, devs[(size_t) groups[gi].mem[1]].id,
+                                         skew0 / 1e6, std::abs(load[0] - load[1]) / 1e6, s_flips);
                     }
                 }
             }
@@ -6913,6 +6930,23 @@ struct Model::Impl {
                              d.id, need / 1e9, fits_all ? "all experts + prompt room fit without evicting" : "its experts' room holds too little to lend it",
                              dev_exp / 1e9, room_e / 1e9);
         }
+        // Keep group borrow consistent across TP members BEFORE querying cudaMemGetInfo for expert budgets,
+        // so any member that drops borrow allocates its prompt buffer before expert counts are budgeted.
+        for (const Group& gr : groups) {
+            bool all_b = true;
+            for (int m : gr.mem) all_b = all_b && ((size_t) m < chunks.size() && chunks[(size_t) m] != nullptr && chunks[(size_t) m]->borrow);
+            if (!all_b) {
+                for (int m : gr.mem) {
+                    if ((size_t) m < chunks.size() && chunks[(size_t) m] != nullptr && chunks[(size_t) m]->borrow) {
+                        chunks[(size_t) m]->borrow = false;
+                        uint8_t* rows = nullptr;
+                        const size_t nd = borrow_need(*chunks[(size_t) m], chunk);
+                        if (!dalloc(devs[(size_t) m], rows, nd, err)) return false;
+                        borrow_bind(*chunks[(size_t) m], chunk, rows);
+                    }
+                }
+            }
+        }
         // (Windows, an integrated GPU: what its experts may commit - commit_room - and what that kept off the GPU)
         double room = 1e300, kept = 0;
         for (const Dev& d : devs)
@@ -6942,7 +6976,10 @@ struct Model::Impl {
                     uma_extra = (4.0 + 2.0e-4 * std::max(0.0, (double) o.max_context - 16384.0)) * (double) (1ull << 30);
                     if (const char* v = std::getenv("DS4_UMA_GPU_RESERVE_GB")) uma_extra = std::atof(v) * (double) (1ull << 30);
                 }
-                double mb = std::max(0.0, ((double) fr - (double) dev_reserve((size_t) m) - uma_extra)) * o.vram_experts;
+                // Ensure >= 6 MiB physical headroom for 2 MiB CUDA page rounding (d.tail + expert slab + bc_dev/vs_dev)
+                // without penalizing configs whose --reserve-mib / DS4_RESERVE_EACH is already >= 6 MiB.
+                const double eff_res = std::max((double) dev_reserve((size_t) m), (double) (6ull << 20));
+                double mb = std::max(0.0, ((double) fr - eff_res - uma_extra)) * o.vram_experts;
 #if defined(STRATA_METAL)
                 if (o.vram_experts_auto && std::getenv("DS4_NO_AUTO_VX") == nullptr) {
                     const double cap = metal_expert_cap();
@@ -7163,22 +7200,6 @@ struct Model::Impl {
         // the prompt path's borrowed room (Chunk::borrow): such a device's layers keep their last tail_k slots in one
         // region, slot-major - the room a run of chunks lays its buffers out in (its chunk size's bytes, at the region's
         // end), the experts' slots the rest of the time
-        // Keep group borrow consistent across TP members
-        for (const Group& gr : groups) {
-            bool all_b = true;
-            for (int m : gr.mem) all_b = all_b && ((size_t) m < chunks.size() && chunks[(size_t) m] != nullptr && chunks[(size_t) m]->borrow);
-            if (!all_b) {
-                for (int m : gr.mem) {
-                    if ((size_t) m < chunks.size() && chunks[(size_t) m] != nullptr && chunks[(size_t) m]->borrow) {
-                        chunks[(size_t) m]->borrow = false;
-                        uint8_t* rows = nullptr;
-                        const size_t nd = borrow_need(*chunks[(size_t) m], chunk);
-                        if (!dalloc(devs[(size_t) m], rows, nd, err)) return false;
-                        borrow_bind(*chunks[(size_t) m], chunk, rows);
-                    }
-                }
-            }
-        }
         std::vector<int> n_tail(L.size(), 0);
         // Compute group-consistent tail count k for TP borrowing groups
         std::vector<int> grp_k(groups.size(), 0);
@@ -7278,6 +7299,98 @@ struct Model::Impl {
                 }
             }
         }
+#if !defined(STRATA_METAL)
+        // Contiguous per-device expert slab arena (DS4_EXPERT_SLAB=0 disables): replaces 11-14 separate per-layer
+        // cudaMalloc calls (each rounding up to CUDA's 2 MiB physical page granularity = 12-24 MiB wasted/GPU) with
+        // ONE aligned slab per GPU, plus group-consistent OOM-trim retry so tight reserve=0/8 configs boot cleanly.
+        const bool expert_slab_on = std::getenv("DS4_EXPERT_SLAB") == nullptr || std::atoi(std::getenv("DS4_EXPERT_SLAB")) != 0;
+        if (expert_slab_on) {
+            for (size_t gi = 0; gi < groups.size(); ++gi) {
+                const auto& gmem = groups[gi].mem;
+                int trimmed_total = 0;
+                for (int attempt = 0; attempt < 64; ++attempt) {
+                    std::vector<void*> slabs(gmem.size(), nullptr);
+                    std::vector<size_t> slab_sz(gmem.size(), 0);
+                    int fail_mi = -1;
+                    for (size_t mi = 0; mi < gmem.size(); ++mi) {
+                        const int di = gmem[mi];
+                        size_t need_b = 0;
+                        for (size_t li = 0; li < L.size(); ++li) {
+                            const Layer& l = L[li];
+                            if (l.grp != (int) gi) continue;
+                            const int ns = std::min(l.n_vram, l.n_exp);
+                            const int nm_main = ns - std::min(ns, n_tail[li]);
+                            if (nm_main <= 0) continue;
+                            for (int m = 0; m < l.nm; ++m) {
+                                const Layer& x = member(l, m);
+                                if (x.dev == di) need_b += align256((size_t) nm_main * unit(x));
+                            }
+                        }
+                        slab_sz[mi] = need_b;
+                        if (need_b == 0) continue;
+                        cudaSetDevice(devs[(size_t) di].id);
+                        if (cudaMalloc(&slabs[mi], need_b) != cudaSuccess) {
+                            cudaGetLastError();
+                            fail_mi = (int) mi;
+                            break;
+                        }
+                    }
+                    if (fail_mi < 0) {
+                        for (size_t mi = 0; mi < gmem.size(); ++mi) {
+                            if (slabs[mi] == nullptr) continue;
+                            const int di = gmem[mi];
+                            Dev& d = devs[(size_t) di];
+                            d.allocs.push_back(slabs[mi]);
+                            d.experts += slab_sz[mi];
+                            size_t off = 0;
+                            for (size_t li = 0; li < L.size(); ++li) {
+                                Layer& l = L[li];
+                                if (l.grp != (int) gi) continue;
+                                const int ns = std::min(l.n_vram, l.n_exp);
+                                const int nm_main = ns - std::min(ns, n_tail[li]);
+                                if (nm_main <= 0) continue;
+                                for (int m = 0; m < l.nm; ++m) {
+                                    Layer& x = member(l, m);
+                                    if (x.dev == di) {
+                                        x.vram_base = (uint8_t*) slabs[mi] + off;
+                                        off += align256((size_t) nm_main * unit(x));
+                                    }
+                                }
+                            }
+                        }
+                        if (trimmed_total > 0) {
+                            std::fprintf(stderr, "ds4: pair %zu slab arena booted cleanly after trimming %d expert(s) for physical VRAM fit\n",
+                                         gi, trimmed_total);
+                        }
+                        break;
+                    }
+                    for (size_t mi = 0; mi < (size_t) fail_mi; ++mi) {
+                        if (slabs[mi] != nullptr) {
+                            cudaSetDevice(devs[(size_t) gmem[mi]].id);
+                            cudaFree(slabs[mi]);
+                        }
+                    }
+                    // Trim 1 expert from the group's largest-n_main layer (trunk preferred) to stay group-consistent
+                    int best_li = -1, best_main = 4;
+                    for (int pass_mtp = 0; pass_mtp < 2 && best_li < 0; ++pass_mtp) {
+                        for (size_t li = 0; li < L.size(); ++li) {
+                            const Layer& l = L[li];
+                            if (l.grp != (int) gi || (pass_mtp == 0 && l.mtp)) continue;
+                            const int ns = std::min(l.n_vram, l.n_exp);
+                            const int nm_main = ns - std::min(ns, n_tail[li]);
+                            if (nm_main > best_main) {
+                                best_main = nm_main;
+                                best_li = (int) li;
+                            }
+                        }
+                    }
+                    if (best_li < 0) break;   // fall back cleanly to per-layer cudaMalloc
+                    L[(size_t) best_li].n_vram = std::min(L[(size_t) best_li].n_vram, L[(size_t) best_li].n_exp) - 1;
+                    ++trimmed_total;
+                }
+            }
+        }
+#endif
         for (Layer& l : L) {
             // the hottest experts of the profile first, then by index
             std::vector<int> order((size_t) l.n_exp);
@@ -7306,6 +7419,7 @@ struct Model::Impl {
             l.pv_n = l.n_slots;
             for (int m = 0; m < l.nm && l.n_main > 0; ++m) {
                 Layer& x = member(l, m);
+                if (x.vram_base != nullptr) continue;   // already placed in contiguous per-device slab arena
                 Dev& d = devs[(size_t) x.dev];
                 cudaSetDevice(d.id);
                 void* v = nullptr;
