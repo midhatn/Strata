@@ -31,6 +31,7 @@
 #include "ds4_evt.hpp"
 #include "ds4_marks.hpp"
 #include "ds4_model.hpp"
+#include "ds4_pld.hpp"
 #include "ds4_experts_rule.hpp"
 #include "ds4_os.hpp"
 #include "strata/platform/io_priority.hpp"
@@ -280,60 +281,10 @@ static unsigned long long rt_seq() {
 #endif
 }
 static double rt_now() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-// Zero-VRAM Suffix / N-gram Lookahead (100% lossless bit-exact via Model::verify, 0 bytes VRAM, ~2 us lookup).
-// Matches recent exact suffixes (len 4..6) in token history and proposes up to max_drafts following tokens.
-// Includes adaptive backoff when acceptance is low so it never slows non-repetitive text.
-struct SuffixDrafter {
-    bool enabled = false;
-    int max_drafts = 4;
-    long long rounds = 0, offered = 0, accepted = 0;
-    int win_off = 0, win_acc = 0, win_rounds = 0;
-    int backoff_left = 0;
-
-    bool propose(const std::vector<int32_t>& hist, int tok, int room, std::vector<int>& out) {
-        out.clear();
-        if (!enabled || room <= 2) return false;
-        if (backoff_left > 0) {
-            --backoff_left;
-            return false;
-        }
-        const int n = (int) hist.size();
-        if (n < 8) return false;
-        const int lim_back = std::max(0, n - 4096);
-        const int cap = std::min(max_drafts, room - 1);
-        for (int L = 10; L >= 6; --L) {
-            if (n < L + 1) continue;
-            for (int pos = n - 3; pos >= lim_back + L - 1; --pos) {
-                if (hist[(size_t) pos] != tok) continue;
-                bool ok = true;
-                for (int k = 1; k < L; ++k) {
-                    if (hist[(size_t) (pos - k)] != hist[(size_t) (n - k)]) { ok = false; break; }
-                }
-                if (ok) {
-                    const int avail = std::min(cap, n - 1 - pos);
-                    if (avail >= 2) {
-                        for (int j = 0; j < avail; ++j) out.push_back(hist[(size_t) (pos + 1 + j)]);
-                        return true;
-                    }
-                }
-            }
-        }
-        return false;
-    }
-
-    void record(int off, int acc) {
-        ++rounds;
-        offered += off;
-        accepted += acc;
-        win_off += off;
-        win_acc += acc;
-        ++win_rounds;
-        if (win_rounds >= 4) {
-            if (win_off > 0 && (double) win_acc / (double) win_off < 0.65) backoff_left = 32;
-            win_off = win_acc = win_rounds = 0;
-        }
-    }
-} g_suffix;
+// O(1) Hash-Indexed Full-1M-Ctx Prompt-Lookup / Suffix Drafter (DS4_PLD=1 / --suffix-lookahead).
+// Zero VRAM, < 15 us O(1) lookup, exact lossless verification for both temperature == 0 and temperature > 0.
+static strata::ds4::PldDrafter g_suffix;
+static bool g_suffix_cli_val = false;
 
 // Adaptive backoff for DSpark on tight-VRAM cards (<=16 GiB): compares rolling ms/tok of speculative rounds
 // vs plain steps and backs off temporarily when drafting loses on the current workload.
@@ -383,6 +334,34 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
            int& accepted, std::string& err, float cum_min = -1.0f) {
     out.clear();
     offered = accepted = 0;
+    const auto try_pld_round = [&](bool& ran) -> bool {
+        ran = false;
+        if (!spec || room <= 2 || !g_suffix.cfg.enabled) return true;
+        std::vector<int> sdrafts;
+        const int seq_id = m.seq_count() > 0 ? m.seq_bound() : 0;
+        if (!g_suffix.propose(seq_id, m.tokens(), tok, std::min(room, g_spec_depth + 1), sdrafts)) return true;
+        int acc = 0, next = -1;
+        m.clear_draft_q();   // point-mass q(d)=1.0 -> exact lossless verify for both T==0 and T>0
+        const double rt1 = rt_now();
+        if (!m.verify(tok, sdrafts, temperature, top_p, top_k, min_p, seed, counter, acc, next, err)) return false;
+        g_rt.verify += rt_now() - rt1;
+        ++g_rt.spec_rounds;
+        ++g_rt.rounds;
+        g_suffix.record(seq_id, (int) sdrafts.size(), acc);
+        counter += (unsigned long long) acc + 1;
+        for (int i = 0; i < acc; ++i) out.push_back(sdrafts[(size_t) i]);
+        out.push_back(next);
+        offered = (int) sdrafts.size();
+        accepted = acc;
+        ran = true;
+        return true;
+    };
+    // Try O(1) Prompt-Lookup Drafting BEFORE DSpark on exact hit (0 ms draft cost, exact lossless at any temperature)
+    if (g_suffix.cfg.enabled && g_suffix.cfg.try_before_dspark) {
+        bool pld_ran = false;
+        if (!try_pld_round(pld_ran)) return false;
+        if (pld_ran) return true;
+    }
     const bool try_dspark = spec && room > 1 && m.draft_block() > 0 && g_dspark_adapt.should_draft();
     if (try_dspark) {
         std::vector<int> drafts;
@@ -428,24 +407,10 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
             return true;
         }
     }
-    // Zero-VRAM Suffix Lookahead fallback (100% lossless bit-exact via Model::verify, greedy, 0 bytes VRAM)
-    if (spec && temperature <= 0.0f && room > 2 && g_suffix.enabled) {
-        std::vector<int> sdrafts;
-        if (g_suffix.propose(m.tokens(), tok, room, sdrafts)) {
-            int acc = 0, next = -1;
-            const double rt1 = rt_now();
-            if (!m.verify(tok, sdrafts, temperature, top_p, top_k, min_p, seed, counter, acc, next, err)) return false;
-            g_rt.verify += rt_now() - rt1;
-            ++g_rt.spec_rounds;
-            ++g_rt.rounds;
-            g_suffix.record((int) sdrafts.size(), acc);
-            counter += (unsigned long long) acc + 1;
-            for (int i = 0; i < acc; ++i) out.push_back(sdrafts[(size_t) i]);
-            out.push_back(next);
-            offered = (int) sdrafts.size();
-            accepted = acc;
-            return true;
-        }
+    if (g_suffix.cfg.enabled && !g_suffix.cfg.try_before_dspark) {
+        bool pld_ran = false;
+        if (!try_pld_round(pld_ran)) return false;
+        if (pld_ran) return true;
     }
     const double rt2 = rt_now();
     const unsigned long long rs2 = rt_seq();
@@ -1893,13 +1858,24 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::vector<std::vector<int>> drafts((size_t) nn);
             std::vector<std::vector<float>> confs((size_t) nn);
             std::vector<char> tried((size_t) nn, 0);
+            std::vector<char> pld_used((size_t) nn, 0);
             std::vector<int> rooms((size_t) nn, 1), dsv, dys, dix;   // (the ones that draft: conversation, y, index)
             bool any = false, failed = false;
             for (int i = 0; i < nn; ++i) {
                 Act& a = *need[(size_t) i];
                 int room = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.seq_pos(a.seq));
                 rooms[(size_t) i] = room = std::min(room, share);
-                if (!((a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool && room > 1 && m.draft_block() > 0)) continue;
+                const bool want_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
+                if (!want_spec) continue;
+                if (g_suffix.cfg.enabled && g_suffix.cfg.try_before_dspark && room > 2) {
+                    if (g_suffix.propose(a.seq, m.seq_tokens(a.seq), a.tok, std::min(room, g_spec_depth + 1),
+                                         drafts[(size_t) i])) {
+                        pld_used[(size_t) i] = 1;
+                        any = true;
+                        continue;
+                    }
+                }
+                if (!(room > 1 && m.draft_block() > 0)) continue;
                 tried[(size_t) i] = 1;
                 dsv.push_back(a.seq);
                 dys.push_back(a.tok);
@@ -1998,7 +1974,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                             a.counter += (unsigned long long) acc + 1;
                             a.d_off += (long long) d.size();
                             a.d_acc += acc;
-                            a.cool = tried[(size_t) i] && d.empty();
+                            if (pld_used[(size_t) i]) g_suffix.record(a.seq, (int) d.size(), acc);
+                            a.cool = tried[(size_t) i] && !pld_used[(size_t) i] && d.empty();
                             a.got.assign(d.begin(), d.begin() + acc);
                             a.got.push_back(next);
                             std::reverse(a.got.begin(), a.got.end());
@@ -2903,7 +2880,7 @@ int main(int argc, char** argv) {
         else if (a == "--threads") o.threads = val("--threads") != "off";
         else if (a == "--vision") o.vision = val("--vision") != "off";
         else if (a == "--suffix-lookahead") {
-            g_suffix.enabled = val("--suffix-lookahead") != "off";
+            g_suffix_cli_val = val("--suffix-lookahead") != "off";
             g_suffix_cli_set = true;
         }
         else if (a == "--vision-mode") {
@@ -2989,10 +2966,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
         return 1;
     }
-    if (!g_suffix_cli_set) {
-        if (const char* ev = std::getenv("DS4_SUFFIX")) g_suffix.enabled = std::atoi(ev) != 0;
-        else g_suffix.enabled = m.is_tight_vram();
-    }
+    g_suffix.configure_from_env(g_suffix_cli_set, g_suffix_cli_val, m.is_tight_vram(), m.draft_block() > 0);
     if (m.is_tight_vram() && m.draft_block() > 0 && std::getenv("DS4_NO_DSPARK_BACKOFF") == nullptr) {
         g_dspark_adapt.active = true;
     }

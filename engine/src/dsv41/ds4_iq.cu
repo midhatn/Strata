@@ -4130,12 +4130,20 @@ bool q5k_wmma_enabled() {
 #endif
 }
 
+int q5k_wmma_min_t() {
+    static const int v = [] {
+        const char* e = std::getenv("DS4_Q5K_WMMA_MIN_T");
+        return e != nullptr ? std::max(16, std::atoi(e)) : 24;
+    }();
+    return v;
+}
+
 bool gemm_q5k_wmma(const uint8_t* w, size_t ld, int k, int n, int ncol,
                    const float* xf, size_t xf_cs, uint16_t* xh_scratch, size_t xh_bytes,
                    float* y, size_t ycs, const float* bias, float alpha, bool reuse_xh, cudaStream_t s) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     if (!q5k_wmma_enabled() || w == nullptr || xf == nullptr || xh_scratch == nullptr || y == nullptr) return false;
-    if (k < 256 || k % 256 != 0 || n <= 0 || ncol < 16) return false;
+    if (k < 256 || k % 256 != 0 || n <= 0 || ncol < q5k_wmma_min_t()) return false;
     if (((uintptr_t) w & 15u) != 0 || (ld & 15u) != 0 || ((uintptr_t) xh_scratch & 15u) != 0) return false;
     const size_t need_xh = (size_t) ncol * (size_t) k * sizeof(uint16_t);
     if (need_xh > xh_bytes) return false;

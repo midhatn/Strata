@@ -3959,7 +3959,9 @@ struct Model::Impl {
                 std::memset(d.hand_flag[pp], 0, 32 * sizeof(unsigned));
             }
             if (has_tap && !dalloc(d, d.tap, (size_t) tap_cap * D, err)) return false;
-            if ((g.n_mtp > 0 || tight_prof().suffix_lookahead) && (int) di == head_dev &&
+            const bool pld_on = (std::getenv("DS4_PLD") != nullptr && std::atoi(std::getenv("DS4_PLD")) != 0) ||
+                                (std::getenv("DS4_SUFFIX") != nullptr && std::atoi(std::getenv("DS4_SUFFIX")) != 0);
+            if ((g.n_mtp > 0 || tight_prof().suffix_lookahead || pld_on) && (int) di == head_dev &&
                 (!dalloc(d, d_confv, kWin, err) || !dalloc(d, d_ints, (size_t) 4 * kWin, err) || !dalloc(d, d_specq, kWin, err)))
                 return false;
             if (g.n_mtp > 0 && (!dalloc(d, d.mtp_meta_d, 2, err) || !halloc(d.mtp_meta_h, 32, err) ||
@@ -6163,7 +6165,9 @@ struct Model::Impl {
                 }
             }
             if (!dalloc(d, l.win, (size_t) g.win * win_rb(), err, &d.caches)) return false;
-            if ((g.n_mtp > 0 || tight_prof().suffix_lookahead) && !l.mtp) {
+            const bool pld_bak = (std::getenv("DS4_PLD") != nullptr && std::atoi(std::getenv("DS4_PLD")) != 0) ||
+                                 (std::getenv("DS4_SUFFIX") != nullptr && std::atoi(std::getenv("DS4_SUFFIX")) != 0);
+            if ((g.n_mtp > 0 || tight_prof().suffix_lookahead || pld_bak) && !l.mtp) {
                 if (!dalloc(d, l.ring_bak, (size_t) kWin * win_rb(), err)) return false;
                 // (--parallel: a multi step's verify windows share the window's rows - the ring's backups and the
                 //  compressor's rows by row - and each its own compressor snapshot, one a conversation; Project Maya #611)
@@ -16410,7 +16414,7 @@ struct Model::Impl {
         // round 14.49 -> 13.46; the verify window's head 3.48 -> 2.68 ms, the same logits.  DS4_HEAD_PER overrides.)
         const char* head_per_env = std::getenv("DS4_HEAD_PER");
         const bool q5k_head_wmma = (d.head.fmt == gg::kFmtGG && d.head.K == gg::iq::kQ5_K &&
-                                    gg::iq::q5k_wmma_enabled() && rows >= 16);
+                                    gg::iq::q5k_wmma_enabled() && rows >= gg::iq::q5k_wmma_min_t());
         const int per = d.head.fmt != 0 ? (head_per_env != nullptr ? std::atoi(head_per_env) :
 #if defined(STRATA_METAL)
                                                                                    4   // (8 columns a pass on Metal moved the KL by +0.002: the mvn8 kernel sums in another order)
@@ -18581,7 +18585,10 @@ struct Model::Impl {
             err = "a multi step of " + std::to_string(T) + " rows";
             return false;
         }
-        if (spec && (g.n_mtp == 0 || n > std::max(1, o.seqs))) {
+        const bool has_spec_bak = (g.n_mtp > 0 || tight_prof().suffix_lookahead ||
+                                   (std::getenv("DS4_PLD") != nullptr && std::atoi(std::getenv("DS4_PLD")) != 0) ||
+                                   (std::getenv("DS4_SUFFIX") != nullptr && std::atoi(std::getenv("DS4_SUFFIX")) != 0));
+        if (spec && (!has_spec_bak || n > std::max(1, o.seqs))) {
             err = "a multi step's verify windows without their backups";
             return false;
         }
