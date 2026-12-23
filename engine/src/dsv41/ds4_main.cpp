@@ -1218,8 +1218,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 took = true;
                 continued = false;
             } else {
-                from = n_state;
-                continued = true;
+                from = (size_t) m.pos();
+                continued = (from == n_state && n_state > 0);
             }
         }
         else {
@@ -1394,6 +1394,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 break;
             }
             if (done - start >= piece) break;
+            while (next_cut < cuts.size() && (size_t) cuts[next_cut].pos <= done) ++next_cut;
             size_t n = std::min<size_t>({(size_t) m.feed_unit(), total - done, piece - (done - start)});
             if (next_cut < cuts.size() && (size_t) cuts[next_cut].pos < done + n) n = (size_t) cuts[next_cut].pos - done;
             // (the rest of the prompt in one read that keeps the restore points left on the way, where that costs at most
@@ -1409,11 +1410,19 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                     cuts[0].shared && (size_t) cuts[0].pos >= prefix_min;
             const bool keep_start = !start_stop && prefix_max > 0 && from == 0 && next_cut == 0 && next_cut < cuts.size() &&
                                     cuts[0].shared && (size_t) cuts[0].pos >= prefix_min;
-            if (next_cut < cuts.size() && !last_window && !start_kept && piece >= rest && rest <= (size_t) m.feed_unit()) {
+            if (next_cut < cuts.size() && !last_window && !start_kept && piece >= rest && rest <= (size_t) m.feed_unit() &&
+                (size_t) m.pos() == done) {
                 std::vector<int64_t> rel;
-                for (size_t j = next_cut; j < cuts.size(); ++j) rel.push_back(cuts[j].pos - (int64_t) done);
-                if (m.marks_inside((int) rest, rel))
-                    for (size_t j = next_cut; j < cuts.size(); ++j) inner.push_back({cuts[j].pos, cuts[j].shared});
+                std::vector<std::pair<int64_t, bool>> cand_inner;
+                int64_t prev_pos = (int64_t) done;
+                for (size_t j = next_cut; j < cuts.size(); ++j) {
+                    const int64_t cp = cuts[j].pos;
+                    if (cp <= prev_pos || cp >= (int64_t) total - 1) continue;
+                    rel.push_back(cp - (int64_t) done);
+                    cand_inner.push_back({cp, cuts[j].shared});
+                    prev_pos = cp;
+                }
+                if (!rel.empty() && m.marks_inside((int) rest, rel)) inner = std::move(cand_inner);
             }
             if (!inner.empty()) n = rest;
             // (the prompt's end: the last token in the same run, the checkpoint before it kept on the way)
@@ -2140,6 +2149,14 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 in.forget(r.rid);
                 return;
             }
+            // Check for any free slot BEFORE draining DS4_PIPE or mutating bindings.
+            if (std::find(seq_rid.begin(), seq_rid.end(), -1LL) == seq_rid.end()) {
+                waiting.push_front(ln);
+                return;
+            }
+            // Drain any in-flight DS4_PIPE stages BEFORE scanning/binding idle slots so seq_park/seq_unpark
+            // can never race with bind(s) and corrupt a slot's pos/toks (BUG-25).
+            pipe_drain();
             // the conversation: the idle one the prompt reuses the most of (its whole state continued, else a
             // checkpoint it can go back to), else matching cache_key, else an empty one, else the least recently used
             int best = -1;
@@ -2209,8 +2226,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     }
                 }
                 if (best_leader != nullptr) {
-                    // Ensure the leader actually checkpoints best_target if it is an interior point
-                    if (best_target < best_leader->r.ids.size() - 1 && m.marks_cap() > 0) {
+                    // Ensure the leader actually checkpoints best_target if it is a strictly interior point
+                    if (best_target > best_leader->P.done && best_target + 1 < best_leader->r.ids.size() && m.marks_cap() > 0) {
                         bool found_cut = false;
                         for (size_t ci = best_leader->P.next_cut; ci < best_leader->P.cuts.size(); ++ci) {
                             if ((size_t) best_leader->P.cuts[ci].pos == best_target) {
@@ -2219,7 +2236,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                 break;
                             }
                         }
-                        if (!found_cut) {
+                        if (!found_cut &&
+                            best_leader->P.cuts.size() - best_leader->P.next_cut < (size_t) strata::ds4::kMarksMax) {
                             auto it = best_leader->P.cuts.begin() + (long) best_leader->P.next_cut;
                             while (it != best_leader->P.cuts.end() && (size_t) it->pos < best_target) ++it;
                             best_leader->P.cuts.insert(it, strata::ds4::MarkAt{(int64_t) best_target, true});
