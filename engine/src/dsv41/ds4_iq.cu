@@ -3671,6 +3671,20 @@ static bool try_launch(const SetArgs& a, cudaStream_t s, const int* h_bounds) {
 }  // namespace iq1_wmma
 #endif
 
+static bool light_has_work(const SetArgs& a, int lrows, const int* h_bounds) {
+    static const bool skip_empty = [] {
+        const char* e = std::getenv("DS4_LIGHT_SKIP");
+        if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
+        return true;   // default ON: skip empty light_q8 + light_set launches during prefill
+    }();
+    if (!skip_empty || h_bounds == nullptr || a.n_exp <= 0) return true;
+    for (int e = 0; e < a.n_exp; ++e) {
+        const int ne = h_bounds[e + 1] - h_bounds[e];
+        if (ne > 0 && ne <= lrows) return true;
+    }
+    return false;
+}
+
 bool set_gate_up(const SetArgs& a, cudaStream_t s, const int* h_bounds) {
 #if defined(STRATA_METAL)
     if (a.hbounds != nullptr && ::strata::dsv41::metal_host::iq_set_gu(a.wbase, a.stride, a.tr, a.hbounds, a.n_exp, a.total_rows, a.n_embd, a.n_ff, a.limit, a.xf, a.ldx, a.idx, a.h, a.ldo, a.tg, a.td))
@@ -3680,9 +3694,14 @@ bool set_gate_up(const SetArgs& a, cudaStream_t s, const int* h_bounds) {
     if (a.n_embd % 256 != 0 || a.n_ff % BN != 0) return false;
     SetArgs t = a;
     const int lrows = light_rows_taken(a.max_rows);
-    if (lrows > 0 && light_gate_up(a, s)) {   // the experts of <= lrows rows; the tiles take > lrows
-        if (a.max_rows <= lrows) return true;
-        t.skip_le = lrows;
+    if (lrows > 0) {
+        if (!light_has_work(a, lrows, h_bounds)) {
+            if (a.max_rows <= lrows) return true;
+            t.skip_le = lrows;
+        } else if (light_gate_up(a, s)) {   // the experts of <= lrows rows; the tiles take > lrows
+            if (a.max_rows <= lrows) return true;
+            t.skip_le = lrows;
+        }
     }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     if (iq1_wmma::try_launch<true>(t, s, h_bounds)) return true;
@@ -3704,9 +3723,14 @@ bool set_down(const SetArgs& a, cudaStream_t s, const int* h_bounds) {
     if (a.n_ff % 256 != 0 || a.n_embd % BN != 0) return false;
     SetArgs t = a;
     const int lrows = light_rows_taken(a.max_rows);
-    if (lrows > 0 && light_down(a, s)) {
-        if (a.max_rows <= lrows) return true;
-        t.skip_le = lrows;
+    if (lrows > 0) {
+        if (!light_has_work(a, lrows, h_bounds)) {
+            if (a.max_rows <= lrows) return true;
+            t.skip_le = lrows;
+        } else if (light_down(a, s)) {
+            if (a.max_rows <= lrows) return true;
+            t.skip_le = lrows;
+        }
     }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     if (iq1_wmma::try_launch<false>(t, s, h_bounds)) return true;

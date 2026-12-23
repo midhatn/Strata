@@ -19784,7 +19784,7 @@ struct Model::Impl {
     // (a verify window - spec_win - keeps its backups at its rows r0 .. of the ring's and the compressor's rows, and
     //  the compressor's state in snapshot `snap`: a multi step's windows each their own)
     bool attn_core(Layer& l, int mi, Dev& d, int64_t p0, int T, int r0, const WinPlan& wp, const AttnSeq& A,
-                   std::string& err, int snap = 0) {
+                   std::string& err, int snap = 0, const Finish* q_fin = nullptr) {
         cudaStream_t s = d.st;
         const int D = g.dim, HD = g.hd, NHL = l.ahn, HQ = NHL * HD;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
@@ -19800,7 +19800,6 @@ struct Model::Impl {
         // the window rows: the ring's (positions p0 - win ..) then this window's, each query its own 128.  A DSpark
         // block's ring holds the trunk's main KV (positions <= p0 - 1, seeded); its block of drafts attends to all of
         // that ring and to the whole block, and leaves the ring as it was
-        ring_to_ext(A.win, d.ext, l.mtp ? (int64_t) g.win : p0, g.win, HD, s);   // (a block's ring: its rows as they lie)
         Finish fk;
         fk.w = l.kv_norm;
         fk.eps = g.eps;
@@ -19811,8 +19810,23 @@ struct Model::Impl {
         fk.quant = 1;
         fk.dst = d.ext + (size_t) g.win * HD;
         fk.dst_stride = HD;
-        finish(kvr, T, HD, HD, fk, s);
-        if (!l.mtp) ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak + (size_t) r0 * win_rb() : nullptr);
+        static const bool kv_one_on = [] {
+            const char* e = std::getenv("DS4_KV_ONE");
+            return e == nullptr || std::atoi(e) != 0;   // default ON (0-ULP fused ring+KV+Q)
+        }();
+#if !defined(STRATA_METAL)
+        if (kv_one_on && !l.mtp && T >= 1 && T <= g.win && dump_s == nullptr) {
+            kv_rows(A.win, d.ext, p0, g.win, HD, kvr, HD, HD, fk, T,
+                    spec_win ? l.ring_bak + (size_t) r0 * win_rb() : nullptr, s,
+                    q_fin != nullptr && NHL > 0 ? q : nullptr, q_fin != nullptr && NHL > 0 ? T * NHL : 0, HD, q_fin);
+        } else
+#endif
+        {
+            if (q_fin != nullptr && NHL > 0) finish(q, T * NHL, HD, HD, *q_fin, s);
+            ring_to_ext(A.win, d.ext, l.mtp ? (int64_t) g.win : p0, g.win, HD, s);   // (a block's ring: its rows as they lie)
+            finish(kvr, T, HD, HD, fk, s);
+            if (!l.mtp) ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak + (size_t) r0 * win_rb() : nullptr);
+        }
         dump_sub(d, "kv_win", l.il, p0, T, d.ext + (size_t) g.win * HD, (size_t) T * HD * 4);
         dump_sub(d, "ext", l.il, p0, T, d.ext, ((size_t) g.win + T) * HD * 2);   // (BF16 rows: the ring's, then this window's)
         AttnRows ar;
@@ -20600,26 +20614,44 @@ struct Model::Impl {
         dump_sub(d, "h_in", l.il, p0, T, d.h, (size_t) T * H * D * 4);
         dump_sub(d, "ring_in", l.il, p0, T, l.win, (size_t) g.win * kv_row_bytes(kKvFp8, HD));
         // attention
+        static const bool hc_msn_on = [] {
+            const char* e = std::getenv("DS4_HC_MSN");
+            return e == nullptr || std::atoi(e) != 0;   // default ON (0-ULP fused hc_mix_split + hc_pre_norm)
+        }();
 #if defined(STRATA_METAL)
         hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hca_scale, l.hca_base, H,
                      g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb, s);
-#else
-        if (l.hca_fn_bf16 != nullptr) {
-            if (l.hca_fn_is_fp16)
-                hc_mix_split_fp16(d.h, l.hca_fn_bf16, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps,
-                                  d.a_pre, d.a_post, d.a_comb, s);
-            else
-                hc_mix_split_bf16(d.h, l.hca_fn_bf16, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps,
-                                  d.a_pre, d.a_post, d.a_comb, s);
-        } else
-            hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps,
-                         d.a_pre, d.a_post, d.a_comb, s);
-#endif
-        dump_sub(d, "a_mix", l.il, p0, T, d.mix, (size_t) T * 32 * 4);
-        dump_sub(d, "a_pre", l.il, p0, T, d.a_pre, (size_t) T * 8 * 4);
-        dump_sub(d, "a_post", l.il, p0, T, d.a_post, (size_t) T * 8 * 4);
-        dump_sub(d, "a_comb", l.il, p0, T, d.a_comb, (size_t) T * 64 * 4);
         hc_pre_norm(d.h, d.pre, l.attn_norm, D, H, T, g.eps, d.x, s);
+#else
+        if (hc_msn_on && H == 4 && dump_s == nullptr) {
+            HcMsn hm{};
+            hm.fn = l.hca_fn_bf16 == nullptr ? l.hca_fn : nullptr;
+            hm.fn16 = l.hca_fn_bf16;
+            hm.fn_is_fp16 = l.hca_fn_is_fp16 ? 1 : 0;
+            hm.n_mix = (2 + H) * H;
+            hm.mix_eps = g.eps;
+            hm.cnt = d.hccnt;
+            hm.f = {d.mix, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb,
+                    nullptr, d.h, d.pre, l.attn_norm, D, g.eps, d.x};
+            hc_msn(hm, s, T);
+        } else {
+            if (l.hca_fn_bf16 != nullptr) {
+                if (l.hca_fn_is_fp16)
+                    hc_mix_split_fp16(d.h, l.hca_fn_bf16, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps,
+                                      d.a_pre, d.a_post, d.a_comb, s);
+                else
+                    hc_mix_split_bf16(d.h, l.hca_fn_bf16, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps,
+                                      d.a_pre, d.a_post, d.a_comb, s);
+            } else
+                hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps,
+                             d.a_pre, d.a_post, d.a_comb, s);
+            dump_sub(d, "a_mix", l.il, p0, T, d.mix, (size_t) T * 32 * 4);
+            dump_sub(d, "a_pre", l.il, p0, T, d.a_pre, (size_t) T * 8 * 4);
+            dump_sub(d, "a_post", l.il, p0, T, d.a_post, (size_t) T * 8 * 4);
+            dump_sub(d, "a_comb", l.il, p0, T, d.a_comb, (size_t) T * 64 * 4);
+            hc_pre_norm(d.h, d.pre, l.attn_norm, D, H, T, g.eps, d.x, s);
+        }
+#endif
         dump_sub(d, "pre_in", l.il, p0, T, d.pre, (size_t) T * 8 * 4);
         dump_sub(d, "attn_x", l.il, p0, T, d.x, (size_t) T * D * 4);
         {
@@ -20642,6 +20674,12 @@ struct Model::Impl {
         fq.eps = g.eps;
         finish(d.qr, T, g.q_lora, g.q_lora, fq, s);
         dump_sub(d, "qr", l.il, p0, T, d.qr, (size_t) T * g.q_lora * 4);
+        static const bool fin_fold_on = [] {
+            const char* e = std::getenv("DS4_FIN_FOLD");
+            return e == nullptr || std::atoi(e) != 0;   // default ON (0-ULP fold finish(q) into kv_rows)
+        }();
+        Finish fr_fold{};
+        bool q_folded = false;
         if (NHL > 0) {
             if (!mv(d, {job(l.wq_b, d.qr, d.q, T, g.q_lora, HQ)}, err)) return false;
             Finish fr;
@@ -20650,7 +20688,10 @@ struct Model::Impl {
             if (l.mtp && d.mtp_pos_ptr != nullptr) fr.pos_ptr = d.mtp_pos_ptr;
             fr.vpp = NHL;
             fr.freqs = freqs;
-            if (wp.nrow == 0) finish(d.q, T * NHL, HD, HD, fr, s);
+            if (wp.nrow == 0 && fin_fold_on && !l.mtp && dump_s == nullptr) {
+                fr_fold = fr;
+                q_folded = true;
+            } else if (wp.nrow == 0) finish(d.q, T * NHL, HD, HD, fr, s);
             else if (ma) {
                 FinishRows fp;
                 for (int t = 0; t < T; ++t) fp.pos[t] = (int) wp.rpos[t];
@@ -20665,9 +20706,9 @@ struct Model::Impl {
                     finish(d.q + (size_t) t * HQ, NHL, HD, HD, fr, s);
                 }
         }
-        if (NHL > 0) dump_sub(d, "q", l.il, p0, T, d.q, (size_t) T * HQ * 4);
+        if (NHL > 0 && !q_folded) dump_sub(d, "q", l.il, p0, T, d.q, (size_t) T * HQ * 4);
         if (wp.nrow == 0) {
-            if (!attn_core(l, mi, d, p0, T, 0, wp, attn_bound(l), err)) return false;
+            if (!attn_core(l, mi, d, p0, T, 0, wp, attn_bound(l), err, 0, q_folded ? &fr_fold : nullptr)) return false;
         } else if (ma) {
             if (!attn_multi(L0, mi, d.mplan, wp, err)) return false;
             if (!multi_put(l, mi, d, wp, err)) return false;
@@ -20690,33 +20731,59 @@ struct Model::Impl {
             if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
         } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
         dump_sub(d, "ao", l.il, p0, T, d.ao, (size_t) T * D * 4);
+        static const bool ar_post_on = [] {
+            const char* e = std::getenv("DS4_AR_POST");
+            return e == nullptr || std::atoi(e) != 0;   // default ON (1-launch NV6 P2P AR+hc_post for T<=8, 0-ULP)
+        }();
+        bool attn_post_done = false;
         if (nm > 1) {
             const unsigned sq_ar = ++d.ar_seq;
             const unsigned off_ar = d.mtp_ar_ptr != nullptr ? ++d.mtp_ar_off : 0u;
-            allreduce(d.ao, T * D, ag, mi, sq_ar, d.xcnt, s, d.mtp_ar_ptr, off_ar);
+            if (ar_post_on && dump_s == nullptr) {
+                const HcPost ahp{d.h, d.a_post, d.a_comb, D, H, d.h2};
+                attn_post_done = allreduce_post(d.ao, T * D, ag, mi, sq_ar, d.xcnt, s, ahp, d.mtp_ar_ptr, off_ar);
+            }
+            if (!attn_post_done)
+                allreduce(d.ao, T * D, ag, mi, sq_ar, d.xcnt, s, d.mtp_ar_ptr, off_ar);
         }
-        hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
+        if (!attn_post_done) hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
         dump_sub(d, "h_attn", l.il, p0, T, d.h, (size_t) T * H * D * 4);
         prof_mark(d, 1);
         // the MoE
+        bool ffn_pre_copied = false;
 #if defined(STRATA_METAL)
         hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hcf_scale, l.hcf_base, H,
                      g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, s);
-#else
-        if (l.hcf_fn_bf16 != nullptr) {
-            if (l.hcf_fn_is_fp16)
-                hc_mix_split_fp16(d.h, l.hcf_fn_bf16, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps,
-                                  d.f_pre, d.f_post, d.f_comb, s);
-            else
-                hc_mix_split_bf16(d.h, l.hcf_fn_bf16, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps,
-                                  d.f_pre, d.f_post, d.f_comb, s);
-        } else
-            hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps,
-                         d.f_pre, d.f_post, d.f_comb, s);
-#endif
         hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
+#else
+        if (hc_msn_on && H == 4 && dump_s == nullptr) {
+            HcMsn hm{};
+            hm.fn = l.hcf_fn_bf16 == nullptr ? l.hcf_fn : nullptr;
+            hm.fn16 = l.hcf_fn_bf16;
+            hm.fn_is_fp16 = l.hcf_fn_is_fp16 ? 1 : 0;
+            hm.n_mix = (2 + H) * H;
+            hm.mix_eps = g.eps;
+            hm.cnt = d.hccnt;
+            hm.f = {d.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb,
+                    d.pre, d.h, d.a_pre, l.ffn_norm, D, g.eps, d.x};
+            hc_msn(hm, s, T);
+            ffn_pre_copied = true;
+        } else {
+            if (l.hcf_fn_bf16 != nullptr) {
+                if (l.hcf_fn_is_fp16)
+                    hc_mix_split_fp16(d.h, l.hcf_fn_bf16, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps,
+                                      d.f_pre, d.f_post, d.f_comb, s);
+                else
+                    hc_mix_split_bf16(d.h, l.hcf_fn_bf16, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps,
+                                      d.f_pre, d.f_post, d.f_comb, s);
+            } else
+                hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps,
+                             d.f_pre, d.f_post, d.f_comb, s);
+            hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
+        }
+#endif
         dump_sub(d, "f_pre", l.il, p0, T, d.f_pre, (size_t) T * 8 * 4);
         dump_sub(d, "f_post", l.il, p0, T, d.f_post, (size_t) T * 8 * 4);
         dump_sub(d, "f_comb", l.il, p0, T, d.f_comb, (size_t) T * 64 * 4);
@@ -20751,13 +20818,23 @@ struct Model::Impl {
             }
             if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, SFF, D)}, err)) return false;
             prof_mark(d, 2);
+            static const bool moe_late_part_on = [] {
+                const char* e = std::getenv("DS4_MOE_LATE_PART");
+                return e == nullptr || std::atoi(e) != 0;   // default ON: overlap CPU experts behind GPU down + NV6 AR
+            }();
+            static const bool late_post_on = [] {
+                const char* e = std::getenv("DS4_LATE_POST");
+                return e == nullptr || std::atoi(e) != 0;   // default ON: fuse CPU add + hc_post in 1 launch (0-ULP)
+            }();
+            const bool late = moe_late_part_on && nm > 1 && sq != 0 && resps != nullptr &&
+                              !d.mtp_graph_capturing && dump_s == nullptr && !ds4_dbg("DS4_DBG_MOE");
             const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
             if (T == 1 && moe_token_path) {
                 x3::MoeArgs ma;
                 ma.plan_ptr = d.plan_ptr;
                 ma.plan_w = d.rw;
-                ma.cpu_part = use_host ? resps[slot].part[0] : nullptr;
-                ma.cpu_flag = use_host ? &resps[slot].cpu[0] : nullptr;
+                ma.cpu_part = (use_host && !late) ? resps[slot].part[0] : nullptr;
+                ma.cpu_flag = (use_host && !late) ? &resps[slot].cpu[0] : nullptr;
                 ma.lay = lay;
                 ma.k = l.k_exp;
                 ma.n_embd = D;
@@ -20795,7 +20872,7 @@ struct Model::Impl {
                     m2.plan_ptr = LD.plan2;
                     gg::moe_gate_up(m2, d.x, d.xg, s);
                 }
-                if (use_host) wait_seq(&resps[slot].seq, sq, s);
+                if (use_host && !late) wait_seq(&resps[slot].seq, sq, s);
                 const double m2 = tlog2 ? now_ms() : 0.0;
                 prof_mark(d, 4);
                 if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
@@ -20826,10 +20903,10 @@ struct Model::Impl {
                 wa.n_groups = d.n_groups;
                 wa.plan_ptr = d.plan_ptr;
                 wa.plan_w = d.rw;
-                wa.cpu_part = use_host ? &resps[slot].part[0][0] : nullptr;
+                wa.cpu_part = (use_host && !late) ? &resps[slot].part[0][0] : nullptr;
                 wa.cpu_stride = kMaxDim;
-                wa.cpu_flag = use_host ? resps[slot].cpu : nullptr;
-                wa.wait_ptr = use_host ? &resps[slot].seq : nullptr;
+                wa.cpu_flag = (use_host && !late) ? resps[slot].cpu : nullptr;
+                wa.wait_ptr = (use_host && !late) ? &resps[slot].seq : nullptr;
                 wa.wait_val = sq;
                 wa.x = d.x;
                 wa.x_stride = (size_t) D;
@@ -20850,14 +20927,26 @@ struct Model::Impl {
                 }
             }
             if (lead) st.experts += (int64_t) T * l.k_exp;
+            const HcPost fhp{d.h, d.f_post, d.f_comb, D, H, d.h2};
+            bool moe_post_done = false;
             if (nm > 1) {
                 const unsigned sq_ar = ++d.ar_seq;
                 const unsigned off_ar = d.mtp_ar_ptr != nullptr ? ++d.mtp_ar_off : 0u;
-                allreduce(d.moe_out, T * D, ag, mi, sq_ar, d.xcnt, s, d.mtp_ar_ptr, off_ar);
+                if (ar_post_on && !late && dump_s == nullptr)
+                    moe_post_done = allreduce_post(d.moe_out, T * D, ag, mi, sq_ar, d.xcnt, s, fhp, d.mtp_ar_ptr, off_ar);
+                if (!moe_post_done)
+                    allreduce(d.moe_out, T * D, ag, mi, sq_ar, d.xcnt, s, d.mtp_ar_ptr, off_ar);
             }
-            hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
+            if (late) {
+                wait_seq(&resps[slot].seq, sq, s);
+                if (late_post_on)
+                    moe_post_done = late_post(d.moe_out, T, D, resps[slot].part[0], kMaxDim, resps[slot].cpu, fhp, s);
+                if (!moe_post_done)
+                    add_part_rows(d.moe_out, T, D, resps[slot].part[0], kMaxDim, resps[slot].cpu, s);
+            }
+            if (!moe_post_done) hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
             std::swap(d.h, d.h2);
-            CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
+            if (!ffn_pre_copied) CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
             prof_mark(d, 5);
             return true;
         }
@@ -20933,7 +21022,7 @@ struct Model::Impl {
             hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
             std::swap(d.h, d.h2);
             if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, l.il, p0, T);
-            CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
+            if (!ffn_pre_copied) CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
             return true;
         }
 #endif
@@ -21142,7 +21231,7 @@ struct Model::Impl {
         std::swap(d.h, d.h2);
         dump_sub(d, "h_out", l.il, p0, T, d.h, (size_t) T * H * D * 4);
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, l.il, p0, T);   // (post-layer residual, as the chunk path writes it)
-        CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
+        if (!ffn_pre_copied) CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
         if (phases && T == 1) {
             const double ph4 = now_ms();
             ph[0] += ph2 - ph0; ph[1] += ph3 - ph2; ph[2] += ph4 - ph3; if (ph_prev > 0 && ph0 - ph_prev < 5.0) ph[3] += ph0 - ph_prev; ph_prev = ph4; ++ph_n;

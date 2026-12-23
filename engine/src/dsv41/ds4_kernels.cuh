@@ -97,6 +97,45 @@ void hc_post_inplace(const float* y, float* h, const float* post, const float* c
 /// A chunk's hc_mix: the dots of each row with the n_mix weights already in mixes (a GEMM's, rows 32 apart), times
 /// rsqrt(mean(h_row^2) + eps) - hc_mix's value up to the dots' summation order.
 void hc_mix_scale(const float* h, int hcdim, int n_mix, int T, float eps, float* mixes, cudaStream_t s);
+/// (DS4_HC_MIX_FUSED) fused chunk hc_mix + rms scale in one read of h (hcdim % 256 == 0, 1 <= n_mix <= 32).
+bool hc_mix_scale_chunk(const float* h, const float* fn, int hcdim, int n_mix, int T, float eps, float* mixes,
+                        cudaStream_t s);
+/// (DS4_HC_MSN) Fused hc_mix + hc_split + hc_pre_norm (+ optional FFN pre_copy) in one launch for T=1..kWin (0-ULP).
+struct HcFuse {
+    const float* mixes = nullptr;
+    const float* scale = nullptr;
+    const float* base = nullptr;
+    int hc = 0, iters = 0;
+    float hc_eps = 0.0f;
+    float* pre = nullptr;
+    float* post = nullptr;
+    float* comb = nullptr;
+    float* pre_copy = nullptr;
+    const float* h = nullptr;
+    const float* mix = nullptr;
+    const float* w = nullptr;
+    int dim = 0;
+    float eps = 0.0f;
+    float* x = nullptr;
+};
+struct HcMsn {
+    const float* fn = nullptr;
+    const uint16_t* fn16 = nullptr;
+    int fn_is_fp16 = 0;   // 0: BF16, 1: FP16 (when fn16 != nullptr)
+    int n_mix = 0;
+    float mix_eps = 0.0f;
+    unsigned* cnt = nullptr;
+    HcFuse f;
+};
+void hc_msn(const HcMsn& a, cudaStream_t s, int T);
+/// (DS4_AR_POST / DS4_LATE_POST) Fused hc_post descriptor (0-ULP match to hc_post_kernel).
+struct HcPost {
+    const float* res = nullptr;
+    const float* post = nullptr;
+    const float* comb = nullptr;
+    int dim = 0, hc = 0;
+    float* out = nullptr;
+};
 
 /// y[t][r] = alpha * sum_k W[r][k] x[t][k], W F16 bits [n][k] (the indexer's weights_proj).
 void gemv_f16(const uint16_t* W, const float* x, int n, int k, int T, float alpha, float* y, cudaStream_t s);
@@ -214,6 +253,10 @@ bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, con
 void ring_to_ext(const uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, cudaStream_t s);
 void ext_to_ring(const uint16_t* ext, uint8_t* ring, int64_t p0, int n, int T, int d, cudaStream_t s,
                  uint8_t* backup = nullptr);
+/// (DS4_KV_ONE + DS4_FIN_FOLD) Fused ring_to_ext + finish(kvr -> ext[n..]) + ext_to_ring (+ optional finish(qx)) in 1 launch.
+void kv_rows(uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, float* x, int len, long long stride,
+             const Finish& f, int T, uint8_t* backup, cudaStream_t s, float* qx = nullptr, int nq = 0,
+             long long qstride = 0, const Finish* fq = nullptr);
 /// (DS4_MULTI_ATTN) Batched per-run ring <-> shared ext buffer transfers, per-row finish, and per-row iota.
 struct RingRuns {
     uint8_t* ring[kWin] = {};
@@ -396,5 +439,12 @@ struct ArGroup {
 constexpr int kArBlocks = 64;
 void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s,
                const unsigned* seq_ptr = nullptr, unsigned seq_off = 0);
+/// (DS4_AR_POST) 1-launch NVLink P2P allreduce + hc_post for small decode windows (T <= 8, 0-ULP, CUDA-graph safe).
+bool allreduce_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s,
+                    const HcPost& hp, const unsigned* seq_ptr = nullptr, unsigned seq_off = 0);
+/// (DS4_MOE_LATE_PART / DS4_LATE_POST) Add host-mapped CPU-lane MoE rows after TP allreduce (+ optional fused hc_post).
+void add_part_rows(float* out, int T, int dim, const float* part, size_t stride, const int* flag, cudaStream_t s);
+bool late_post(float* out, int T, int dim, const float* part, size_t stride, const int* flag, const HcPost& hp,
+               cudaStream_t s);
 
 }  // namespace strata::ds4
