@@ -1811,7 +1811,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         continue;
                     }
                 }
-                if (!(room > 1 && m.draft_block() > 0)) continue;
+                if (!(room > 1 && m.draft_block() > 0 && m.seq_pos(a.seq) + m.draft_block() <= m.max_context())) continue;
                 pg.tried[(size_t) i] = 1;
                 dsv.push_back(a.seq);
                 dys.push_back(a.tok);

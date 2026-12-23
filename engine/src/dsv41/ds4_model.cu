@@ -21384,7 +21384,7 @@ struct Model::Impl {
             const char* head_per_env = std::getenv("DS4_HEAD_PER");
             const bool q5k_head_wmma = (e.head.fmt == gg::kFmtGG && e.head.K == gg::iq::kQ5_K &&
                                         gg::iq::q5k_wmma_enabled() && NR >= gg::iq::q5k_wmma_min_t());
-            const int per = e.head.fmt != 0 ? (head_per_env != nullptr ? std::atoi(head_per_env)
+            const int per = e.head.fmt != 0 ? (head_per_env != nullptr ? std::max(1, std::atoi(head_per_env))
                                                                        : (q5k_head_wmma ? kWin : strata::ds4::head_per_default(defaults_026())))
                                             : std::max(1, x3::mv_cols(e.head));
             const size_t ld = (size_t) sh.draft_ld;
@@ -21444,8 +21444,27 @@ struct Model::Impl {
     }
     bool pipe_spec_draft(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
                          std::vector<std::vector<float>>& conf, std::string& err) {
-        if (g.n_mtp <= 0 || n < 1 || n * g.d_block > kWin) return false;
+        out.assign((size_t) std::max(0, n), {});
+        conf.assign((size_t) std::max(0, n), {});
+        if (g.n_mtp <= 0 || sv == nullptr || ys == nullptr || n < 1 || g.d_block < 1 || n * g.d_block > win_max()) {
+            err = "pipe_spec_draft: bad args";
+            return false;
+        }
+        for (int c = 0; c < n; ++c) {
+            if (sv[c] < 0 || sv[c] >= (int) sqs.size() || ys[c] < 0 || ys[c] >= g.vocab ||
+                seq_pos(sv[c]) + g.d_block > o.max_context) {
+                err = "pipe_spec_draft: seq/token/context out of range";
+                return false;
+            }
+            for (int u = 0; u < c; ++u)
+                if (sv[u] == sv[c]) {
+                    err = "pipe_spec_draft: duplicate seq";
+                    return false;
+                }
+        }
         if (!spipe_made && !spipe_make(err)) return false;
+        const double t0 = now_ms();
+        drafts_q = false;
         const bool was_parked = sq_parked;
         if (!was_parked) seq_park();
         uint16_t* saved_emb = h_emb;
@@ -21455,6 +21474,15 @@ struct Model::Impl {
                                 : draft_multi_(sv, ys, n, out, conf, err);
         h_emb = saved_emb;
         if (!was_parked) seq_unpark();
+        if (ok) {
+            for (int c = 0; c < n && max_drafts > 0; ++c)
+                if ((int) out[(size_t) c].size() > max_drafts) {
+                    out[(size_t) c].resize((size_t) max_drafts);
+                    conf[(size_t) c].resize((size_t) max_drafts);
+                }
+            st.draft_ms += now_ms() - t0;
+            st.drafts_rounds += n;
+        }
         return ok;
     }
     bool pipe_spec_submit(int s, const int* sv, const int* const* toks, const int* lens, int n,
