@@ -1593,12 +1593,12 @@ constexpr int kLightMaxExp = 512;   // a set's experts at most (the scratch: kLi
 // ldx apart) -> int8 q[e kLightRows + i][k], scales d[..][k / 32]
 __global__ void __launch_bounds__(kThreads) light_q8_kernel(const float* __restrict__ xf, const uint16_t* __restrict__ xh,
                                                            const int* __restrict__ idx, int ldx, int k,
-                                                           const int* __restrict__ bounds, int row0,
+                                                           const int* __restrict__ bounds, int row0, int max_ne,
                                                            int8_t* __restrict__ q, float* __restrict__ d) {
     const int e = blockIdx.y / kLightRows, i = blockIdx.y % kLightRows;
     const int rows = bounds[e + 1] - bounds[e];
     const int b = blockIdx.x * kWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    if (i >= rows || rows > kLightRows || b * 32 >= k) return;
+    if (i >= rows || rows > max_ne || b * 32 >= k) return;
     const int lr = bounds[e] - row0 + i;
     const size_t at = (size_t) b * 32 + lane, qr = (size_t) blockIdx.y;
     const float v = xf != nullptr ? xf[(size_t) idx[lr] * ldx + at] : __half2float(__ushort_as_half(xh[(size_t) lr * ldx + at]));
@@ -2044,41 +2044,61 @@ bool light_on() {   // STRATA_DS4_NO_LIGHT=1: every set through the GEMM tiles
 #endif
     return true;
 }
+int light_max_rows_cap() {
+    if (!light_on()) return 0;
+    static const int env = [] {
+        const char* v = std::getenv("DS4_IQ_LIGHT_MAX");
+        if (v == nullptr || v[0] == '\0') return -1;
+        return std::clamp(std::atoi(v), 0, kLightRows);
+    }();
+    if (env >= 0) return env;
+    return std::clamp(iq_arch_tune().light_max_rows, 0, kLightRows);
+}
+int light_ne_for(int max_rows) {
+    const int lmax = light_max_rows_cap();
+    if (lmax <= 0) return 0;
+    const int cap = max_rows > 0 ? std::min(max_rows, lmax) : lmax;
+    if (cap <= 4) return 4;
+    if (cap <= 8) return 8;
+    return kLightRows;
+}
 template <int T, bool GU>
-void launch_light(const SetArgs& a, const LightBuf& b, cudaStream_t s) {
+void launch_light(const SetArgs& a, const LightBuf& b, int ne, cudaStream_t s) {
     const int tiles = ((GU ? a.n_ff : a.n_embd) + kWarps - 1) / kWarps;
-    if (a.max_rows <= 4) {   // few rows: work items round a persistent grid (the codebook per block is then the cost)
+    if (ne <= 4) {   // few rows: work items round a persistent grid (the codebook per block is then the cost)
         if constexpr (kPersist<T>)
             strata_ds4_launch(light_kernel<T, 4, GU>, items_grid<T>(a.n_exp * tiles, resident_ctas<light_kernel<T, 4, GU>>()), kThreads, 0, s, a, b.q, b.d);
         else   // (a small codebook: the release's kernel, which is the faster there)
             strata_ds4_launch(light_kernel_rows<T, 4, GU>, dim3((unsigned) tiles, (unsigned) a.n_exp), kThreads, 0, s, a, b.q, b.d);
     } else {   // more rows: compute bound, the release's kernel and grid
         const dim3 grid((unsigned) tiles, (unsigned) a.n_exp);
-        if (a.max_rows <= 8) strata_ds4_launch(light_kernel_rows<T, 8, GU>, grid, kThreads, 0, s, a, b.q, b.d);
+        if (ne <= 8) strata_ds4_launch(light_kernel_rows<T, 8, GU>, grid, kThreads, 0, s, a, b.q, b.d);
         else strata_ds4_launch(light_kernel_rows<T, kLightRows, GU>, grid, kThreads, 0, s, a, b.q, b.d);
     }
 }
 bool light_set(const SetArgs& a, bool gu, cudaStream_t s) {
+    const int ne = light_ne_for(a.max_rows);
+    if (ne <= 0) return false;
     const int K = gu ? a.n_embd : a.n_ff;
     LightBuf* b = light_buf(s, K);
     if (b == nullptr) return false;
     const dim3 gq((unsigned) ((K / 32 + kWarps - 1) / kWarps), (unsigned) (a.n_exp * kLightRows));
     strata_ds4_launch(light_q8_kernel, gq, kThreads, 0, s, gu ? a.xf : nullptr, gu ? nullptr : a.xh, a.idx, a.ldx, K, a.bounds,
-                                            a.row0, b->q, b->d);
+                                            a.row0, ne, b->q, b->d);
     if (gu) {
         if (a.tg == kMXFP4) {
-            launch_light<kMXFP4, true>(a, *b, s);
+            launch_light<kMXFP4, true>(a, *b, ne, s);
             return true;
         }
-#define LG_(T) launch_light<T, true>(a, *b, s)
+#define LG_(T) launch_light<T, true>(a, *b, ne, s)
         DS4_IQ_SWITCH(a.tg, LG_)
 #undef LG_
     } else {
         if (a.td == kMXFP4) {
-            launch_light<kMXFP4, false>(a, *b, s);
+            launch_light<kMXFP4, false>(a, *b, ne, s);
             return true;
         }
-#define LD_(T) launch_light<T, false>(a, *b, s)
+#define LD_(T) launch_light<T, false>(a, *b, ne, s)
         DS4_IQ_SWITCH(a.td, LD_)
 #undef LD_
     }
@@ -2668,14 +2688,17 @@ bool down(const Args& a, int groups, int ne_max, cudaStream_t s) {
     return true;
 }
 
+int light_rows_taken(int max_rows) {
+    return light_ne_for(max_rows);
+}
 bool light_gate_up(const SetArgs& a, cudaStream_t s) {
     if (is_tq(a.tg)) return false;   // (the trellis sets take the tiles for every expert)
-    if (a.n_exp > kLightMaxExp || !light_on() || a.n_embd % 256 != 0 || a.n_ff % 256 != 0) return false;
+    if (a.n_exp > kLightMaxExp || light_max_rows_cap() <= 0 || a.n_embd % 256 != 0 || a.n_ff % 256 != 0) return false;
     return light_set(a, true, s);
 }
 bool light_down(const SetArgs& a, cudaStream_t s) {
     if (is_tq(a.td)) return false;
-    if (a.n_exp > kLightMaxExp || !light_on() || a.n_embd % 256 != 0 || a.n_ff % 256 != 0) return false;
+    if (a.n_exp > kLightMaxExp || light_max_rows_cap() <= 0 || a.n_embd % 256 != 0 || a.n_ff % 256 != 0) return false;
     return light_set(a, false, s);
 }
 
@@ -3654,9 +3677,10 @@ bool set_gate_up(const SetArgs& a, cudaStream_t s, const int* h_bounds) {
     if (is_tq(a.tg)) return tq::set_gate_up(a, s);
     if (a.n_embd % 256 != 0 || a.n_ff % BN != 0) return false;
     SetArgs t = a;
-    if (light_gate_up(a, s)) {   // the experts of a few rows; the tiles the others
-        if (a.max_rows <= kLightRows) return true;
-        t.skip_le = kLightRows;
+    const int lrows = light_rows_taken(a.max_rows);
+    if (lrows > 0 && light_gate_up(a, s)) {   // the experts of <= lrows rows; the tiles take > lrows
+        if (a.max_rows <= lrows) return true;
+        t.skip_le = lrows;
     }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     if (iq1_wmma::try_launch<true>(t, s, h_bounds)) return true;
@@ -3677,9 +3701,10 @@ bool set_down(const SetArgs& a, cudaStream_t s, const int* h_bounds) {
     if (is_tq(a.td)) return tq::set_down(a, s);
     if (a.n_ff % 256 != 0 || a.n_embd % BN != 0) return false;
     SetArgs t = a;
-    if (light_down(a, s)) {
-        if (a.max_rows <= kLightRows) return true;
-        t.skip_le = kLightRows;
+    const int lrows = light_rows_taken(a.max_rows);
+    if (lrows > 0 && light_down(a, s)) {
+        if (a.max_rows <= lrows) return true;
+        t.skip_le = lrows;
     }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     if (iq1_wmma::try_launch<false>(t, s, h_bounds)) return true;

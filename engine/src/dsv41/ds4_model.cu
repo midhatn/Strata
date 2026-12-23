@@ -1571,6 +1571,9 @@ struct Model::Impl {
     std::vector<std::vector<std::vector<KvVmmBuf>>> kv_vmm_ckv, kv_vmm_ik;
     std::vector<bool> kv_slot_spilled;
 #endif
+    std::vector<bool> seq_closed;
+    std::vector<uint64_t> seq_touch;
+    uint64_t seq_clock = 0;
     std::vector<int> sq_base;
     std::vector<int> mrows;      // the last multi step's rows' conversations (sample_multi)
     std::vector<uint32_t> prof;      // [nl][n_exp] routed-expert hits
@@ -3118,11 +3121,15 @@ struct Model::Impl {
                           " (supported: BF16, Q8_0, IQ4_NL, MXFP8, Q6_K)";
                     return false;
                 }
+                if (pk.eg_hd <= 0) {
+                    err = "Engram layer " + id + ": invalid head dim " + std::to_string(pk.eg_hd);
+                    return false;
+                }
                 if (fmt == 1 && pk.eg_hd % 256 != 0) {
                     err = "Engram layer " + id + ": Q6_K rows of " + std::to_string(pk.eg_hd) + " not multiple of 256";
                     return false;
                 }
-                if ((fmt == 2 || fmt == 5) && pk.eg_hd % 32 != 0) {
+                if ((fmt == 0 || fmt == 2 || fmt == 3 || fmt == 5) && pk.eg_hd % 32 != 0) {
                     err = "Engram layer " + id + ": " + tw->dtype + " rows of " + std::to_string(pk.eg_hd) + " not multiple of 32";
                     return false;
                 }
@@ -8634,6 +8641,7 @@ struct Model::Impl {
     bool kv_ensure(int s, int64_t need_pos, const SeqMask& active_mask, bool parked, std::string& err, bool sync_new = false) {
 #if STRATA_DS4_HAS_VMM
         if (!kv_pool_on || s < 0 || (size_t) s >= sqs.size()) return true;
+        if ((size_t) s < seq_touch.size()) seq_touch[(size_t) s] = ++seq_clock;
         if (kv_slot_spilled[(size_t) s]) return kv_vmm_grow_spill_slot(s, need_pos, err);
         const int64_t write_pos = std::max<int64_t>(0, parked ? sqs[(size_t) s].pos : seq_pos(s));
         auto need_rows_of = [&](const KvVmmBuf& b) -> int64_t {
@@ -8674,6 +8682,36 @@ struct Model::Impl {
         std::vector<bool> touched(devs.size(), false);
         std::vector<bool> promo_synced(devs.size(), false);
         bool promoted_any = false;
+        auto pick_spill_victim = [&](size_t dev_i) -> int {
+            int best = -1, best_tier = 99;
+            uint64_t best_ts = UINT64_MAX;
+            for (int o2 = 0; o2 < (int) sqs.size(); ++o2) {
+                if (o2 == s || active_mask.test(o2) || kv_slot_spilled[(size_t) o2]) continue;
+                bool has_any = false, has_excl = false;
+                for (size_t sj = 0; sj < srcs.size() && !has_excl; ++sj) {
+                    for (const KvVmmBuf* bp : {&kv_vmm_ckv[(size_t) o2][sj][dev_i], &kv_vmm_ik[(size_t) o2][sj][dev_i]}) {
+                        for (CUmemGenericAllocationHandle h : bp->chunks) {
+                            has_any = true;
+                            if (kv_vmm_ref_count(dev_i, h) <= 1u) { has_excl = true; break; }
+                        }
+                        if (has_excl) break;
+                    }
+                }
+                if (!has_any) continue;
+                // Prefer victims owning >=1 exclusive (ref==1) chunk on dev_i (immediately frees physical VRAM),
+                // ranked: closed -> unheld idle -> held idle, oldest seq_touch first; shared-only victims as fallback.
+                const bool cl = (size_t) o2 < seq_closed.size() && seq_closed[(size_t) o2];
+                const bool held = sqs[(size_t) o2].slot_held;
+                const int tier = (has_excl ? 0 : 3) + (cl ? 0 : (!held ? 1 : 2));
+                const uint64_t ts = (size_t) o2 < seq_touch.size() ? seq_touch[(size_t) o2] : 0;
+                if (best < 0 || tier < best_tier || (tier == best_tier && ts < best_ts)) {
+                    best = o2;
+                    best_tier = tier;
+                    best_ts = ts;
+                }
+            }
+            return best;
+        };
         auto cow_unshare_buf = [&](size_t di, KvVmmBuf& b) -> bool {
             if (!buf_has_shared_writable(di, b)) return true;
             const strata::ds4::vmm::Api& a = strata::ds4::vmm::api();
@@ -8690,6 +8728,12 @@ struct Model::Impl {
                 const CUmemGenericAllocationHandle h_old = b.chunks[idx];
                 if (kv_vmm_ref_count(di, h_old) <= 1u) continue;
                 if (dp.free_chunks.empty()) trim_others();
+                while (dp.free_chunks.empty()) {
+                    const int vic = pick_spill_victim(di);
+                    if (vic < 0) break;
+                    const int64_t vp = parked ? sqs[(size_t) vic].pos : seq_pos(vic);
+                    if (!kv_vmm_spill_slot(vic, vp, err)) return false;
+                }
                 if (dp.free_chunks.empty()) {
                     if (!kv_vmm_spill_slot(s, need_pos, err)) return false;
                     return true;
@@ -8766,6 +8810,12 @@ struct Model::Impl {
             const size_t want = kv_need_chunks(b, need_pos, gran);
             while (b.chunks.size() < want) {
                 if (kv_vmm_devs[di].free_chunks.empty()) trim_others();
+                while (kv_vmm_devs[di].free_chunks.empty()) {
+                    const int vic = pick_spill_victim(di);
+                    if (vic < 0) break;
+                    const int64_t vp = parked ? sqs[(size_t) vic].pos : seq_pos(vic);
+                    if (!kv_vmm_spill_slot(vic, vp, err)) return false;
+                }
                 if (kv_vmm_devs[di].free_chunks.empty()) {
                     if (!kv_vmm_spill_slot(s, need_pos, err)) return false;
                     return true;
@@ -8829,6 +8879,8 @@ struct Model::Impl {
             nmem += L[i].nm;
         }
         sqs.assign((size_t) n, SeqState{});
+        seq_closed.assign((size_t) n, false);
+        seq_touch.assign((size_t) n, 0);
         std::vector<size_t> before(devs.size());
         for (size_t di = 0; di < devs.size(); ++di) before[di] = devs[di].caches;
 #if STRATA_DS4_HAS_VMM
@@ -9248,6 +9300,15 @@ struct Model::Impl {
         seq_point(s);
         seq_unpark();
     }
+    void seq_set_closed(int s, bool closed = true) {
+        if (s >= 0 && (size_t) s < seq_closed.size()) {
+            seq_closed[(size_t) s] = closed;
+            if (!closed && (size_t) s < seq_touch.size()) seq_touch[(size_t) s] = ++seq_clock;
+        }
+    }
+    bool seq_is_closed(int s) const {
+        return s >= 0 && (size_t) s < seq_closed.size() && seq_closed[(size_t) s];
+    }
     int64_t seq_pos(int s) const { return sqs.empty() || s == sq_bound ? pos : sqs[(size_t) s].pos; }
     const std::vector<int32_t>& seq_tokens(int s) const {
         return sqs.empty() || s == sq_bound ? toks : sqs[(size_t) s].toks;
@@ -9586,6 +9647,7 @@ struct Model::Impl {
             cudaSetDevice(d.id);
             cudaStreamSynchronize(d.st);
         }
+        if ((size_t) sq_bound < seq_closed.size()) seq_closed[(size_t) sq_bound] = false;
         kv_trim(sq_bound, 0);
     }
 
@@ -9613,6 +9675,18 @@ struct Model::Impl {
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
             cudaStreamSynchronize(d.st);
+        }
+        // Zero unwritten compressor partial-group slots [pos % ratio, ratio) so checkpoints never carry stale floats.
+        for (size_t i = 0; i < L.size(); ++i) {
+            const Layer& l = L[i];
+            if (l.c_kv == nullptr || l.ratio <= 1) continue;
+            const int rem = (int) (pos % (int64_t) l.ratio);
+            if (rem < l.ratio) {
+                const size_t zoff = (size_t) rem * (size_t) g.hd;
+                const size_t zcnt = (size_t) (l.ratio - rem) * (size_t) g.hd;
+                std::fill_n(c.comp[2 * i].data() + zoff, zcnt, 0.0f);
+                std::fill_n(c.comp[2 * i + 1].data() + zoff, zcnt, 0.0f);
+            }
         }
     }
 
@@ -9712,6 +9786,15 @@ struct Model::Impl {
                     cudaMemcpyAsync(l.c_kv, c.comp[2 * i].data(), c.comp[2 * i].size() * 4, cudaMemcpyHostToDevice, d.st);
                     cudaMemcpyAsync(l.c_score, c.comp[2 * i + 1].data(), c.comp[2 * i + 1].size() * 4,
                                     cudaMemcpyHostToDevice, d.st);
+                    if (l.ratio > 1) {
+                        const int rem = (int) (c.pos % (int64_t) l.ratio);
+                        if (rem < l.ratio) {
+                            const size_t zoff = (size_t) rem * (size_t) g.hd;
+                            const size_t zbytes = (size_t) (l.ratio - rem) * (size_t) g.hd * sizeof(float);
+                            cudaMemsetAsync(l.c_kv + zoff, 0, zbytes, d.st);
+                            cudaMemsetAsync(l.c_score + zoff, 0, zbytes, d.st);
+                        }
+                    }
                 }
             }
         for (Dev& d : devs) {
@@ -9974,6 +10057,18 @@ struct Model::Impl {
                         cudaMemcpy(lm.c_score, data + off + cb, cb, cudaMemcpyHostToDevice) != cudaSuccess) {
                         err = l.name + "compressor's group: " + cudaGetErrorString(cudaGetLastError());
                         return false;
+                    }
+                    if (l.ratio > 1) {
+                        const int rem = (int) (n_pos % (int64_t) l.ratio);
+                        if (rem < l.ratio) {
+                            const size_t zoff = (size_t) rem * (size_t) g.hd;
+                            const size_t zbytes = (size_t) (l.ratio - rem) * (size_t) g.hd * sizeof(float);
+                            if (cudaMemset(lm.c_kv + zoff, 0, zbytes) != cudaSuccess ||
+                                cudaMemset(lm.c_score + zoff, 0, zbytes) != cudaSuccess) {
+                                err = l.name + "compressor's group zero-tail: " + cudaGetErrorString(cudaGetLastError());
+                                return false;
+                            }
+                        }
                     }
                 }
                 off += 2 * cb;
@@ -14539,12 +14634,18 @@ struct Model::Impl {
                         float *skv = L0.snap_kv[wp.snap_ix[i]], *ssc = L0.snap_sc[wp.snap_ix[i]];
                         if (skv == nullptr) continue;
                         const int64_t ps = p0 + wp.snap_t[i];
+                        const int partial = (int) (ps % (int64_t) R);
                         for (int sl = 0; sl < R; ++sl) {
                             const int64_t q = ps - 1 - (((ps - 1 - sl) % R) + R) % R;
-                            const float* kv = q >= p0 ? c.ckr + (size_t) (q - p0) * HD : l.c_kv + (size_t) sl * HD;
-                            const float* sc = q >= p0 ? c.cgr + (size_t) (q - p0) * HD : l.c_score + (size_t) sl * HD;
-                            CK(cudaMemcpyAsync(skv + (size_t) sl * HD, kv, (size_t) HD * 4, cudaMemcpyDeviceToDevice, s));
-                            CK(cudaMemcpyAsync(ssc + (size_t) sl * HD, sc, (size_t) HD * 4, cudaMemcpyDeviceToDevice, s));
+                            if (sl >= partial || q < 0) {
+                                CK(cudaMemsetAsync(skv + (size_t) sl * HD, 0, (size_t) HD * 4, s));
+                                CK(cudaMemsetAsync(ssc + (size_t) sl * HD, 0, (size_t) HD * 4, s));
+                            } else {
+                                const float* kv = q >= p0 ? c.ckr + (size_t) (q - p0) * HD : l.c_kv + (size_t) sl * HD;
+                                const float* sc = q >= p0 ? c.cgr + (size_t) (q - p0) * HD : l.c_score + (size_t) sl * HD;
+                                CK(cudaMemcpyAsync(skv + (size_t) sl * HD, kv, (size_t) HD * 4, cudaMemcpyDeviceToDevice, s));
+                                CK(cudaMemcpyAsync(ssc + (size_t) sl * HD, sc, (size_t) HD * 4, cudaMemcpyDeviceToDevice, s));
+                            }
                         }
                     }
                     compress_win(c.ckr, c.cgr, l.c_kv, l.c_score, R, (int) p0, T, HD, l.c_norm, g.eps, c.latent, s);
@@ -19168,6 +19269,8 @@ int64_t Model::seq_pos(int s) const { return p_->seq_pos(s); }
 const std::vector<int32_t>& Model::seq_tokens(int s) const { return p_->seq_tokens(s); }
 int64_t Model::seq_clonable_prefix(int src_seq, int64_t limit) const { return p_->seq_clonable_prefix(src_seq, limit); }
 int64_t Model::seq_copy_prefix(int src_seq, int64_t limit, std::string& err) { return p_->seq_copy_prefix(src_seq, limit, err); }
+void Model::seq_set_closed(int s, bool closed) { p_->seq_set_closed(s, closed); }
+bool Model::seq_is_closed(int s) const { return p_->seq_is_closed(s); }
 bool Model::pipe_ready() const { return p_->pipe_ready(); }
 int Model::pipe_slots() const { return p_->pipe_slots(); }
 bool Model::pipe_submit(int slot, const int* seqs, const int* tokens, int n,

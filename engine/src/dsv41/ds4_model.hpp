@@ -212,6 +212,9 @@ public:
     /// Clone prefix <= limit from conversation src_seq into the bound conversation (zero-copy CUDA VMM CoW on full
     /// 2 MiB chunks when DS4_KV_POOL=1 and DS4_PREFIX_COW=1, private D2D copy for the partial tail / fallback).
     int64_t seq_copy_prefix(int src_seq, int64_t limit, std::string& err);
+    /// Mark an idle conversation slot closed so KV VMM spill / eviction targets closed sessions before active ones.
+    void seq_set_closed(int s, bool closed = true);
+    bool seq_is_closed(int s) const;
     /// One token into each of n conversations (distinct, n <= 16, each at its own next position) through the model
     /// together: the dense weights and the experts the rows share read once for all of them, each row's attention on
     /// its own conversation's rings and KV.  Row i's logits stay for sample_multi(i, ...), with the penalties

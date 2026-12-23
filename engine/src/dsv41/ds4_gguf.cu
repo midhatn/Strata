@@ -1831,12 +1831,13 @@ void set_gate_up(const x3::SetArgs& sa, const float* x, int ldx, const int* row_
         q.h = h16;
         q.ldo = ldh;
         q.tg = q.td = kTypeMXFP4;
-        if (iq::light_gate_up(q, s)) {
-            if (sa.max_rows <= 16) {
+        const int lrows = iq::light_rows_taken(sa.max_rows);
+        if (lrows > 0 && iq::light_gate_up(q, s)) {
+            if (sa.max_rows <= lrows) {
                 check("set_gate_up");
                 return;
             }
-            skip = 16;
+            skip = lrows;
         }
     }
     SetK k{};
@@ -1891,12 +1892,13 @@ void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int
         q.y = y;
         q.ldo = ldy;
         q.tg = q.td = kTypeMXFP4;
-        if (iq::light_down(q, s)) {
-            if (sa.max_rows <= 16) {
+        const int lrows = iq::light_rows_taken(sa.max_rows);
+        if (lrows > 0 && iq::light_down(q, s)) {
+            if (sa.max_rows <= lrows) {
                 check("set_down");
                 return;
             }
-            skip = 16;
+            skip = lrows;
         }
     }
     SetK k{};

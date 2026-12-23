@@ -165,13 +165,21 @@ void quant_scalar(const float* x, int b0, int b1, uint8_t* act, int k) {
     float* dx = (float*) (act + act_qbytes(k));
     int32_t* corr = (int32_t*) (act + act_qbytes(k) + 32 * act_groups(k));
     for (int b = b0; b < b1; ++b, x += kBlock) {
+        float xv[kBlock];
         float am = 0.0f;
-        for (int j = 0; j < kBlock; ++j) am = std::max(am, std::fabs(x[j]));
+        for (int j = 0; j < kBlock; ++j) {
+            const float f = std::isfinite(x[j]) ? x[j] : 0.0f;
+            xv[j] = f;
+            am = std::max(am, std::fabs(f));
+        }
         const float sc = am / 127.0f;
         int8_t v[kBlock];
         int s = 0;
         for (int j = 0; j < kBlock; ++j) {
-            v[j] = am > 0.0f ? (int8_t) (int) std::nearbyint(x[j] / sc) : (int8_t) 0;
+            int qi = sc > 0.0f ? (int) std::nearbyint(xv[j] / sc) : 0;
+            if (qi > 127) qi = 127;
+            else if (qi < -127) qi = -127;
+            v[j] = (int8_t) qi;
             s += v[j];
         }
         int8_t* lo = q + (b >> 2) * 128 + 16 * (b & 3);
