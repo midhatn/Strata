@@ -43,6 +43,7 @@ inline bool ma_plan(const int* rseq, const int64_t* rpos, int T, int win, bool m
         r.e0 = e;
         for (int i = 0; i < r.n; ++i) {
             const int row = t + i;
+            if (rpos[row] != r.p0 + i) return false;
             p.row_run[row] = p.nrun;
             p.pos[row] = (int) (r.p0 + i);
             p.dst[row] = e + win + i;

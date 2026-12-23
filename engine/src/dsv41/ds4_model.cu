@@ -827,7 +827,7 @@ struct Dev {
     uint16_t* mext = nullptr;
     AttnScratch mscr;
     MaPlan mplan;
-    int max_ahn = 0, max_ff = 0;
+    int max_ahn = 0, max_ff = 0, ps_cap = 0;
 };
 
 // the chunked prompt path's buffers on a device: a chunk of C tokens through a layer at once (the attention in slabs of
@@ -3664,7 +3664,8 @@ struct Model::Impl {
             d.max_ff = dev_ff > 0 ? dev_ff : g.ff;
             const size_t W = kWin, P = (size_t) kWin * kPicks, cap = (size_t) o.max_context + 64;
             const size_t Sc = (size_t) kScoresRows;
-            const size_t Ps = o.threads ? (size_t) 16 * kPicks : P;   // d.xe (seed_drafter chunks of 16) / d.xu / d.xhh (sync fallback only)
+            const size_t Ps = (o.threads && par) ? (size_t) 16 * kPicks : P;   // d.xe (seed_drafter chunks of 16) / d.xu / d.xhh (sync MoE batches <= ps_cap)
+            d.ps_cap = (int) Ps;
             bool ok = dalloc(d, d.h, W * H * D, err) && dalloc(d, d.h2, W * H * D, err) && dalloc(d, d.x, W * D, err) &&
                       dalloc(d, d.qr, W * g.q_lora, err) && dalloc(d, d.q, W * (size_t) d.max_ahn * g.hd, err) &&
                       dalloc(d, d.kvr, W * g.hd, err) && dalloc(d, d.ckr, W * g.hd, err) &&
@@ -16694,7 +16695,7 @@ struct Model::Impl {
         CK(cudaMemcpyAsync(h_x, d.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaEventRecord(d.ev, s));
         // the shared expert while the host looks at the picks
-        if (!mv(d, {job(l.s1, d.x, d.sg, T, D, g.ff), job(l.s3, d.x, d.su, T, D, g.ff)}, err)) return false;
+        if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
 #if defined(STRATA_METAL)
         int la_n = 0;   // the next layers' guessed picks (their gate on this FFN input), on the GPU: a gemv and a route a layer
         if (T == 1 && la_enabled()) {
@@ -16712,11 +16713,11 @@ struct Model::Impl {
             if (la_n > 0) CK(cudaEventRecord(d.ev2, s));
         }
 #endif
-        if (ds4_dbg("DS4_DBG_MOE")) { dbg_nf("x", l.il, d.x, (size_t) T * D); dbg_nf("sg", l.il, d.sg, (size_t) T * g.ff); dbg_nf("su", l.il, d.su, (size_t) T * g.ff);
+        if (ds4_dbg("DS4_DBG_MOE")) { dbg_nf("x", l.il, d.x, (size_t) T * D); dbg_nf("sg", l.il, d.sg, (size_t) T * FF); dbg_nf("su", l.il, d.su, (size_t) T * FF);
             std::fprintf(stderr, "DBG s1 fmt=%d K=%d k=%d n=%d ld=%d raw=%p\n", l.s1.fmt, l.s1.K, l.s1.k, l.s1.n, l.s1.ld, (void*) l.s1.raw); }
-        swiglu(d.sg, d.su, T * g.ff, g.lim, d.sh, s);
-        if (ds4_dbg("DS4_DBG_MOE")) dbg_nf("sh", l.il, d.sh, (size_t) T * g.ff);
-        if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, g.ff, D)}, err)) return false;
+        swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
+        if (ds4_dbg("DS4_DBG_MOE")) dbg_nf("sh", l.il, d.sh, (size_t) T * FF);
+        if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
         const double tw = now_ms();
         CK(cudaEventSynchronize(d.ev));
         st.gpu_wait_ms += now_ms() - tw;
@@ -16800,27 +16801,41 @@ struct Model::Impl {
         if (T == 1) lookahead_prefetch(l, d.ev2, la_n, ents);
 #endif
         if (nrows > 0) {
-            gather_rows(d.x, ga, nrows, D, d.xe, s);
-            dump_sub(d, "xe", l.il, p0, nrows, d.xe, (size_t) nrows * D * 4);
             if (dump_s != nullptr) { std::vector<int> vmap; for (int i = 0; i < nvex; ++i) { vmap.push_back(vex[i]); vmap.push_back(vrow0[i]); vmap.push_back(vn[i]); }
               dump_sub_host("vmap", l.il, p0, nvex, vmap.data(), vmap.size() * 4); }
             x3::MvJob j[2 * kWin * kPicks];
-            int nj = 0;
-            for (int i = 0; i < nvex; ++i) {
-                const auto& vm = l.vm[(size_t) vex[i]];
-                j[nj++] = job(vm[0], d.xe + (size_t) vrow0[i] * D, d.xg + (size_t) vrow0[i] * g.ff, vn[i], D, g.ff);
-                j[nj++] = job(vm[1], d.xe + (size_t) vrow0[i] * D, d.xu + (size_t) vrow0[i] * g.ff, vn[i], D, g.ff);
+            const int cap_b = std::max(kWin, d.ps_cap);
+            for (int i0 = 0; i0 < nvex;) {
+                int i1 = i0, bn = 0;
+                while (i1 < nvex && bn + vn[i1] <= cap_b) bn += vn[i1++];
+                const int rbase = vrow0[i0];
+                Gather gb;
+                for (int r = 0; r < bn; ++r) gb.src[r] = ga.src[rbase + r];
+                gather_rows(d.x, gb, bn, D, d.xe, s);
+                if (i0 == 0 && i1 == nvex) dump_sub(d, "xe", l.il, p0, bn, d.xe, (size_t) bn * D * 4);
+                int nj = 0;
+                for (int i = i0; i < i1; ++i) {
+                    const size_t lr = (size_t) (vrow0[i] - rbase);
+                    const auto& vm = l.vm[(size_t) vex[i]];
+                    j[nj++] = job(vm[0], d.xe + lr * D, d.xg + lr * FF, vn[i], D, FF);
+                    j[nj++] = job(vm[1], d.xe + lr * D, d.xu + lr * FF, vn[i], D, FF);
+                }
+                if (!mv_n(d, j, nj, err)) return false;
+                if (i0 == 0 && i1 == nvex) {
+                    dump_sub(d, "xg", l.il, p0, bn, d.xg, (size_t) bn * FF * 4);
+                    dump_sub(d, "xu", l.il, p0, bn, d.xu, (size_t) bn * FF * 4);
+                }
+                swiglu(d.xg, d.xu, bn * FF, g.lim, d.xhh, s);
+                if (i0 == 0 && i1 == nvex) dump_sub(d, "xhh", l.il, p0, bn, d.xhh, (size_t) bn * FF * 4);
+                nj = 0;
+                for (int i = i0; i < i1; ++i) {
+                    const size_t lr = (size_t) (vrow0[i] - rbase);
+                    j[nj++] = job(l.vm[(size_t) vex[i]][2], d.xhh + lr * FF, d.ed + (size_t) vrow0[i] * D,
+                                  vn[i], FF, D);
+                }
+                if (!mv_n(d, j, nj, err)) return false;
+                i0 = i1;
             }
-            if (!mv_n(d, j, nj, err)) return false;
-            dump_sub(d, "xg", l.il, p0, nrows, d.xg, (size_t) nrows * g.ff * 4);
-            dump_sub(d, "xu", l.il, p0, nrows, d.xu, (size_t) nrows * g.ff * 4);
-            swiglu(d.xg, d.xu, nrows * g.ff, g.lim, d.xhh, s);
-            dump_sub(d, "xhh", l.il, p0, nrows, d.xhh, (size_t) nrows * g.ff * 4);
-            nj = 0;
-            for (int i = 0; i < nvex; ++i)
-                j[nj++] = job(l.vm[(size_t) vex[i]][2], d.xhh + (size_t) vrow0[i] * g.ff, d.ed + (size_t) vrow0[i] * D,
-                              vn[i], g.ff, D);
-            if (!mv_n(d, j, nj, err)) return false;
             dump_sub(d, "ed", l.il, p0, nrows, d.ed, (size_t) nrows * D * 4);
         }
         const double ph3 = phases ? now_ms() : 0.0;
