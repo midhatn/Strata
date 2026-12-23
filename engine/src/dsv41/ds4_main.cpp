@@ -2321,6 +2321,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     if ((by_slot && s == (int) id) || (!by_slot && seq_last_rid[(size_t) s] == id)) {
                         seq_closed[(size_t) s] = true;
                         m.seq_set_closed(s, true);
+                        const auto& st = m.seq_tokens(s);
+                        if (!st.empty())
+                            for (Slot& sl : slots)
+                                if (sl.tokens == st) sl.closed = true;
                         ++marked;
                     }
                 }

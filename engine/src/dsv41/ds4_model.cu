@@ -1566,10 +1566,10 @@ struct Model::Impl {
     std::vector<KvVmmDevPool> kv_vmm_devs;
     std::vector<std::vector<std::vector<KvVmmBuf>>> kv_vmm_ckv, kv_vmm_ik;
     std::vector<bool> kv_slot_spilled;
+#endif
     std::vector<bool> seq_closed;
     std::vector<uint64_t> seq_touch;
     uint64_t seq_clock = 0;
-#endif
     std::vector<int> sq_base;
     std::vector<int> mrows;      // the last multi step's rows' conversations (sample_multi)
     std::vector<uint32_t> prof;      // [nl][n_exp] routed-expert hits
@@ -8328,8 +8328,6 @@ struct Model::Impl {
         }
         kv_vmm_devs.clear();
         kv_slot_spilled.clear();
-        seq_closed.clear();
-        seq_touch.clear();
         kv_pool_on = false;
 #endif
     }
