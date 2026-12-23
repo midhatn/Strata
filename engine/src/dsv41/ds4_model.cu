@@ -2128,13 +2128,20 @@ struct Model::Impl {
             if (!prefill_cpu_lent_on() || L0.slot[(size_t) e] < L0.pv_n) return false;
         }
         if (!L0.ram.empty() && L0.ram[(size_t) e] >= 0) return true;
-        if (store && store->find(L0.il, e) >= 0) return true;
-        return file_experts && L0.lay.fmt == gg::kFmtMXFP4 && mx_mat(L0, e, 0) != nullptr;
+        if (!file_experts || L0.lay.fmt != gg::kFmtMXFP4) return false;
+        for (int r = 0; r < 3; ++r)
+            if (pk.at(L0.mx_file[r], L0.mx_off[r] + (uint64_t) e * L0.mx_stride[r]) == nullptr) return false;
+        return true;
     }
     const uint8_t* cp_part_ptr(const Layer& l, int e, int r, int X) const {
-        if (copy_mode && !l.ram.empty() && l.ram[(size_t) e] >= 0)
-            return ram_part[(size_t) l.ram[(size_t) e]][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r];
-        return mx_mat(l, e, r) + (size_t) X * (size_t) (mx_n(r) / NH) * mx_row_b(l, r);
+        // Only read static RAM-tier buffers or direct mmap'd file views (never unpinned `store` slots).
+        if (!l.ram.empty() && l.ram[(size_t) e] >= 0) {
+            if (copy_mode) return ram_part[(size_t) l.ram[(size_t) e]][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r];
+            return ram_slots[(size_t) l.ram[(size_t) e]] + l.lay.trellis[r] +
+                   (size_t) X * (size_t) (mx_n(r) / NH) * mx_row_b(l, r);
+        }
+        return pk.at(l.mx_file[r], l.mx_off[r] + (uint64_t) e * l.mx_stride[r]) +
+               (size_t) X * (size_t) (mx_n(r) / NH) * mx_row_b(l, r);
     }
     struct CpuPrefillStage {
         float* h_x = nullptr;
@@ -2179,6 +2186,11 @@ struct Model::Impl {
         const int want = std::max(T, 512);
         auto free_p = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
         if (cp.cap < want) {
+            if (cp.cap > 0) {
+                cudaSetDevice(d.id);
+                if (d.st != nullptr) (void) cudaStreamSynchronize(d.st);
+                if (cp.d2h_st != nullptr) (void) cudaStreamSynchronize(cp.d2h_st);
+            }
             free_p(cp.h_x); free_p(cp.h_out); free_p(cp.h_ridx); free_p(cp.h_rw); free_p(cp.h_idx);
             const size_t D = (size_t) g.dim;
             auto alloc_p = [&](auto*& p, size_t count) -> bool {
@@ -17470,6 +17482,13 @@ struct Model::Impl {
         CpuPrefillStage* cp_st = nullptr;
         bool cp_d2h = false;
 #if !defined(STRATA_METAL)
+        struct CpD2hGuard {
+            cudaEvent_t ev = nullptr;
+            bool active = false;
+            ~CpD2hGuard() {
+                if (active && ev != nullptr) (void) cudaEventSynchronize(ev);
+            }
+        } cp_d2h_guard;
         if (mi == 0 && c.flow && T >= prefill_cpu_min_toks() && prefill_cpu_layer_ok(L0)) {
             {
                 std::lock_guard<std::mutex> lk(cp_by_dev_mu);
@@ -17485,6 +17504,8 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(cp_st->h_rw, c.rw, (size_t) T * (size_t) kPicks * sizeof(float), cudaMemcpyDeviceToHost, cp_st->d2h_st));
             CK(cudaEventRecord(cp_st->ev_d2h, cp_st->d2h_st));
             cp_d2h = true;
+            cp_d2h_guard.ev = cp_st->ev_d2h;
+            cp_d2h_guard.active = true;
         }
 #endif
         prof_mark(d, 10);
@@ -17620,14 +17641,19 @@ struct Model::Impl {
             const bool flow_ok = flow_layer(d, c, L0, mi, wp.k, T, b, err);
             if (!flow_ok) {
 #if !defined(STRATA_METAL)
-                if (cp_launched) { int dummy = 0; std::string derr; cp_join(*cp_st, dummy, derr); }
+                if (cp_launched) {
+                    int dummy = 0; std::string derr; cp_join(*cp_st, dummy, derr);
+                    cp_d2h_guard.active = false;
+                }
 #endif
                 return false;
             }
 #if !defined(STRATA_METAL)
             if (cp_launched) {
                 int n_touched = 0;
-                if (!cp_join(*cp_st, n_touched, err)) return false;
+                const bool join_ok = cp_join(*cp_st, n_touched, err);
+                cp_d2h_guard.active = false;
+                if (!join_ok) return false;
                 if (n_touched > 0) {
                     for (int off = 0; off < n_touched; off += c.C) {
                         const int sl = std::min(c.C, n_touched - off);
@@ -17637,6 +17663,10 @@ struct Model::Impl {
                         launch_cpu_prefill_add(c.acc, c.y, c.pos, sl, D, s);
                     }
                 }
+            } else if (cp_d2h) {
+                // Zero-stall GPU-side fence: stream s must not overwrite c.x/ridx/rw (esp. under DS4_CHUNK_ALIAS=1) until D2H finishes.
+                CK(cudaStreamWaitEvent(s, cp_st->ev_d2h, 0));
+                cp_d2h_guard.active = false;
             }
 #endif
             if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
