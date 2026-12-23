@@ -109,15 +109,25 @@ MXK_ATTR inline void rows_n(const uint8_t* w, size_t rb, int k, int r0, int r1, 
 #if !defined(MXK_VNNI)
 // blocks [b0, b1) of x (x at block b0's first value) into act, the bytes of quant_scalar (ds4_gguf_cpu.cpp): the same
 // IEEE division and round-half-even conversion, the same max
+MXK_ATTR inline __m256 san_fin(__m256 v, __m256 sign, __m256 vinf) {
+    const __m256 fin = _mm256_cmp_ps(_mm256_andnot_ps(sign, v), vinf, _CMP_LT_OQ);
+    return _mm256_and_ps(v, fin);
+}
+MXK_ATTR inline __m256i clampq32(__m256i qi) {
+    return _mm256_max_epi32(_mm256_set1_epi32(-127), _mm256_min_epi32(_mm256_set1_epi32(127), qi));
+}
 MXK_ATTR inline void quant(const float* x, int b0, int b1, uint8_t* act, int k) {
     int8_t* q = (int8_t*) act;
     float* dx = (float*) (act + k);
     int32_t* corr = (int32_t*) (act + k + k / 8);
     const __m256 sign = _mm256_set1_ps(-0.0f);
+    const __m256 vinf = _mm256_castsi256_ps(_mm256_set1_epi32(0x7f800000));
     const __m256i order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
     for (int b = b0; b < b1; ++b, x += 32) {
-        const __m256 v0 = _mm256_loadu_ps(x), v1 = _mm256_loadu_ps(x + 8);
-        const __m256 v2 = _mm256_loadu_ps(x + 16), v3 = _mm256_loadu_ps(x + 24);
+        const __m256 v0 = san_fin(_mm256_loadu_ps(x), sign, vinf);
+        const __m256 v1 = san_fin(_mm256_loadu_ps(x + 8), sign, vinf);
+        const __m256 v2 = san_fin(_mm256_loadu_ps(x + 16), sign, vinf);
+        const __m256 v3 = san_fin(_mm256_loadu_ps(x + 24), sign, vinf);
         const __m256 m = _mm256_max_ps(_mm256_max_ps(_mm256_andnot_ps(sign, v0), _mm256_andnot_ps(sign, v1)),
                                        _mm256_max_ps(_mm256_andnot_ps(sign, v2), _mm256_andnot_ps(sign, v3)));
         __m128 m2 = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
@@ -128,10 +138,12 @@ MXK_ATTR inline void quant(const float* x, int b0, int b1, uint8_t* act, int k) 
         int8_t* lo = q + (b >> 2) * 128 + 16 * (b & 3);
         int8_t* hi = lo + 64;
         int s = 0;
-        if (am > 0.0f) {
+        if (sc > 0.0f) {
             const __m256 vs = _mm256_set1_ps(sc);
-            const __m256i q0 = _mm256_cvtps_epi32(_mm256_div_ps(v0, vs)), q1 = _mm256_cvtps_epi32(_mm256_div_ps(v1, vs));
-            const __m256i q2 = _mm256_cvtps_epi32(_mm256_div_ps(v2, vs)), q3 = _mm256_cvtps_epi32(_mm256_div_ps(v3, vs));
+            const __m256i q0 = clampq32(_mm256_cvtps_epi32(_mm256_div_ps(v0, vs)));
+            const __m256i q1 = clampq32(_mm256_cvtps_epi32(_mm256_div_ps(v1, vs)));
+            const __m256i q2 = clampq32(_mm256_cvtps_epi32(_mm256_div_ps(v2, vs)));
+            const __m256i q3 = clampq32(_mm256_cvtps_epi32(_mm256_div_ps(v3, vs)));
             const __m256i pk = _mm256_permutevar8x32_epi32(
                 _mm256_packs_epi16(_mm256_packs_epi32(q0, q1), _mm256_packs_epi32(q2, q3)), order);
             _mm_storeu_si128((__m128i*) lo, _mm256_castsi256_si128(pk));

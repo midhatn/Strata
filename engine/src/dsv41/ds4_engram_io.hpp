@@ -134,7 +134,11 @@ public:
     /// direct[i]: file i read unbuffered (Windows, a file nothing maps: os::open_unbuffered), else buffered
     void start(const std::vector<std::string>& paths, int threads, std::vector<char> direct = {}) {
         stop();
-        quit_ = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            quit_ = false;
+            q_.clear();
+        }
         paths_ = paths;
         direct_ = std::move(direct);
         const int nth = std::max(1, threads);
@@ -163,6 +167,11 @@ public:
         b.left.store((int) b.reads.size(), std::memory_order_release);
         const int n = (int) b.reads.size();
         if (n == 0) return;
+        if (th_.empty()) {
+            b.left.store(0, std::memory_order_release);
+            b.live = false;
+            return;
+        }
 #if defined(_WIN32)
         // Each Windows worker runs a parallel IOCP overlapped batch (up to 128 in-flight NVMe ops), so keep chunks
         // large enough to build deep NVMe queue depth without waking extra threads unnecessarily.
@@ -209,9 +218,19 @@ private:
             }
             EgBatch& b = *job.b;
 #if defined(_WIN32)
-            read_batch_win(fds, ufds, scratch, b, job.i0, job.i1);
+            try {
+                read_batch_win(fds, ufds, scratch, b, job.i0, job.i1);
+            } catch (...) {
+                for (int i = job.i0; i < job.i1; ++i) b.ok[(size_t) i] = 0;
+            }
 #else
-            for (int i = job.i0; i < job.i1; ++i) b.ok[(size_t) i] = read(fds, ufds, al, b.reads[(size_t) i], buf) ? 1 : 0;
+            for (int i = job.i0; i < job.i1; ++i) {
+                try {
+                    b.ok[(size_t) i] = read(fds, ufds, al, b.reads[(size_t) i], buf) ? 1 : 0;
+                } catch (...) {
+                    b.ok[(size_t) i] = 0;
+                }
+            }
 #endif
             const int64_t t = now_ns();
             for (int64_t prev = b.t1.load(); t > prev && !b.t1.compare_exchange_weak(prev, t);) {
@@ -250,17 +269,18 @@ private:
     void read_batch_win(std::vector<os::fd_t>& fds, std::vector<os::fd_t>& ufds, WinBatchScratch& sc,
                         EgBatch& b, int i0, int i1) {
         auto get_fd = [&](int file) -> os::fd_t {
-            if (file < 0 || file >= (int) fds.size()) return os::kBadFd;
+            if (file < 0 || (size_t) file >= fds.size() || (size_t) file >= paths_.size()) return os::kBadFd;
             if (fds[(size_t) file] == os::kBadFd) fds[(size_t) file] = os::open_overlapped_random(paths_[(size_t) file]);
             return fds[(size_t) file];
         };
         auto get_ufd = [&](int file) -> os::fd_t {
-            if (file < 0 || file >= (int) ufds.size()) return os::kBadFd;
+            if (file < 0 || (size_t) file >= ufds.size() || (size_t) file >= paths_.size()) return os::kBadFd;
             if (ufds[(size_t) file] == os::kBadFd) ufds[(size_t) file] = os::open_unbuffered(paths_[(size_t) file]);
             return ufds[(size_t) file];
         };
         auto can_direct = [&](int file, uint64_t off, uint32_t len) -> bool {
-            return file >= 0 && (size_t) file < direct_.size() && direct_[(size_t) file] &&
+            return file >= 0 && (size_t) file < direct_.size() && (size_t) file < ufds.size() &&
+                   (size_t) file < paths_.size() && direct_[(size_t) file] &&
                    len > 0 && os::direct_span(off, len) <= os::OverlappedBatchIO::kSlabBytes;
         };
 
@@ -280,6 +300,9 @@ private:
         for (int i = i0; i < i1; ++i) {
             const EgRead& r = b.reads[(size_t) i];
             b.ok[(size_t) i] = 0;
+            if (r.n == 0 || r.dst == nullptr) continue;
+            if (r.mx8 && (r.n % 33 != 0 || r.scales == nullptr)) continue;
+            if (!r.mx8 && r.n2 > 0 && r.scales == nullptr) continue;
 
             bool use_u1 = can_direct(r.file, r.off, r.n);
             os::fd_t h1 = use_u1 ? get_ufd(r.file) : os::kBadFd;
@@ -391,7 +414,11 @@ private:
 #else
     bool read(std::vector<os::fd_t>& fds, std::vector<os::fd_t>& ufds, uint8_t* al, const EgRead& r,
               std::vector<uint8_t>& buf) {
-        if ((r.mx8 || r.n2 == 0) && r.file >= 0 && (size_t) r.file < direct_.size() && direct_[(size_t) r.file] &&
+        if (r.n == 0 || r.dst == nullptr) return false;
+        if (r.mx8 && (r.n % 33 != 0 || r.scales == nullptr)) return false;
+        if (!r.mx8 && r.n2 > 0 && r.scales == nullptr) return false;
+        if ((r.mx8 || r.n2 == 0) && r.file >= 0 && (size_t) r.file < direct_.size() &&
+            (size_t) r.file < ufds.size() && (size_t) r.file < paths_.size() && direct_[(size_t) r.file] &&
             os::direct_span(r.off, r.n) <= 2 * os::kDirectAlign) {
             os::fd_t& u = ufds[(size_t) r.file];
             if (u == os::kBadFd) u = os::open_unbuffered(paths_[(size_t) r.file]);
@@ -418,7 +445,7 @@ private:
             }   // (else buffered, below)
         }
         auto fd = [&](int file) {
-            if (file < 0 || file >= (int) fds.size()) return os::kBadFd;
+            if (file < 0 || (size_t) file >= fds.size() || (size_t) file >= paths_.size()) return os::kBadFd;
             if (fds[(size_t) file] == os::kBadFd) fds[(size_t) file] = os::open_ro(paths_[(size_t) file]);
             return fds[(size_t) file];
         };

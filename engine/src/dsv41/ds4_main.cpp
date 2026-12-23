@@ -696,6 +696,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         uint64_t bytes = 0, used = 0;
         std::shared_ptr<std::vector<uint8_t>> data;   // the RAM slot's bytes (null: a file slot)
         std::vector<int64_t> cks;                     // the positions short of its end it can be taken back at
+        bool closed = false;                          // closed session: evicted before active sessions under pressure
     };
     std::vector<Slot> slots;
     uint64_t slot_clock = 0, slot_seq = 0;
@@ -761,7 +762,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         while (slot_folder_bytes() > slot_budget) {
             size_t lru = SIZE_MAX;
             for (size_t i = 0; i < slots.size(); ++i)
-                if (!slots[i].data && slots[i].path != keep && (lru == SIZE_MAX || slots[i].used < slots[lru].used))
+                if (!slots[i].data && slots[i].path != keep &&
+                    (lru == SIZE_MAX || (slots[i].closed != slots[lru].closed ? slots[i].closed : slots[i].used < slots[lru].used)))
                     lru = i;
             if (lru == SIZE_MAX) break;
             slot_drop(lru);
@@ -837,7 +839,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             if (ram <= slot_max) break;
             size_t lru = SIZE_MAX;
             for (size_t i = 0; i < slots.size(); ++i)
-                if (slots[i].data && (lru == SIZE_MAX || slots[i].used < slots[lru].used)) lru = i;
+                if (slots[i].data &&
+                    (lru == SIZE_MAX || (slots[i].closed != slots[lru].closed ? slots[i].closed : slots[i].used < slots[lru].used)))
+                    lru = i;
             if (lru == SIZE_MAX) break;
             if (!slot_write_file(slots[lru])) slot_drop(lru);
         }
@@ -897,6 +901,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
         whole = len == whole_len;
         slots[best].used = ++slot_clock;
+        slots[best].closed = false;
         if (!ram) {   // its age counts from its last use (a file slot's only)
             std::error_code ec;
             fs::last_write_time(meta_of(slots[best].path), fs::file_time_type::clock::now(), ec);
@@ -1628,7 +1633,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             Req r;
             Prompt P;
             int seq = 0;
-            double t1 = 0;
+            double t1 = 0, admit_ms = 0;
             long long produced = 0, limit = 0, d_off = 0, d_acc = 0;
             const char* finish = "length";
             bool cool = false, done = false, inflight = false;
@@ -1639,8 +1644,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::vector<int> got;             // a round's tokens still to write, the last first
         };
         const int nseq = m.seq_count();
-        std::vector<long long> seq_rid((size_t) nseq, -1);   // the request in each conversation (-1: idle)
-        std::vector<uint64_t> seq_used((size_t) nseq, 0);    // (the least recently used goes first)
+        std::vector<long long> seq_rid((size_t) nseq, -1);      // the request in each conversation (-1: idle)
+        std::vector<long long> seq_last_rid((size_t) nseq, -1); // last request rid served on each slot (for CLOSE <rid>)
+        std::vector<bool> seq_closed((size_t) nseq, false);     // explicitly closed idle session: evicted first
+        std::vector<uint64_t> seq_used((size_t) nseq, 0);       // (the least recently used goes first)
         std::vector<std::vector<Pic>> held_of((size_t) nseq);   // the pictures each one holds (`held`: the bound one's)
         uint64_t use_clock = 0;
         std::vector<std::unique_ptr<Act>> acts;
@@ -1721,7 +1728,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const int x = v != nullptr ? std::atoi(v) : 0;
             return x > 0 ? x : dflt;
         };
-        const bool read_pieces = env_count("STRATA_DS4_READ_PIECES", 0) > 0 && m.prompt_chunk() > 0;
+        const bool sched_srpt = env_count("DS4_SCHED_SRPT", 0) > 0;
+        const double sched_age_ms = (double) env_count("DS4_SCHED_AGE_MS", 2000);
+        const bool sched_ftf = env_count("DS4_FIRST_TOKEN_FIRST", 0) > 0;
+        const int ftf_max_burst = env_count("DS4_FTF_MAX_BURST", 4);
+        const bool read_pieces = (env_count("STRATA_DS4_READ_PIECES", 0) > 0 || sched_srpt || sched_ftf) && m.prompt_chunk() > 0;
         const size_t read_piece = m.prompt_chunk() > 0 ? (size_t) m.prompt_chunk() * (size_t) m.pipeline_stages() *
                                                              (size_t) env_count("STRATA_DS4_READ_PIECE", 1)
                                                        : (size_t) m.feed_unit();
@@ -1752,6 +1763,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         };
         const auto release = [&](const Act& a) {   // (its conversation free for the next request)
             seq_rid[(size_t) a.seq] = -1;
+            seq_last_rid[(size_t) a.seq] = a.r.rid;
             seq_used[(size_t) a.seq] = ++use_clock;
             in.forget(a.r.rid);
         };
@@ -2054,10 +2066,13 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 int64_t u = 0;
                 if (!st.empty() && c == st.size() && st.size() < r.ids.size()) u = (int64_t) st.size();
                 else if (c > 0) u = std::max<int64_t>(0, m.restorable((int64_t) std::min(c, r.ids.size() - 1)));
-                const bool better = best < 0 || u > best_u ||
-                                    (u == best_u && (st.empty() != m.seq_tokens(best).empty()
-                                                         ? st.empty()
-                                                         : seq_used[(size_t) s] < seq_used[(size_t) best]));
+                bool better = best < 0 || u > best_u;
+                if (!better && u == best_u) {
+                    const bool e_s = st.empty(), e_b = m.seq_tokens(best).empty();
+                    if (e_s != e_b) better = e_s;
+                    else if (seq_closed[(size_t) s] != seq_closed[(size_t) best]) better = seq_closed[(size_t) s];
+                    else better = seq_used[(size_t) s] < seq_used[(size_t) best];
+                }
                 if (better) best = s, best_u = u;
             }
             if (best < 0) {   // (the server gives each conversation one request: a request over that waits)
@@ -2066,7 +2081,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             pipe_drain();
             bind(best);
+            seq_closed[(size_t) best] = false;
+            m.seq_set_closed(best, false);
             seq_used[(size_t) best] = ++use_clock;
+            a->admit_ms = now_ms();
             if (acts.empty()) m.begin_request();   // (DISK_SKIP_AUTO: between requests only - none runs now)
             const long long rid = r.rid;
             if (!prompt_begin(r, geni, " " + std::to_string(rid), a->P)) {
@@ -2105,6 +2123,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         bool quit = false;
         bool turn_queued = false;   // (one turn in the queue at a time: each queues the next as it ends)
         int rounds = 0;             // (the rounds since the last piece)
+        int ftf_burst = 0;          // (consecutive FIRST_TOKEN_FIRST prefill pieces without a decode round)
         const auto admit_waiting = [&] {
             while (!quit && !waiting.empty() && std::find(seq_rid.begin(), seq_rid.end(), -1LL) != seq_rid.end()) {
                 const std::string g = waiting.front();
@@ -2204,8 +2223,27 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 for (Act* x : elig) rest.push_front(x);
                 read_line = std::move(rest);
             }
-            Act* a = read_line.front();
-            read_line.pop_front();
+            Act* a = nullptr;
+            if (sched_srpt && read_line.size() > 1) {
+                const double now = now_ms();
+                size_t bi = 0;
+                double bscore = 1e300;
+                for (size_t i = 0; i < read_line.size(); ++i) {
+                    const Act* cand = read_line[i];
+                    const double rem = (double) (cand->r.ids.size() > cand->P.done ? cand->r.ids.size() - cand->P.done : 0);
+                    const double wait_ms = std::max(0.0, now - cand->admit_ms);
+                    const double score = rem / (1.0 + wait_ms / sched_age_ms);
+                    if (score < bscore) {
+                        bscore = score;
+                        bi = i;
+                    }
+                }
+                a = read_line[bi];
+                read_line.erase(read_line.begin() + (long) bi);
+            } else {
+                a = read_line.front();
+                read_line.pop_front();
+            }
             const bool alone = read_line.empty() && !answering;
             if (!a->done) read_turn(*a, alone ? a->r.ids.size() : read_piece, alone);
             if (a->reading && !a->done) read_line.push_back(a);
@@ -2220,12 +2258,16 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 turn_queued = false;
                 const bool answering = std::any_of(acts.begin(), acts.end(),
                                                    [](const std::unique_ptr<Act>& a) { return !a->reading; });
-                if (!read_line.empty() && (!answering || rounds >= read_rounds)) {
+                const bool ftf_ready = sched_ftf && answering && ftf_burst < ftf_max_burst &&
+                                       std::any_of(read_line.begin(), read_line.end(), one_piece);
+                if (!read_line.empty() && (!answering || rounds >= read_rounds || ftf_ready)) {
                     read_turn_next(answering);
                     rounds = 0;
+                    if (answering) ++ftf_burst;
                 } else if (answering) {
                     round_turn();
                     ++rounds;
+                    ftf_burst = 0;
                 }
                 settle();
             }, kTurn);
@@ -2270,12 +2312,26 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 pipe_drain();
                 quit = true;
                 in.stop_all.store(true);
+            } else if (ln.rfind("CLOSE ", 0) == 0 || ln.rfind("CLOSE_SLOT ", 0) == 0) {
+                const bool by_slot = ln.rfind("CLOSE_SLOT ", 0) == 0;
+                const long long id = std::atoll(ln.c_str() + (by_slot ? 11 : 6));
+                int marked = 0;
+                for (int s = 0; s < nseq; ++s) {
+                    if (seq_rid[(size_t) s] >= 0) continue;
+                    if ((by_slot && s == (int) id) || (!by_slot && seq_last_rid[(size_t) s] == id)) {
+                        seq_closed[(size_t) s] = true;
+                        m.seq_set_closed(s, true);
+                        ++marked;
+                    }
+                }
+                std::printf("OK CLOSE %lld %d\n", id, marked);
+                std::fflush(stdout);
             } else if (ln.rfind("GEN ", 0) == 0 || ln.rfind("GENI ", 0) == 0) {
                 settle_stop();   // (a request: the idle ends)
                 waiting.push_back(ln);
                 admit_waiting();
             } else {
-                std::printf("ERR unsupported command '%s' (GEN, GENI, STOP and QUIT)\n",
+                std::printf("ERR unsupported command '%s' (GEN, GENI, STOP, CLOSE and QUIT)\n",
                             ln.substr(0, ln.find(' ')).c_str());
                 std::fflush(stdout);
             }

@@ -120,6 +120,8 @@ void swiglu_f16(const float* gu, int ld, int n, int ff, float limit, uint16_t* h
 /// The light form alone (the set's experts of at most 16 rows; the others untouched), for any of these types and MXFP4
 /// (tg / td 39: ds4_gguf.cu's experts): false (nothing launched) when it is switched off - the caller's tiles take every
 /// expert then; true: they take those of more rows (skip_le 16).
+/// Row cap (NE: 0, 4, 8, or 16) handled by light_gate_up / light_down for a set of max_rows; tiles set skip_le to it.
+int light_rows_taken(int max_rows = 0);
 bool light_gate_up(const SetArgs& a, cudaStream_t s);
 bool light_down(const SetArgs& a, cudaStream_t s);
 
