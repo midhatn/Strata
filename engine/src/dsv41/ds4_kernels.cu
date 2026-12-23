@@ -815,20 +815,24 @@ __global__ void __launch_bounds__(kThreads, 2) index_score_wmma_sm70_kernel(
         }
     }
 
-    // Stage QT queries into qs[QT*32 x LD] with per-head absmax scaling (8 threads/head)
+    // Stage QT queries into qs[QT*32 x LD] with per-head absmax scaling (8 threads/head).
+    // Keep __shfl_xor_sync(0xffffffffu, ...) outside lane-divergent guards for Volta sm_70 ITS safety.
 #pragma unroll
     for (int qt = 0; qt < QT; ++qt) {
         const int t = t0 + qt;
         const int h = tid >> 3, l8 = tid & 7;
+        const bool qok = (t < T && h < heads);
         half* qd = qs + (qt * 32 + h) * LD;
-        if (t < T && h < heads) {
-            const float* qh = q + ((size_t) t * heads + h) * HD;
-            float qm = 0.0f;
+        const float* qh = qok ? (q + ((size_t) t * heads + h) * HD) : nullptr;
+        float qm = 0.0f;
+        if (qok) {
 #pragma unroll
             for (int c = l8; c < HD; c += 8) qm = fmaxf(qm, fabsf(qh[c]));
-            qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, 4));
-            qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, 2));
-            qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, 1));
+        }
+        qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, 4));
+        qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, 2));
+        qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, 1));
+        if (qok) {
             const float inv = qm > 16384.0f ? (1024.0f / qm) : 1.0f;
             const float qscl = qm > 16384.0f ? (qm * (1.0f / 1024.0f)) : 1.0f;
             if (l8 == 0) ws[qt * 32 + h] = w[(size_t) t * 64 + h] * qscl;
@@ -860,7 +864,7 @@ __global__ void __launch_bounds__(kThreads, 2) index_score_wmma_sm70_kernel(
                     if (idx >= lk_q[0] * blk) ok = false;
                     else p = cand[(size_t) t0 * cand_stride + idx / blk] * blk + idx % blk;
                 }
-                if (ok && p >= ln_q[0]) ok = false;
+                if (ok && (p < 0 || p >= ln_q[0])) ok = false;
                 if (grp == 0) kvalid[0][sr] = ok ? 1 : 0;
                 any_ok = ok;
             } else {
@@ -872,13 +876,13 @@ __global__ void __launch_bounds__(kThreads, 2) index_score_wmma_sm70_kernel(
                 }
             }
             half* dst = u.ks + sr * LD + grp * 32;
-            if (any_ok) {
-                const uint8_t* kr = kc + (size_t) p * krb;
-                if constexpr (KF == kKvFp4p) {
-                    const float ks = ue8m0_val(kr[64 + grp]);
-                    float kmax = ks;
-                    kmax = fmaxf(kmax, __shfl_xor_sync(0xffffffffu, kmax, 1));
-                    kmax = fmaxf(kmax, __shfl_xor_sync(0xffffffffu, kmax, 2));
+            const uint8_t* kr = any_ok ? (kc + (size_t) p * krb) : nullptr;
+            if constexpr (KF == kKvFp4p) {
+                const float ks = any_ok ? ue8m0_val(kr[64 + grp]) : 0.0f;
+                float kmax = ks;
+                kmax = fmaxf(kmax, __shfl_xor_sync(0xffffffffu, kmax, 1));
+                kmax = fmaxf(kmax, __shfl_xor_sync(0xffffffffu, kmax, 2));
+                if (any_ok) {
                     if (grp == 0) kscale[sr] = kmax;
                     const float sc_norm = (kmax > 0.0f) ? (ks / kmax) : 0.0f;
                     const __half2 fac_h2 = __float2half2_rn(16384.0f * sc_norm);
@@ -893,17 +897,26 @@ __global__ void __launch_bounds__(kThreads, 2) index_score_wmma_sm70_kernel(
                         o.w = e2m1_pair_h2_mul(cw >> 24, fac_h2);
                         *reinterpret_cast<uint4*>(dst + w4 * 8) = o;
                     }
-                } else {   // kKvBf16
+                } else {
+                    if (grp == 0) kscale[sr] = 0.0f;
+                    const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+                    for (int w4 = 0; w4 < 4; ++w4) *reinterpret_cast<uint4*>(dst + w4 * 8) = z;
+                }
+            } else {   // kKvBf16
+                float fv[32];
+                float km = 0.0f;
+                if (any_ok) {
                     const uint16_t* bp = reinterpret_cast<const uint16_t*>(kr) + grp * 32;
-                    float fv[32];
-                    float km = 0.0f;
 #pragma unroll
                     for (int j = 0; j < 32; ++j) {
                         fv[j] = bf16f(bp[j]);
                         km = fmaxf(km, fabsf(fv[j]));
                     }
-                    km = fmaxf(km, __shfl_xor_sync(0xffffffffu, km, 1));
-                    km = fmaxf(km, __shfl_xor_sync(0xffffffffu, km, 2));
+                }
+                km = fmaxf(km, __shfl_xor_sync(0xffffffffu, km, 1));
+                km = fmaxf(km, __shfl_xor_sync(0xffffffffu, km, 2));
+                if (any_ok) {
                     const float inv = km > 16384.0f ? (1024.0f / km) : 1.0f;
                     if (grp == 0) kscale[sr] = km > 16384.0f ? (km * (1.0f / 1024.0f)) : 1.0f;
 #pragma unroll
@@ -911,12 +924,12 @@ __global__ void __launch_bounds__(kThreads, 2) index_score_wmma_sm70_kernel(
                         const __half2 h2 = __floats2half2_rn(fv[j] * inv, fv[j + 1] * inv);
                         *reinterpret_cast<__half2*>(dst + j) = h2;
                     }
-                }
-            } else {
-                if (grp == 0) kscale[sr] = 0.0f;
-                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+                } else {
+                    if (grp == 0) kscale[sr] = 0.0f;
+                    const uint4 z = make_uint4(0u, 0u, 0u, 0u);
 #pragma unroll
-                for (int w4 = 0; w4 < 4; ++w4) *reinterpret_cast<uint4*>(dst + w4 * 8) = z;
+                    for (int w4 = 0; w4 < 4; ++w4) *reinterpret_cast<uint4*>(dst + w4 * 8) = z;
+                }
             }
         }
         __syncthreads();
