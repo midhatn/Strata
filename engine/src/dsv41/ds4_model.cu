@@ -21229,7 +21229,7 @@ struct Model::Impl {
                     int lo_p = 0, hi_p = 0;
                     (void) cudaDeviceGetStreamPriorityRange(&lo_p, &hi_p);
                     if (cudaStreamCreateWithPriority(&sh.st_draft, cudaStreamNonBlocking, hi_p) != cudaSuccess ||
-                        !x3::prepare(sh.st_draft) || (pk.gguf && !gg::prepare(sh.st_draft))) {
+                        (!pk.gguf && !x3::prepare(sh.st_draft)) || (pk.gguf && !gg::prepare(sh.st_draft))) {
                         (void) cudaGetLastError();
                         hd_ok = false;
                         break;
@@ -21248,11 +21248,16 @@ struct Model::Impl {
                 }
             }
             if (!hd_ok) {
-                for (SpipeHead& sh : spipe_hd) {
-                    if (sh.st_draft != nullptr) (void) cudaStreamDestroy(sh.st_draft);
-                    sh.st_draft = nullptr;
+                for (size_t m = 0; m < spipe_hd.size() && m < hg.size(); ++m) {
+                    if (spipe_hd[m].st_draft != nullptr && cudaSetDevice(devs[(size_t) hg[m]].id) == cudaSuccess)
+                        (void) cudaStreamDestroy(spipe_hd[m].st_draft);
+                    spipe_hd[m].st_draft = nullptr;
                 }
                 spipe_hd.clear();
+                if (spipe_ev_draft_x != nullptr && cudaSetDevice(devs[(size_t) d_dev].id) == cudaSuccess) {
+                    (void) cudaEventDestroy(spipe_ev_draft_x);
+                    spipe_ev_draft_x = nullptr;
+                }
             }
         }
         spipe_made = true;
@@ -21423,6 +21428,11 @@ struct Model::Impl {
         CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, hd_st));
         CK(cudaMemcpyAsync(h_w, d_confv, (size_t) NR * 4, cudaMemcpyDeviceToHost, hd_st));
         CK(cudaStreamSynchronize(hd_st));
+        for (int m = 1; m < nm; ++m) {
+            cudaSetDevice(devs[(size_t) hg[(size_t) m]].id);
+            CK(cudaStreamSynchronize(spipe_hd[(size_t) m].st_draft));
+        }
+        cudaSetDevice(hd.id);
         out.assign((size_t) n, {});
         conf.assign((size_t) n, {});
         for (int c = 0; c < n; ++c)
@@ -21452,10 +21462,15 @@ struct Model::Impl {
         if (!pipe_spec_ready()) { err = "DS4_PIPE_SPEC not ready"; return false; }
         if (!spipe_make(err)) return false;
         if (s < 0 || s >= spipe_n || spipe[s].live || pslot[s].live) { err = "pipe_spec_submit: bad or busy slot"; return false; }
+        if (specs == nullptr) { err = "pipe_spec_submit: null specs"; return false; }
         int T = 0;
         bool any_draft = false;
         for (int i = 0; i < n; ++i) {
             if (lens[i] < 1) { err = "pipe_spec_submit: bad lens"; return false; }
+            if (lens[i] > 1 && (specs[i].drafts == nullptr || (int) specs[i].drafts->size() < lens[i] - 1)) {
+                err = "pipe_spec_submit: missing drafts";
+                return false;
+            }
             T += lens[i];
             if (lens[i] > 1) any_draft = true;
         }
