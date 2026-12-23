@@ -2074,7 +2074,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             a->seq = best;
             a->reading = true;
-            if (!read_pieces || !a->P.pics.empty()) {   // (pictures: the prompt whole now)
+            static const bool pipe_pf_admit = std::getenv("DS4_PIPE_PREFILL") == nullptr || std::atoi(std::getenv("DS4_PIPE_PREFILL")) != 0;
+            const bool no_pen_admit = r.pen_n == 0 || (r.pen_repeat == 1.0f && r.pen_freq == 0.0f && r.pen_present == 0.0f);
+            const bool defer_pipe_pf = pipe_pf_admit && m.pipe_ready() && a->P.pics.empty() && a->P.cuts.empty() &&
+                                       no_pen_admit && r.ids.size() > a->P.done && (r.ids.size() - a->P.done <= 256);
+            if ((!read_pieces && !defer_pipe_pf) || !a->P.pics.empty()) {   // (pictures: the prompt whole now)
                 read_turn(*a, r.ids.size(), false);
                 if (a->ended) {
                     in.forget(rid);

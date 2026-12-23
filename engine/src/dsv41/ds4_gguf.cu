@@ -1670,7 +1670,7 @@ iq::SetArgs iq_set(const x3::SetArgs& sa) {   // a set as ds4_iq's arguments (th
 }  // namespace
 
 void set_gate_up(const x3::SetArgs& sa, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh,
-                 cudaStream_t s) {
+                 cudaStream_t s, const int* h_bounds) {
     if (sa.n_exp <= 0 || sa.max_rows <= 0) return;
     if (!mx_geometry("set_gate_up", 1, sa.n_embd, sa.n_ff)) return;
     if (!mx_experts(sa.lay)) {   // low-bit experts: ds4_iq's sets
@@ -1684,7 +1684,7 @@ void set_gate_up(const x3::SetArgs& sa, const float* x, int ldx, const int* row_
         q.ldo = ldh;
         q.tg = ia.tg;
         q.td = ia.td;
-        if (!iq::set_gate_up(q, s)) fail("set_gate_up: not covered");
+        if (!iq::set_gate_up(q, s, h_bounds)) fail("set_gate_up: not covered");
         check("set_gate_up");
         return;
     }
@@ -1731,7 +1731,8 @@ void set_gate_up(const x3::SetArgs& sa, const float* x, int ldx, const int* row_
     check("set_gate_up");
 }
 
-void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int ldy, cudaStream_t s) {
+void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int ldy, cudaStream_t s,
+              const int* h_bounds) {
     if (sa.n_exp <= 0 || sa.max_rows <= 0) return;
     if (!mx_geometry("set_down", 1, sa.n_embd, sa.n_ff)) return;
     if (!mx_experts(sa.lay)) {   // low-bit experts: ds4_iq's sets
@@ -1744,7 +1745,7 @@ void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int
         q.ldo = ldy;
         q.tg = ia.tg;
         q.td = ia.td;
-        if (!iq::set_down(q, s)) fail("set_down: not covered");
+        if (!iq::set_down(q, s, h_bounds)) fail("set_down: not covered");
         check("set_down");
         return;
     }

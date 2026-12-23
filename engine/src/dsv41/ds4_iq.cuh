@@ -101,8 +101,8 @@ struct SetArgs {
     int total_rows = 0;             // the set's rows in all
 #endif
 };
-bool set_gate_up(const SetArgs& a, cudaStream_t s);
-bool set_down(const SetArgs& a, cudaStream_t s);
+bool set_gate_up(const SetArgs& a, cudaStream_t s, const int* h_bounds = nullptr);
+bool set_down(const SetArgs& a, cudaStream_t s, const int* h_bounds = nullptr);
 /// Test hooks for the matrix-core (HIP gfx11 / gfx12) prompt tiles: hipk_force(-1 default rules, 0 scalar tiles, 1 matrix-core tiles) and the
 /// count of matrix-core launches so far (both do nothing / return -1 where there are no such tiles; hipk_force returns whether this device has them)
 bool hipk_force(int mode);
