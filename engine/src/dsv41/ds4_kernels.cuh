@@ -48,6 +48,7 @@ struct Finish {
     const float* w = nullptr;
     float eps = 1e-20f;
     int rd = 0, pos = 0, inverse = 0, vpp = 1, pos_step = 1;
+    const int* pos_ptr = nullptr;   // optional device pointer overriding pos (for CUDA graph replay)
     const float* freqs = nullptr;   // rd / 2 values
     int quant = 0;
     uint16_t* dst = nullptr;
@@ -322,6 +323,7 @@ struct ArGroup {
     int p2p_mode = 0;
 };
 constexpr int kArBlocks = 64;
-void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s);
+void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s,
+               const unsigned* seq_ptr = nullptr, unsigned seq_off = 0);
 
 }  // namespace strata::ds4

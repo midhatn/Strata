@@ -170,7 +170,8 @@ __global__ void __launch_bounds__(kThreads) finish_kernel(float* x, int len, lon
     }
     if (f.rd > 0) {
         const int r0 = len - f.rd;
-        const int pos = f.pos + (int) (blockIdx.x / f.vpp) * f.pos_step;
+        const int base_pos = f.pos_ptr != nullptr ? *f.pos_ptr : f.pos;
+        const int pos = base_pos + (int) (blockIdx.x / f.vpp) * f.pos_step;
 #pragma unroll
         for (int j = 0; j < kFinMax; ++j) {
             if (j >= nj) break;
@@ -2113,31 +2114,42 @@ __global__ void __launch_bounds__(kThreads) ar_rs16_kernel(float* x, int n4, flo
 }
 
 
-// 2-member direct NVLink P2P all-reduce (peer VRAM write + local VRAM wait & add; zero PCIe traffic)
+// 2-member direct NVLink P2P all-reduce (peer VRAM write + local VRAM wait & add; zero PCIe traffic).
+// Supports optional device-side seq_ptr + seq_off so captured CUDA graphs advance slot & epoch safely!
 __global__ void __launch_bounds__(kThreads) ar2_p2p_put_f32_kernel(const float* __restrict__ x, int n4,
-                                                                   float* __restrict__ peer_dst,
-                                                                   unsigned* __restrict__ peer_flag,
-                                                                   unsigned seq, unsigned* __restrict__ cnt) {
+                                                                   float* __restrict__ peer_base,
+                                                                   unsigned* __restrict__ peer_flags_base,
+                                                                   size_t stride, int slots,
+                                                                   unsigned seq, const unsigned* __restrict__ seq_ptr,
+                                                                   unsigned seq_off, unsigned* __restrict__ cnt) {
+    const unsigned eff_seq = seq_ptr != nullptr ? (*seq_ptr + seq_off) : seq;
+    const int slot = (int) (eff_seq % (unsigned) slots);
     const float4* x4 = (const float4*) x;
-    float4* d4 = (float4*) peer_dst;
+    float4* d4 = (float4*) (peer_base + (size_t) slot * stride);
+    unsigned* peer_flag = peer_flags_base + (size_t) slot * 32;
     for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x) d4[q] = x4[q];
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0 && atomicAdd(cnt, 1u) == gridDim.x - 1u) {
         *cnt = 0u;
-        *(volatile unsigned*) peer_flag = seq;
+        *(volatile unsigned*) peer_flag = eff_seq;
         __threadfence_system();
     }
 }
 
 __global__ void __launch_bounds__(kThreads) ar2_p2p_sum_f32_kernel(float* __restrict__ x, int n4,
-                                                                   const float* __restrict__ my_src,
-                                                                   const unsigned* __restrict__ my_flag,
-                                                                   unsigned seq) {
-    if (threadIdx.x == 0) wait_at_least(my_flag, seq);
+                                                                   const float* __restrict__ my_base,
+                                                                   const unsigned* __restrict__ my_flags_base,
+                                                                   size_t stride, int slots,
+                                                                   unsigned seq, const unsigned* __restrict__ seq_ptr,
+                                                                   unsigned seq_off) {
+    const unsigned eff_seq = seq_ptr != nullptr ? (*seq_ptr + seq_off) : seq;
+    const int slot = (int) (eff_seq % (unsigned) slots);
+    const unsigned* my_flag = my_flags_base + (size_t) slot * 32;
+    if (threadIdx.x == 0) wait_at_least(my_flag, eff_seq);
     __syncthreads();
     float4* x4 = (float4*) x;
-    const float4* s4 = (const float4*) my_src;
+    const float4* s4 = (const float4*) (my_base + (size_t) slot * stride);
     for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x) {
         const float4 a = x4[q];
         const float4 b = ld_fresh(s4 + q);
@@ -2146,28 +2158,40 @@ __global__ void __launch_bounds__(kThreads) ar2_p2p_sum_f32_kernel(float* __rest
 }
 
 __global__ void __launch_bounds__(kThreads) ar2_p2p_put_f16_kernel(const float* __restrict__ x, int n4,
-                                                                   uint2* __restrict__ peer_dst,
-                                                                   unsigned* __restrict__ peer_flag,
-                                                                   unsigned seq, unsigned* __restrict__ cnt) {
+                                                                   float* __restrict__ peer_base,
+                                                                   unsigned* __restrict__ peer_flags_base,
+                                                                   size_t stride, int slots,
+                                                                   unsigned seq, const unsigned* __restrict__ seq_ptr,
+                                                                   unsigned seq_off, unsigned* __restrict__ cnt) {
+    const unsigned eff_seq = seq_ptr != nullptr ? (*seq_ptr + seq_off) : seq;
+    const int slot = (int) (eff_seq % (unsigned) slots);
     const float4* x4 = (const float4*) x;
+    uint2* peer_dst = (uint2*) (peer_base + (size_t) slot * stride);
+    unsigned* peer_flag = peer_flags_base + (size_t) slot * 32;
     for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x)
         peer_dst[q] = to_h4(sat4(x4[q]));
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0 && atomicAdd(cnt, 1u) == gridDim.x - 1u) {
         *cnt = 0u;
-        *(volatile unsigned*) peer_flag = seq;
+        *(volatile unsigned*) peer_flag = eff_seq;
         __threadfence_system();
     }
 }
 
 __global__ void __launch_bounds__(kThreads) ar2_p2p_sum_f16_kernel(float* __restrict__ x, int n4,
-                                                                   const uint2* __restrict__ my_src,
-                                                                   const unsigned* __restrict__ my_flag,
-                                                                   unsigned seq) {
-    if (threadIdx.x == 0) wait_at_least(my_flag, seq);
+                                                                   const float* __restrict__ my_base,
+                                                                   const unsigned* __restrict__ my_flags_base,
+                                                                   size_t stride, int slots,
+                                                                   unsigned seq, const unsigned* __restrict__ seq_ptr,
+                                                                   unsigned seq_off) {
+    const unsigned eff_seq = seq_ptr != nullptr ? (*seq_ptr + seq_off) : seq;
+    const int slot = (int) (eff_seq % (unsigned) slots);
+    const unsigned* my_flag = my_flags_base + (size_t) slot * 32;
+    if (threadIdx.x == 0) wait_at_least(my_flag, eff_seq);
     __syncthreads();
     float4* x4 = (float4*) x;
+    const uint2* my_src = (const uint2*) (my_base + (size_t) slot * stride);
     for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x) {
         const float4 a = x4[q];
         const float4 b = from_h4(ld_fresh(my_src + q));
@@ -3015,24 +3039,23 @@ void set_flag(unsigned* flag, unsigned v, cudaStream_t s) {
     strata_ds4_launch(set_flag_kernel, 1, 1, 0, s, flag, v);
     win_submit(s);   // (the writer on another GPU waits for this acknowledgement before its next put - #384)
 }
-void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s) {
+void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s,
+               const unsigned* seq_ptr, unsigned seq_off) {
     const int slot = (int) (seq % (unsigned) a.slots);
     if (a.nm == 2 && a.p2p_mode > 0 && a.p2p_data[0] != nullptr && a.p2p_data[1] != nullptr) {
         const int peer = 1 - mi;
         const int n4 = n / 4;
         const int blocks = std::max(1, std::min(64, cdiv(n4, kThreads)));
-        unsigned* peer_flag = a.p2p_flags[peer] + (size_t) slot * 32;
-        const unsigned* my_flag = a.p2p_flags[mi] + (size_t) slot * 32;
         if (a.p2p_mode == 2) {
-            uint2* peer_dst = (uint2*) (a.p2p_data[peer] + (size_t) slot * a.stride);
-            const uint2* my_src = (const uint2*) (a.p2p_data[mi] + (size_t) slot * a.stride);
-            strata_ds4_launch(ar2_p2p_put_f16_kernel, blocks, kThreads, 0, s, x, n4, peer_dst, peer_flag, seq, cnt);
-            strata_ds4_launch(ar2_p2p_sum_f16_kernel, blocks, kThreads, 0, s, x, n4, my_src, my_flag, seq);
+            strata_ds4_launch(ar2_p2p_put_f16_kernel, blocks, kThreads, 0, s, x, n4, a.p2p_data[peer], a.p2p_flags[peer],
+                              a.stride, a.slots, seq, seq_ptr, seq_off, cnt);
+            strata_ds4_launch(ar2_p2p_sum_f16_kernel, blocks, kThreads, 0, s, x, n4, a.p2p_data[mi], a.p2p_flags[mi],
+                              a.stride, a.slots, seq, seq_ptr, seq_off);
         } else {
-            float* peer_dst = a.p2p_data[peer] + (size_t) slot * a.stride;
-            const float* my_src = a.p2p_data[mi] + (size_t) slot * a.stride;
-            strata_ds4_launch(ar2_p2p_put_f32_kernel, blocks, kThreads, 0, s, x, n4, peer_dst, peer_flag, seq, cnt);
-            strata_ds4_launch(ar2_p2p_sum_f32_kernel, blocks, kThreads, 0, s, x, n4, my_src, my_flag, seq);
+            strata_ds4_launch(ar2_p2p_put_f32_kernel, blocks, kThreads, 0, s, x, n4, a.p2p_data[peer], a.p2p_flags[peer],
+                              a.stride, a.slots, seq, seq_ptr, seq_off, cnt);
+            strata_ds4_launch(ar2_p2p_sum_f32_kernel, blocks, kThreads, 0, s, x, n4, a.p2p_data[mi], a.p2p_flags[mi],
+                              a.stride, a.slots, seq, seq_ptr, seq_off);
         }
         return;
     }
