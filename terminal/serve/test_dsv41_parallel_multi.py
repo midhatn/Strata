@@ -239,7 +239,7 @@ class Dsv41ParallelArgsAndConfig(unittest.TestCase):
         self.assertEqual(own[own.index("--parallel") + 1], "12")
 
     def test_clean_shared_defaults_and_model_name_for_dsv41(self):
-        # WS2 Hermes sets reasoning_effort: "xhigh" -> must normalize to "max" without ValueError
+        # Agent clients setting reasoning_effort: "xhigh" must normalize to "max" without ValueError
         self.assertEqual(http_api.clean_shared_defaults({"reasoning_effort": "xhigh"}, dsv41=True),
                          {"reasoning_effort": "max"})
         self.assertEqual(http_api.clean_shared_defaults({"reasoning_effort": "max"}, dsv41=True),
@@ -356,7 +356,7 @@ class Dsv41Parallel128Service(unittest.TestCase):
         live = self.svc.metrics()["live"]
         self.assertEqual(live["parallel"], 128)
         self.assertEqual(len(live["slots"]), 128)
-        # check_model accepts WS2 Hermes's model name "deepseek-v4.1-flash"
+        # check_model accepts the short family model name "deepseek-v4.1-flash"
         self.assertIsNone(self.svc.check_model({"model": "deepseek-v4.1-flash"}))
 
     def test_concurrent_demux_and_thread_safe_cached_tokens(self):

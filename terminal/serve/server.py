@@ -1611,30 +1611,35 @@ class StrataEngine:
                     self.slot_cv.notify_all()    # new engine, or (it did not start) end with a clean EngineDied
         self.info = {**info, **self.info}
 
-    def _parse_done(self, line):
+    def _parse_done_dict(self, line) -> dict:
         f = line.split()
-        self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
-                     "decode_ms": float(f[4]), "finish": "cancel" if f[5] == "stopped" else f[5]}     # (strata-nemochonk says `stopped` for a STOP)
+        d = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
+             "decode_ms": float(f[4]), "finish": "cancel" if f[5] == "stopped" else f[5]}     # (strata-nemochonk says `stopped` for a STOP)
         if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
-            self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
+            d.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
         if len(f) >= 11:                                  # decode hit rate fields
-            self.last.update(hits=int(f[9]), lookups=int(f[10]))
+            d.update(hits=int(f[9]), lookups=int(f[10]))
         if len(f) >= 14:                                  # the expert tiers (engine 0.1.31+): RAM / file blobs, file MB
-            self.last.update(ram_blobs=int(f[11]), file_blobs=int(f[12]), file_mb=float(f[13]))
+            d.update(ram_blobs=int(f[11]), file_blobs=int(f[12]), file_mb=float(f[13]))
         if len(f) >= 15:                                  # #471 (engine 0.1.36+): the prompt tokens actually read
-            self.last.update(prompt_read=int(f[14]))
+            d.update(prompt_read=int(f[14]))
         if len(f) >= 16:                                  # #588 (engine 0.1.39+): routed experts read over PCIe
-            self.last.update(offloaded=int(f[15]))
+            d.update(offloaded=int(f[15]))
         if getattr(self, "nemochonk_engine", False) and len(f) >= 13:     # strata-nemochonk (nc/fastmtp): `... reused hits lookups pred_drafted pred_accepted`
-            self.last.update(pred_drafted=int(f[11]), pred_accepted=int(f[12]))
+            d.update(pred_drafted=int(f[11]), pred_accepted=int(f[12]))
         for tok in f[16:]:                                # key=value fields after the positional ones (the prompt's
             key, eq, value = tok.partition("=")           # first chunk and its streamed expert blobs)
             if eq and key in ("chunk", "experts_streamed"):
                 try:
-                    self.last[key] = int(value)
+                    d[key] = int(value)
                 except ValueError:
                     pass
-        return self.last
+        return d
+
+    def _parse_done(self, line):
+        d = self._parse_done_dict(line)
+        self.last = d
+        return d
 
     @contextlib.contextmanager
     def _exclusive_control(self):
@@ -3424,8 +3429,9 @@ class StrataEngine:
                     f = line.split()
                     if len(f) >= 8 and f[1] == str(rid):
                         done = True
-                        parsed = self._parse_done("DONE " + " ".join(f[2:]))
-                        setattr(cancel, "_strata_dsv41_last", dict(parsed))
+                        parsed = self._parse_done_dict("DONE " + " ".join(f[2:]))
+                        self.last = parsed
+                        setattr(cancel, "_strata_dsv41_last", parsed)
                         finish = parsed.get("finish")
                         if err_text is not None:
                             raise ValueError(err_text)
@@ -3470,8 +3476,9 @@ class StrataEngine:
                                 f = line.split()
                                 if len(f) >= 8 and f[1] == str(rid):
                                     try:
-                                        parsed = self._parse_done("DONE " + " ".join(f[2:]))
-                                        setattr(cancel, "_strata_dsv41_last", dict(parsed))
+                                        parsed = self._parse_done_dict("DONE " + " ".join(f[2:]))
+                                        self.last = parsed
+                                        setattr(cancel, "_strata_dsv41_last", parsed)
                                     except (IndexError, ValueError):
                                         pass
                                     confirmed = True
