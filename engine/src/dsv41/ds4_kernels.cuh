@@ -95,6 +95,10 @@ void gemv_f16_rows(const uint16_t* W, const float* x, size_t ldx, int n, int k, 
 /// inference computes them (linear(x.float(), weight.float())) - a warp a row, the same summing order for any T, so
 /// the token, window and chunk paths get the same bits.
 void gemv_f32(const float* W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s);
+/// Same exact FP32 accumulation & summation order as gemv_f32 over BF16 weights (DS4_GATE_BF16=1: 0-ULP bit-identical).
+void gemv_bf16_f32(const uint16_t* W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s);
+/// Convert n BF16 elements (n % 4 == 0) to F32 (used to stage BF16 router weights into scratch for chunked cublasSgemm).
+void bf16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s);
 
 /// The router, row t: scores = sqrt(softplus(logits[t])) (n experts, rows 1024 apart), the top `k` of scores + bias;
 /// weights from the unbiased scores, normalized to sum 1 (+1e-20) and times route_scale -> idx[t][i], w[t][i] (rows
@@ -165,6 +169,9 @@ struct AttnRows {
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
                  int ckv_fmt = kKvFp4, int heads_per_block = 0, const AttnScratch* scr = nullptr);
+/// Pre-allocate DS4_ATTN_SPLIT scratch on the active device for stream s before experts are placed (prevents runtime
+/// cudaMalloc deadlocks when DS4_AR_P2P=1 or CUDA Graphs are active). Returns true if disabled or allocated.
+bool init_attn_split(cudaStream_t s, int heads, size_t* bytes_out = nullptr);
 /// The window buffer: ext[r] = ring[(p0 - n + r) % n] for the n rows before p0 (zeros before position 0); afterwards
 /// ring[(p0 + t) % n] = ext[n + t] for t < T.  The ring's rows kKvFp8 (each group of 32 at the smallest power-of-two
 /// scale its BF16 values fit under: exact for values on the FP8 grid, the window's), the window buffer's BF16 (p0 = n:

@@ -1492,6 +1492,7 @@ struct LightBuf {
     int8_t* q = nullptr;
     float* d = nullptr;
     size_t cap = 0;
+    bool owned = true;
 };
 std::mutex g_lmu;
 std::map<std::pair<int, cudaStream_t>, LightBuf> g_light;   // (device, stream): the default stream 0 is one handle on every device
@@ -1502,14 +1503,20 @@ LightBuf* light_buf(cudaStream_t s, int k) {
     LightBuf& b = g_light[{dev, s}];
     const size_t need = (size_t) kLightMaxExp * kLightRows * (size_t) std::max(k, 8192);
     if (b.cap < need) {
-        if (b.q != nullptr) cudaFree(b.q);
-        if (b.d != nullptr) cudaFree(b.d);
+        if (b.owned) {
+            if (b.q != nullptr) cudaFree(b.q);
+            if (b.d != nullptr) cudaFree(b.d);
+        }
         b = LightBuf{};
         if (cudaMalloc(&b.q, need) != cudaSuccess || cudaMalloc(&b.d, need / 32 * sizeof(float)) != cudaSuccess) {
+            cudaGetLastError();
+            if (b.q != nullptr) cudaFree(b.q);
+            b = LightBuf{};
             std::fprintf(stderr, "ds4 iq: the light sets' scratch (%zu MB) failed\n", need >> 20);
             return nullptr;
         }
         b.cap = need;
+        b.owned = true;
     }
     return &b;
 }
@@ -2909,6 +2916,37 @@ bool gemm_f16_f32_wmma(const uint16_t* w16, int ldw, const uint16_t* x16, int ld
     strata_ds4_launch(wmma_gemm_f16_f32_kernel, grid, kThreads, 0, s, w16, ldw, x16, ldx, y, ldy, rows, nc, k, beta);
     return cudaGetLastError() == cudaSuccess;
 #endif
+}
+
+size_t light_scratch_bytes(int k) {
+    if (!light_on()) return 0;
+    const size_t need = (size_t) kLightMaxExp * kLightRows * (size_t) std::max(k, 8192);
+    const size_t q_sz = (need + 255u) & ~size_t(255u);
+    const size_t d_sz = (need / 32 * sizeof(float) + 255u) & ~size_t(255u);
+    return q_sz + d_sz;
+}
+
+void bind_light_scratch(cudaStream_t s, uint8_t* base, size_t bytes, int k) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    std::lock_guard<std::mutex> lk(g_lmu);
+    LightBuf& b = g_light[{dev, s}];
+    if (base == nullptr) {
+        if (!b.owned) b = LightBuf{};
+        return;
+    }
+    const size_t need = (size_t) kLightMaxExp * kLightRows * (size_t) std::max(k, 8192);
+    const size_t q_sz = (need + 255u) & ~size_t(255u);
+    const size_t d_sz = (need / 32 * sizeof(float) + 255u) & ~size_t(255u);
+    if (bytes < q_sz + d_sz) return;
+    if (b.owned) {
+        if (b.q != nullptr) cudaFree(b.q);
+        if (b.d != nullptr) cudaFree(b.d);
+    }
+    b.q = (int8_t*) base;
+    b.d = (float*) (base + q_sz);
+    b.cap = need;
+    b.owned = false;
 }
 
 // Cleanroom trellis stubs (not used by DeepSeek-V4.1-Flash-1214 GGUF quants).

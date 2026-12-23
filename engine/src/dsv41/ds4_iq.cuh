@@ -153,6 +153,9 @@ int default_fat_rows();
 bool device_is_gb10();
 bool gemm_f16_f32_wmma(const uint16_t* w16, int ldw, const uint16_t* x16, int ldx,
                        float* y, int ldy, int rows, int nc, int k, float beta, cudaStream_t s);
+/// Exact bytes required for chunked-prefill light-set scratch (q + d, 256-byte aligned) and external borrow hook.
+size_t light_scratch_bytes(int k);
+void bind_light_scratch(cudaStream_t s, uint8_t* base, size_t bytes, int k);
 
 /// The trellis types' kernels (ds4_tq.cu), reached from the entry points above for those types: arithmetic as the CPU lane's
 /// (ds4_tq_cpu.cpp: int8 activations with an F32 scale a 32, exact weights), on the tensor cores of gfx12 (WMMA) or in FMAs.

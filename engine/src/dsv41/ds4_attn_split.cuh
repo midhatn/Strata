@@ -190,7 +190,7 @@ __global__ void __launch_bounds__(256) attn_merge(const float* __restrict__ part
 struct AttnSplitScratch {
     float* part = nullptr;   // [T][heads][nsplit][512]
     float* ml = nullptr;     // [T][heads][nsplit][2]
-    int nsplit = 0, max_t = 0;
+    int nsplit = 0, max_t = 0, max_heads = 0;
 };
 
 // total_max = the largest nwin + nsel of the T queries

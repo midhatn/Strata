@@ -821,6 +821,10 @@ struct Dev {
     // (--parallel) a multi step's new compressed rows of each row's conversation gathered for the other groups' readers:
     // kWin ckv rows, then kWin index-key rows
     uint8_t* mstage = nullptr;
+    // Per-device exact indexer score buffer dimensions and maximum attention head slice width
+    size_t scores_stride = 0;
+    int scores_rows = 0;
+    int max_ahn = 0;
 };
 
 // the chunked prompt path's buffers on a device: a chunk of C tokens through a layer at once (the attention in slabs of
@@ -878,6 +882,7 @@ struct Chunk {
     float* fat_gu = nullptr;
     int fat_r = 0;
     bool fat_off = false;
+    bool fat_borrowed = false;
     // Pascal (sm_60/61/62) FP32 cublasSgemm scratch for dense prefill GEMMs (avoids CUDA_R_16F Tensor Op on sm_61)
     float *f32_w = nullptr, *f32_x = nullptr;
     size_t f32_w_cap = 0, f32_x_cap = 0;
@@ -1004,6 +1009,9 @@ struct Layer {
     // members than the heads split among evenly (head_members: 9, 7 or 6 over 64 heads), the first ones none: their
     // attention adds nothing to the sum
     int ah0 = 0, ahn = 0, og0 = 0, ogn = 0;
+    int frot = 0;
+    bool eg_sharded = false, ix_sharded = false, wqa_sharded = false;
+    int eg_wkv_off = 0, i_wqb_off = 0, wqa_off = 0;
     // the chunked prompt path: each expert's virtual slot (its VRAM slot, or n_slots + its place among the CPU lane's
     // experts, which a chunk streams in that order) - pinned on member 0, a device copy on each member
     int* vs_pin = nullptr;
@@ -1023,6 +1031,7 @@ struct Layer {
           *gate_bias_vl = nullptr;   // (the image tokens' routing bias, with the vision tower)
     uint16_t* i_wproj = nullptr;
     float* gate_w = nullptr;   // the router's weights, F32 (DeepSeek's inference computes the gate in F32)
+    uint16_t* gate_w_bf16 = nullptr;   // DS4_GATE_BF16=1: lossless BF16 router weights (FP32-accumulated -> 0 ULP)
     uint8_t* win = nullptr;                     // [win] rows of kKvFp8 (kv_row_bytes)
     float *c_kv = nullptr, *c_score = nullptr;  // the compressor's partial group (ratio > 1)
     // a run of chunks' states on the way (feed_mark, feed_marks): the ring and the partial group as they were before a
@@ -2642,6 +2651,110 @@ struct Model::Impl {
         return t ? align256(t->bytes * (t->dtype == "F32" ? 1 : 2)) : 0;
     }
 
+    static bool gate_bf16_on() {
+#if defined(STRATA_METAL)
+        return false;
+#else
+        static const bool on = std::getenv("DS4_GATE_BF16") == nullptr || std::atoi(std::getenv("DS4_GATE_BF16")) != 0;
+        return on;
+#endif
+    }
+    static bool eg_shard_on() {
+        static const bool on = std::getenv("DS4_EG_SHARD") == nullptr || std::atoi(std::getenv("DS4_EG_SHARD")) != 0;
+        return on;
+    }
+    static bool ix_shard_on() {
+        static const bool on = std::getenv("DS4_IX_SHARD") == nullptr || std::atoi(std::getenv("DS4_IX_SHARD")) != 0;
+        return on;
+    }
+    static bool wqa_shard_on() {
+        static const bool on = std::getenv("DS4_SHARD_WQA") != nullptr && std::atoi(std::getenv("DS4_SHARD_WQA")) != 0;
+        return on;
+    }
+    static bool mk_dedup_on() {
+#if defined(STRATA_METAL)
+        return false;
+#else
+        static const bool on = std::getenv("DS4_MK_DEDUP") == nullptr || std::atoi(std::getenv("DS4_MK_DEDUP")) != 0;
+        return on;
+#endif
+    }
+    static bool bal_frot_on() {
+        static const bool on = std::getenv("DS4_BAL_FROT") == nullptr || std::atoi(std::getenv("DS4_BAL_FROT")) != 0;
+        return on;
+    }
+    bool want_mk_split_dedup() const {
+        if (!mk_dedup_on() || g.n_mtp <= 0 || head_nm() <= 1 || sample_drafts) return false;
+        if (std::getenv("DS4_MK_SPLIT") != nullptr && std::atoi(std::getenv("DS4_MK_SPLIT")) == 0) return false;
+        const std::string Z = "mtp." + std::to_string(g.n_mtp - 1) + ".";
+        const Tensor* te = pk.get(Z + "markov_head.embed.weight");
+        const Tensor* th = pk.get(Z + "markov_head.head.weight");
+        return te != nullptr && te->dtype == "BF16" && te->bytes == (uint64_t) g.vocab * g.d_rank * 2 &&
+               th != nullptr && (th->dtype == "F16" || th->dtype == "BF16") &&
+               th->bytes == (uint64_t) g.vocab * g.d_rank * 2;
+    }
+    static bool has_gate(const Layer& l) { return l.gate_w != nullptr || l.gate_w_bf16 != nullptr; }
+    static void run_gate(const Layer& l, const float* x, int D, int T, float* out, cudaStream_t s) {
+        if (l.gate_w_bf16 != nullptr) gemv_bf16_f32(l.gate_w_bf16, x, l.n_exp, D, T, out, 1024, s);
+        else gemv_f32(l.gate_w, x, l.n_exp, D, T, out, 1024, s);
+    }
+    static void allreduce_chunks(float* x, size_t n, const ArGroup& a, int mi, unsigned& seq, unsigned* cnt, cudaStream_t s) {
+        const size_t step = std::max<size_t>(4, a.stride & ~(size_t) 3);
+        for (size_t off = 0; off < n; off += step) {
+            const int cnt_n = (int) std::min(step, n - off);
+            allreduce(x + off, cnt_n, a, mi, ++seq, cnt, s);
+        }
+    }
+    // Load router gate weight as lossless BF16 when DS4_GATE_BF16=1 (direct BF16 or exact-BF16 F32), else F32.
+    bool bf16_gate(Dev& d, const std::string& name, float*& pf, uint16_t*& pb, std::string& err, size_t* acct, size_t want) {
+        if (!gate_bf16_on()) return f32(d, name, pf, err, acct, want);
+        const Tensor* t = pk.get(name);
+        if (t == nullptr) {
+            err = name + ": not in the pack";
+            return false;
+        }
+        if (t->dtype == "BF16") {
+            const size_t n = t->bytes / 2;
+            if (want > 0 && n != want) {
+                err = name + ": " + std::to_string(n) + " values, expected " + std::to_string(want);
+                return false;
+            }
+            if (!dalloc(d, pb, n, err, acct)) return false;
+            return upload(d, *t, pb, err);
+        }
+        if (t->dtype == "F32") {
+            const size_t n = t->bytes / 4;
+            if (want > 0 && n != want) {
+                err = name + ": " + std::to_string(n) + " values, expected " + std::to_string(want);
+                return false;
+            }
+            std::vector<uint32_t> raw(n);
+            if (!pk.read(*t, raw.data())) {
+                err = name + ": read failed";
+                return false;
+            }
+            bool exact_bf16 = true;
+            for (size_t i = 0; i < n; ++i)
+                if ((raw[i] & 0xffffu) != 0u) {
+                    exact_bf16 = false;
+                    break;
+                }
+            if (exact_bf16) {
+                std::vector<uint16_t> b(n);
+                for (size_t i = 0; i < n; ++i) b[i] = (uint16_t) (raw[i] >> 16);
+                if (!dalloc(d, pb, n, err, acct)) return false;
+                cudaSetDevice(d.id);
+                CK(cudaMemcpy(pb, b.data(), n * 2, cudaMemcpyHostToDevice));
+                return true;
+            }
+            if (!dalloc(d, pf, n, err, acct)) return false;
+            cudaSetDevice(d.id);
+            CK(cudaMemcpy(pf, raw.data(), n * 4, cudaMemcpyHostToDevice));
+            return true;
+        }
+        return f32(d, name, pf, err, acct, want);
+    }
+
     // ---- expert regions and blob layout
     // a GGUF's MXFP4 experts: the blob is gate | up | down ([out][in / 32] blocks each, as the file holds them), every
     // expert's matrix r at the same stride from expert 0's in one file (the GGUF's [n_exp][out][in] tensor)
@@ -3285,7 +3398,11 @@ struct Model::Impl {
                                   "attn.compressor.wgate", "attn.indexer.wq_b", "attn.indexer.wk", "engram.wkv"})
                 b += mat_bytes(P + m);
             for (int gi = 0; gi < g.o_groups; ++gi) b += mat_bytes(P + "attn.wo_a.slice." + std::to_string(gi));
-            b += tensor_bytes(P + "hc_attn_fn") + tensor_bytes(P + "hc_ffn_fn") + tensor_bytes(P + "ffn.gate.weight");
+            const Tensor* gt = pk.get(P + "ffn.gate.weight");
+            const size_t gate_b = (gt != nullptr && gate_bf16_on() && (gt->dtype == "BF16" || gt->dtype == "F32"))
+                                      ? align256(gt->dtype == "BF16" ? gt->bytes : gt->bytes / 2)
+                                      : tensor_bytes(P + "ffn.gate.weight");
+            b += tensor_bytes(P + "hc_attn_fn") + tensor_bytes(P + "hc_ffn_fn") + gate_b;
             b += (size_t) g.win * win_rb() + (2u << 20);
             l.dense_bytes = b;
         }
@@ -3458,6 +3575,80 @@ struct Model::Impl {
                                  "fit, but leave less than the %lld MiB reserve for the caches and scratch (--reserve-mib); the "
                                  "load goes on\n", d.id, (double) d.free0 / 1e9, need / 1e9, (long long) o.reserve_mib);
         }
+        // Greedy LPT per-layer frot balancing across each TP group (eliminates 1280/1024 odd-layer & fixed-weight skew)
+        for (Layer& l : L) l.frot = l.nm > 1 ? ((l.mtp ? (l.il + 1) : l.il) % l.nm) : 0;
+        if (bal_frot_on()) {
+            const bool dedup_mk = want_mk_split_dedup();
+            for (size_t gi = 0; gi < groups.size(); ++gi) {
+                const int gnm = (int) groups[gi].mem.size();
+                if (gnm <= 1) continue;
+                std::vector<double> load((size_t) gnm, 0.0);
+                double max_avail = 0.0;
+                std::vector<double> av((size_t) gnm, 0.0);
+                for (int m = 0; m < gnm; ++m) {
+                    const size_t di = (size_t) groups[gi].mem[(size_t) m];
+                    av[(size_t) m] = (double) devs[di].free0 - (double) dev_reserve(di);
+                    max_avail = std::max(max_avail, av[(size_t) m]);
+                }
+                for (int m = 0; m < gnm; ++m) {
+                    const int di = groups[gi].mem[(size_t) m];
+                    load[(size_t) m] = max_avail - av[(size_t) m];
+                    if (g.n_mtp > 0 && di == d_dev) load[(size_t) m] += (double) mat_bytes("mtp.0.main_proj");
+                    if (di == head_dev) {
+                        load[(size_t) m] += (double) kWin * (double) g.vocab * 4.0;
+                        if (g.n_mtp > 0 && !dedup_mk)
+                            load[(size_t) m] += (double) g.vocab * (double) g.d_rank * 3.0625;
+                    }
+                    if (g.n_mtp > 0 && m == 0) {
+                        for (const Layer& l : L)
+                            if (l.grp == (int) gi && !l.mtp &&
+                                std::find(g.d_targets.begin(), g.d_targets.end(), l.il) != g.d_targets.end()) {
+                                load[(size_t) m] += (double) tap_cap * (double) g.dim * 4.0;
+                                break;
+                            }
+                    }
+                    for (const Layer& l : L)
+                        if (l.grp == (int) gi && l.nm == 1 && l.dev == di)
+                            load[(size_t) m] += (double) l.blob * (double) l.n_exp;
+                }
+                std::vector<Layer*> tp_layers;
+                for (Layer& l : L)
+                    if (l.grp == (int) gi && l.nm == gnm) tp_layers.push_back(&l);
+                std::stable_sort(tp_layers.begin(), tp_layers.end(), [&](const Layer* a, const Layer* b) {
+                    return (double) a->blob * (double) a->n_exp > (double) b->blob * (double) b->n_exp;
+                });
+                for (Layer* lp : tp_layers) {
+                    Layer& l = *lp;
+                    const bool gguf_x = l.lay.fmt == gg::kFmtMXFP4;
+                    const int gblk = gguf_x && g.ff % 256 == 0 && g.ff / 256 >= l.nm ? 256 : 128;
+                    const double sh_b = (double) mat_bytes(l.name + "ffn.shared_experts.w1") +
+                                        (double) mat_bytes(l.name + "ffn.shared_experts.w2") +
+                                        (double) mat_bytes(l.name + "ffn.shared_experts.w3");
+                    const double tot_b = (double) l.blob * (double) l.n_exp + sh_b;
+                    int best_rot = 0;
+                    double best_peak = 1e300;
+                    for (int rot = 0; rot < l.nm; ++rot) {
+                        double peak = 0.0;
+                        for (int m = 0; m < l.nm; ++m) {
+                            int off_m = 0, n_m = 0;
+                            split_blk(g.ff, l.nm, m, gblk, off_m, n_m, rot);
+                            const double mb = tot_b * ((double) n_m / (double) g.ff);
+                            peak = std::max(peak, load[(size_t) m] + mb);
+                        }
+                        if (peak < best_peak) {
+                            best_peak = peak;
+                            best_rot = rot;
+                        }
+                    }
+                    l.frot = best_rot;
+                    for (int m = 0; m < l.nm; ++m) {
+                        int off_m = 0, n_m = 0;
+                        split_blk(g.ff, l.nm, m, gblk, off_m, n_m, best_rot);
+                        load[(size_t) m] += tot_b * ((double) n_m / (double) g.ff);
+                    }
+                }
+            }
+        }
         // the groups' members: copies of each layer's device state, a member's part of an expert
         for (Layer& l : L) {
             l.ff0 = 0;
@@ -3489,7 +3680,8 @@ struct Model::Impl {
                 x.ah0 = ha < 0 ? 0 : ha * x.ahn;
                 x.ogn = ha < 0 ? 0 : g.o_groups / na;
                 x.og0 = ha < 0 ? 0 : ha * x.ogn;
-                const int frot = (l.mtp ? (l.il + 1) : l.il) % l.nm;
+                x.frot = l.frot;
+                const int frot = l.frot;
                 if (gguf_x) {
                     const int gblk = g.ff % 256 == 0 && g.ff / 256 >= l.nm ? 256 : 128;
                     split_blk(g.ff, l.nm, m, gblk, x.ff0, x.ffn, frot);
@@ -3561,14 +3753,45 @@ struct Model::Impl {
         for (size_t di = 0; di < devs.size(); ++di) {
             Dev& d = devs[di];
             const int D = g.dim, H = g.hc;
-            const size_t W = kWin, P = (size_t) kWin * kPicks, cap = (size_t) o.max_context + 64;
+            const size_t W = kWin, P = (size_t) kWin * kPicks;
+            bool has_ix = false, has_cand_src = false, need_full_scores = false, has_eg = false, has_tap = false;
+            int min_ix_r = 1 << 30, max_ahn = 0;
+            for (const Layer& l0 : L)
+                for (int m = 0; m < l0.nm; ++m) {
+                    const Layer& x = member(l0, m);
+                    if (x.dev != (int) di) continue;
+                    max_ahn = std::max(max_ahn, x.ahn);
+                    if (x.eg >= 0) has_eg = true;
+                    if (x.ix_src) {
+                        has_ix = true;
+                        min_ix_r = std::min(min_ix_r, std::max(1, x.ratio));
+                        if (!x.uses_cand || g.cand_blk <= 0 || g.cand_topk <= 0) need_full_scores = true;
+                        if (x.cand_src) has_cand_src = true;
+                    }
+                    if (g.n_mtp > 0 && m == 0 && !x.mtp &&
+                        std::find(g.d_targets.begin(), g.d_targets.end(), x.il) != g.d_targets.end())
+                        has_tap = true;
+                }
+            d.max_ahn = max_ahn;
+            if (!has_ix) {
+                d.scores_stride = 0;
+                d.scores_rows = 0;
+            } else if (!need_full_scores) {
+                d.scores_stride = (size_t) g.cand_topk * (size_t) g.cand_blk + 64;
+                d.scores_rows = kWin;
+            } else {
+                d.scores_stride = ((size_t) o.max_context + (size_t) min_ix_r - 1) / (size_t) min_ix_r + 64;
+                d.scores_rows = std::min(kWin, 8);
+            }
             bool ok = dalloc(d, d.h, W * H * D, err) && dalloc(d, d.h2, W * H * D, err) && dalloc(d, d.x, W * D, err) &&
-                      dalloc(d, d.qr, W * g.q_lora, err) && dalloc(d, d.q, W * g.heads * g.hd, err) &&
+                      dalloc(d, d.qr, W * g.q_lora, err) && dalloc(d, d.q, W * (size_t) std::max(1, d.max_ahn) * g.hd, err) &&
                       dalloc(d, d.kvr, W * g.hd, err) && dalloc(d, d.ckr, W * g.hd, err) &&
                       dalloc(d, d.cgr, W * g.hd, err) && dalloc(d, d.latent, W * g.hd, err) &&
                       dalloc(d, d.ikr, W * g.ix_hd, err) && dalloc(d, d.iq, W * g.ix_heads * g.ix_hd, err) &&
-                      dalloc(d, d.iw, W * 64, err) && dalloc(d, d.scores, W * cap, err) &&
-                      dalloc(d, d.bm, W * bm_stride(), err) && dalloc(d, d.o, W * g.heads * g.hd, err) &&
+                      dalloc(d, d.iw, W * 64, err) &&
+                      (!has_ix || dalloc(d, d.scores, (size_t) d.scores_rows * d.scores_stride, err)) &&
+                      (!has_cand_src || dalloc(d, d.bm, (size_t) d.scores_rows * bm_stride(), err)) &&
+                      dalloc(d, d.o, W * (size_t) std::max(1, d.max_ahn) * g.hd, err) &&
                       dalloc(d, d.oa, W * g.o_groups * g.o_lora, err) && dalloc(d, d.ao, W * D, err) &&
                       dalloc(d, d.mix, W * 32, err) && dalloc(d, d.a_pre, W * 8, err) && dalloc(d, d.a_post, W * 8, err) &&
                       dalloc(d, d.a_comb, W * 64, err) && dalloc(d, d.f_pre, W * 8, err) &&
@@ -3591,7 +3814,7 @@ struct Model::Impl {
             d.attn_scr.max_t = kAttnScratchT;
             d.attn_scr.cap = (int) topk_stride();
             if (!dalloc(d, d.attn_scr.rows, (size_t) kAttnScratchT * topk_stride() * g.hd, err)) return false;
-            if (!g.eg_layers.empty()) {
+            if (has_eg && !g.eg_layers.empty()) {
                 const int cols = (pk.eg_ngram - 1) * pk.eg_heads;
                 ok = dalloc(d, d.eg_rows, W * cols * (eg_rb + pk.eg_hd / 32), err) &&
                      dalloc(d, d.eg_x, W * cols * pk.eg_hd, err) && dalloc(d, d.eg_kv, W * (g.hc + 1) * D, err);
@@ -3603,7 +3826,7 @@ struct Model::Impl {
                 !dalloc(d, d.grp_ptr, P, err) || !dalloc(d, d.grp_start, P + 1, err) || !dalloc(d, d.grp_ent, P, err) ||
                 !dalloc(d, d.n_groups, 4, err))
                 return false;
-            if (g.n_mtp > 0 && !dalloc(d, d.tap, (size_t) tap_cap * D, err)) return false;
+            if (has_tap && !dalloc(d, d.tap, (size_t) tap_cap * D, err)) return false;
             if ((g.n_mtp > 0 || tight_prof().suffix_lookahead) && (int) di == head_dev &&
                 (!dalloc(d, d_confv, kWin, err) || !dalloc(d, d_ints, 64, err) || !dalloc(d, d_specq, kWin, err)))
                 return false;
@@ -3681,21 +3904,20 @@ struct Model::Impl {
                         cudaError_t e1 = cudaDeviceEnablePeerAccess(d0.id, 0);
                         if (e1 == cudaErrorPeerAccessAlreadyEnabled) { (void) cudaGetLastError(); e1 = cudaSuccess; }
                         if (e0 == cudaSuccess && e1 == cudaSuccess) {
-                            auto alloc_p2p = [&](ArGroup& ag, int mode) -> bool {
+                            auto alloc_p2p = [&](ArGroup& ag, int mode, bool alloc_data) -> bool {
                                 for (int m = 0; m < 2; ++m) {
                                     Dev& dm = devs[(size_t) G.mem[(size_t) m]];
                                     const size_t ne = (size_t) ag.slots * ag.stride;
-                                    if (!dalloc(dm, ag.p2p_data[m], ne, err) ||
-                                        !dalloc(dm, ag.p2p_flags[m], (size_t) ag.slots * 32, err))
-                                        return false;
+                                    if (alloc_data && !dalloc(dm, ag.p2p_data[m], ne, err)) return false;
+                                    if (!dalloc(dm, ag.p2p_flags[m], (size_t) ag.slots * 32, err)) return false;
                                     cudaSetDevice(dm.id);
                                     CK(cudaMemset(ag.p2p_flags[m], 0, (size_t) ag.slots * 32 * sizeof(unsigned)));
                                 }
                                 ag.p2p_mode = mode;
                                 return true;
                             };
-                            if (!alloc_p2p(G.ar, p2p_req)) return false;
-                            if (chunk > 0 && !alloc_p2p(G.arb, p2p_req)) return false;
+                            if (!alloc_p2p(G.ar, p2p_req, true)) return false;
+                            if (chunk > 0 && !alloc_p2p(G.arb, p2p_req, !borrow_all_on())) return false;
                             std::fprintf(stderr, "ds4: DS4_AR_P2P: CUDA%d<->CUDA%d direct NVLink P2P all-reduce enabled (mode=%d)\n",
                                          d0.id, d1.id, p2p_req);
                         }
@@ -3944,6 +4166,15 @@ struct Model::Impl {
                 aerr.clear();
             }
             if (chunk > 0 && aerr.empty()) err.clear();
+        }
+        // Pre-allocate DS4_ATTN_SPLIT scratch cleanly before place_experts() so VRAM accounting includes it and
+        // runtime sparse_attn() never calls cudaMalloc while DS4_AR_P2P=1 or CUDA Graphs are active.
+        for (size_t di = 0; di < devs.size(); ++di) {
+            Dev& d = devs[di];
+            if (d.max_ahn <= 0) continue;
+            cudaSetDevice(d.id);
+            size_t split_b = 0;
+            if (init_attn_split(d.st, d.max_ahn, &split_b) && split_b > 0) d.scratch += split_b;
         }
         // the CPU lane's experts read in place (decided above): how much of them the load reads ahead, from what VRAM
         // now leaves over
@@ -4397,15 +4628,73 @@ struct Model::Impl {
         static const bool on = std::getenv("DS4_BORROW_ALL") != nullptr && std::atoi(std::getenv("DS4_BORROW_ALL")) != 0;
         return on;
     }
+    static int fat_piece_rows() {
+        static const int R = std::getenv("DS4_FAT_PIECE") ? std::max(64, std::atoi(std::getenv("DS4_FAT_PIECE"))) : 1024;
+        return R;
+    }
+    size_t fat_bytes(const Chunk& c) const {
+#if defined(STRATA_USE_HIP) || defined(STRATA_METAL)
+        (void) c;
+        return 0;
+#else
+        if (fat_rows() <= 0 || c.FF <= 0) return 0;
+        const size_t D = (size_t) g.dim, FF = (size_t) c.FF, R = (size_t) fat_piece_rows();
+        return align256(2 * FF * D * 2) + align256(R * D * 2) + align256(R * 2 * FF * 4);
+#endif
+    }
+    size_t p2p_arb_bytes(const Chunk& c, int C) const {
+        if (c.dev < 0 || (size_t) c.dev >= devs.size()) return 0;
+        const ArGroup& ab = groups[(size_t) devs[(size_t) c.dev].grp].arb;
+        if (ab.nm != 2 || ab.p2p_mode <= 0) return 0;
+        return align256((size_t) ab.slots * (size_t) C * (size_t) g.dim * sizeof(float));
+    }
+    size_t iq_light_bytes() const {
+#if defined(STRATA_METAL)
+        return 0;
+#else
+        return gg::iq::light_scratch_bytes(g.dim);
+#endif
+    }
     size_t borrow_need(const Chunk& c, int C) const {
         if (borrow_all_on())
-            return align256(lay_chunk(const_cast<Chunk&>(c), C, nullptr, 3)) + align256((size_t) c.ring_n * c.ring_stride);
+            return align256(lay_chunk(const_cast<Chunk&>(c), C, nullptr, 3)) +
+                   align256((size_t) c.ring_n * c.ring_stride) + p2p_arb_bytes(c, C) + fat_bytes(c) + iq_light_bytes();
         return lay_chunk(const_cast<Chunk&>(c), C, nullptr, 2);
     }
-    void borrow_bind(Chunk& c, int C, uint8_t* base) const {
+    void borrow_bind(Chunk& c, int C, uint8_t* base) {
         if (borrow_all_on()) {
-            const size_t n3 = align256(lay_chunk(c, C, base, 3));
-            c.ring = base + n3;
+            size_t off = align256(lay_chunk(c, C, base, 3));
+            c.ring = base + off;
+            off += align256((size_t) c.ring_n * c.ring_stride);
+            const size_t pb = p2p_arb_bytes(c, C);
+            if (pb > 0 && c.dev >= 0 && (size_t) c.dev < devs.size()) {
+                const Dev& d = devs[(size_t) c.dev];
+                ArGroup& ab = groups[(size_t) d.grp].arb;
+                ab.p2p_data[d.mi] = (float*) (base + off);
+                ab.stride = (size_t) C * (size_t) g.dim;
+                off += pb;
+            }
+            const size_t fb = fat_bytes(c);
+            if (fb > 0) {
+                const size_t D = (size_t) g.dim, FF = (size_t) c.FF, R = (size_t) fat_piece_rows();
+                c.fat_w = (uint16_t*) (base + off);
+                off += align256(2 * FF * D * 2);
+                c.fat_x = (uint16_t*) (base + off);
+                off += align256(R * D * 2);
+                c.fat_gu = (float*) (base + off);
+                off += align256(R * 2 * FF * 4);
+                c.fat_r = (int) R;
+                c.fat_borrowed = true;
+            }
+#if !defined(STRATA_METAL)
+            const size_t lb = iq_light_bytes();
+            if (lb > 0 && c.dev >= 0 && (size_t) c.dev < devs.size()) {
+                const Dev& d = devs[(size_t) c.dev];
+                cudaSetDevice(d.id);
+                gg::iq::bind_light_scratch(d.st, base + off, lb, g.dim);
+                off += lb;
+            }
+#endif
         } else {
             lay_chunk(c, C, base, 2);
         }
@@ -4486,6 +4775,7 @@ struct Model::Impl {
             cudaSetDevice(d.id);
             chunks[di] = std::make_unique<Chunk>();
             Chunk& c = *chunks[di];
+            c.dev = (int) di;
             chunk_dims(c, (int) groups[(size_t) d.grp].mem.size());
             const size_t C = (size_t) chunk;
             c.C = chunk;
@@ -4566,6 +4856,10 @@ struct Model::Impl {
                 const int part = c.borrow ? 1 : 3;
                 if (!dalloc(d, c.own, lay_chunk(c, chunk, nullptr, part), err)) return false;
                 lay_chunk(c, chunk, c.own, part);
+                ArGroup& ab = groups[(size_t) d.grp].arb;
+                if (borrow_all_on() && ab.nm == 2 && ab.p2p_mode > 0 && ab.p2p_data[d.mi] == nullptr) {
+                    if (!dalloc(d, ab.p2p_data[d.mi], (size_t) ab.slots * ab.stride, err)) return false;
+                }
             }
             if (!halloc(c.bounds_pin, 2048, err)) return false;
             if (stride > 0) {   // DS4_RING_MB (400) of slots in kParts batches
@@ -5614,7 +5908,10 @@ struct Model::Impl {
             const int nm = l0.nm, na = g.heads / std::max(1, l.ahn), ha = l.ah0 / std::max(1, l.ahn);
             const std::string& P = l.name;
             const std::string A = P + "attn.";
-            bool ok = mat(d, A + "wq_a", l.wq_a, err, acct) &&
+            const bool sh_wqa = wqa_shard_on() && nm > 1 && g.q_lora % nm == 0 && (g.q_lora / nm) % 128 == 0;
+            l.wqa_sharded = sh_wqa;
+            l.wqa_off = sh_wqa ? mi * (g.q_lora / nm) : 0;
+            bool ok = (sh_wqa ? mat(d, A + "wq_a", l.wq_a, err, acct, mi, nm, true) : mat(d, A + "wq_a", l.wq_a, err, acct)) &&
                       (l.ahn == 0 || mat(d, A + "wq_b", l.wq_b, err, acct, ha, na, true)) &&
                       mat(d, A + "wkv", l.wkv, err, acct) &&
                       (l.ahn == 0 || mat(d, A + "wo_b", l.wo_b, err, acct, ha, na, false)) &&
@@ -5627,13 +5924,13 @@ struct Model::Impl {
                       f32(d, P + "hc_attn_base", l.hca_base, err, acct) && f32(d, P + "hc_ffn_fn", l.hcf_fn, err, acct) &&
                       f32(d, P + "hc_ffn_scale", l.hcf_scale, err, acct) &&
                       f32(d, P + "hc_ffn_base", l.hcf_base, err, acct) &&
-                      f32(d, P + "ffn.gate.weight", l.gate_w, err, acct, (size_t) l.n_exp * g.dim) &&
+                      bf16_gate(d, P + "ffn.gate.weight", l.gate_w, l.gate_w_bf16, err, acct, (size_t) l.n_exp * g.dim) &&
                       f32(d, P + "ffn.gate.bias", l.gate_bias, err, acct, (size_t) l.n_exp) &&
                       (l.mtp || img_tok < 0 || pk.get(P + "ffn.gate.bias_vl") == nullptr ||
                        f32(d, P + "ffn.gate.bias_vl", l.gate_bias_vl, err, acct, (size_t) l.n_exp)) &&
-                      mat(d, P + "ffn.shared_experts.w1", l.s1, err, acct, mi, nm, true, (l.mtp ? (l.il + 1) : l.il) % nm) &&
-                      mat(d, P + "ffn.shared_experts.w2", l.s2, err, acct, mi, nm, false, (l.mtp ? (l.il + 1) : l.il) % nm) &&
-                      mat(d, P + "ffn.shared_experts.w3", l.s3, err, acct, mi, nm, true, (l.mtp ? (l.il + 1) : l.il) % nm);
+                      mat(d, P + "ffn.shared_experts.w1", l.s1, err, acct, mi, nm, true, l.frot) &&
+                      mat(d, P + "ffn.shared_experts.w2", l.s2, err, acct, mi, nm, false, l.frot) &&
+                      mat(d, P + "ffn.shared_experts.w3", l.s3, err, acct, mi, nm, true, l.frot);
             if (!ok) return false;
             l.sink += (size_t) l.ah0;
             for (int gi = 0; gi < l.ogn; ++gi)
@@ -5648,13 +5945,24 @@ struct Model::Impl {
             }
             if (l.ix_src) {
                 const std::string I = A + "indexer.";
-                if (!mat(d, I + "wq_b", l.i_wq_b, err, acct) || !f16raw(d, I + "weights_proj.weight", l.i_wproj, err, acct))
+                const int ix_out = g.ix_heads * g.ix_hd;
+                const bool sh_ix = ix_shard_on() && nm > 1 && ix_out % nm == 0 && (ix_out / nm) % 128 == 0;
+                l.ix_sharded = sh_ix;
+                l.i_wqb_off = sh_ix ? mi * (ix_out / nm) : 0;
+                if (!(sh_ix ? mat(d, I + "wq_b", l.i_wq_b, err, acct, mi, nm, true) : mat(d, I + "wq_b", l.i_wq_b, err, acct)) ||
+                    !f16raw(d, I + "weights_proj.weight", l.i_wproj, err, acct))
                     return false;
                 if (l.owns_k && (!mat(d, I + "wk", l.i_wk, err, acct) || !f32(d, I + "k_norm.weight", l.ik_norm, err, acct)))
                     return false;
             }
             if (l.eg >= 0) {
-                if (!mat(d, P + "engram.wkv", l.eg_wkv, err, acct)) return false;
+                const int eg_out = (g.hc + 1) * g.dim;
+                const bool sh_eg = eg_shard_on() && nm > 1 && eg_out % nm == 0 && (eg_out / nm) % 128 == 0;
+                l.eg_sharded = sh_eg;
+                l.eg_wkv_off = sh_eg ? mi * (eg_out / nm) : 0;
+                if (!(sh_eg ? mat(d, P + "engram.wkv", l.eg_wkv, err, acct, mi, nm, true)
+                            : mat(d, P + "engram.wkv", l.eg_wkv, err, acct)))
+                    return false;
                 if (pk.get(P + "engram.gate.weight") != nullptr) {   // a GGUF: q_weight * k_weight, folded already
                     if (!f32(d, P + "engram.gate.weight", l.eg_w, err, acct, (size_t) g.hc * g.dim)) return false;
                 } else {
@@ -5723,11 +6031,13 @@ struct Model::Impl {
                     err = Z + "markov_head: not the BF16 embed and F16 / BF16 head expected";
                     return false;
                 }
-                if (!dalloc(d, d_mk_embed, te->bytes / 2, err, acct) || !upload(d, *te, d_mk_embed, err) ||
-                    (strata::ds4::markov_head_q8_default(defaults_026())
-                         ? !mk_head_q8(d, Z + "markov_head.head.weight", d_mk_head_q8, err, acct)
-                         : !f16raw(d, Z + "markov_head.head.weight", d_mk_head, err, acct)))   // (0.2.6: the head as F16)
-                    return false;
+                if (!want_mk_split_dedup()) {
+                    if (!dalloc(d, d_mk_embed, te->bytes / 2, err, acct) || !upload(d, *te, d_mk_embed, err) ||
+                        (strata::ds4::markov_head_q8_default(defaults_026())
+                             ? !mk_head_q8(d, Z + "markov_head.head.weight", d_mk_head_q8, err, acct)
+                             : !f16raw(d, Z + "markov_head.head.weight", d_mk_head, err, acct)))   // (0.2.6: the head as F16)
+                        return false;
+                }
             }
         }
         if (g.n_mtp > 0 && di == d_dev) {
@@ -5991,6 +6301,7 @@ struct Model::Impl {
                 const double nm = (double) groups[gi].mem.size(), capped = std::min(budget, room / nm);
                 kept += std::max(0.0, std::min(budget, all) - std::min(capped, all)) * nm;
                 budget = capped;
+                for (size_t mi = 0; mi < gnm; ++mi) mem_budget[mi] = std::min(mem_budget[mi], capped);
                 room = std::max(0.0, room - std::min(budget, all) * nm);
             }
             double want = 0, want_mtp = 0;
@@ -6023,19 +6334,26 @@ struct Model::Impl {
                              want_mtp / 1e9, budget / 1e9);
             }
             const TightVramProfile tp_mtp = tight_prof();
+            std::vector<double> mem_rem = mem_budget;
             double budget_t = budget;
             for (Layer& l : L)
                 if (l.grp == (int) gi && l.mtp) {
+                    int fit_m = l.n_exp;
+                    for (int m = 0; m < l.nm && (size_t) m < gnm; ++m) {
+                        const double um = (double) unit(member(l, m));
+                        if (um > 0.0) fit_m = std::min(fit_m, (int) std::floor(std::max(0.0, mem_rem[(size_t) m]) / um));
+                    }
                     if (dspark_cpu_exp) {
                         const int hot_m = std::getenv("DS4_DSPARK_HOT_EXP")
                             ? std::atoi(std::getenv("DS4_DSPARK_HOT_EXP"))
                             : (tp_mtp.active ? tp_mtp.dspark_hot_experts : 0);
-                        l.n_vram = std::min(l.n_exp, std::min(std::max(0, hot_m), (int) std::floor(budget_t / (double) ucount(l))));
-                        budget_t -= (double) l.n_vram * ucount(l);
+                        l.n_vram = std::min(fit_m, std::max(0, hot_m));
                     } else {
-                        l.n_vram = std::min(l.n_exp, (int) std::floor(budget_t / (double) ucount(l)));
-                        budget_t -= (double) l.n_vram * ucount(l);
+                        l.n_vram = std::max(0, fit_m);
                     }
+                    for (int m = 0; m < l.nm && (size_t) m < gnm; ++m)
+                        mem_rem[(size_t) m] = std::max(0.0, mem_rem[(size_t) m] - (double) l.n_vram * (double) unit(member(l, m)));
+                    budget_t -= (double) l.n_vram * ucount(l);
                 }
 #if defined(STRATA_METAL)
             bool grp_borrow = false;
@@ -6061,7 +6379,14 @@ struct Model::Impl {
             } else
 #endif
             {
-            const double frac = want > 0 ? std::min(1.0, std::max(0.0, budget_t) / want) : 0.0;
+            std::vector<double> want_m(gnm, 0.0);
+            for (const Layer& l : L)
+                if (l.grp == (int) gi && !l.mtp && !l.cpu_only)
+                    for (int m = 0; m < l.nm && (size_t) m < gnm; ++m)
+                        want_m[(size_t) m] += (double) unit(member(l, m)) * (double) l.n_exp;
+            double frac = want > 0 ? 1.0 : 0.0;
+            for (size_t m = 0; m < gnm; ++m)
+                if (want_m[m] > 0.0) frac = std::min(frac, std::max(0.0, mem_rem[m]) / want_m[m]);
             for (Layer& l : L) {
                 if (l.grp != (int) gi || l.mtp) continue;
                 if (l.cpu_only) {   // (its type has no device kernel: the CPU lane reads every expert of it)
@@ -6069,10 +6394,10 @@ struct Model::Impl {
                     continue;
                 }
                 l.n_vram = std::min(l.n_exp, (int) std::floor(frac * l.n_exp));
-                // never more than fits: the floor of each layer's share can still round up the total
-                while (l.n_vram > 0 && (double) ucount(l) * l.n_vram > budget) --l.n_vram;
+                for (int m = 0; m < l.nm && (size_t) m < gnm; ++m)
+                    while (l.n_vram > 0 && (double) unit(member(l, m)) * l.n_vram > mem_budget[(size_t) m]) --l.n_vram;
             }
-            // Exact per-member accounting (handles asymmetric 1280+1024 on odd layer counts without overshooting any GPU's reserve)
+            // Exact per-member accounting (uses each member's true mem_budget[m] instead of clamping to min across twins)
             std::vector<double> mem_used(gnm, 0.0);
             auto add_mem = [&](const Layer& l, int delta) {
                 for (int m = 0; m < l.nm && (size_t) m < gnm; ++m)
@@ -6080,12 +6405,12 @@ struct Model::Impl {
             };
             auto fits_add = [&](const Layer& l) -> bool {
                 for (int m = 0; m < l.nm && (size_t) m < gnm; ++m)
-                    if (mem_used[(size_t) m] + (double) unit(member(l, m)) > std::min(mem_budget[(size_t) m], budget)) return false;
+                    if (mem_used[(size_t) m] + (double) unit(member(l, m)) > mem_budget[(size_t) m]) return false;
                 return true;
             };
             auto over_budget = [&]() -> bool {
                 for (size_t m = 0; m < gnm; ++m)
-                    if (mem_used[m] > std::min(mem_budget[m], budget)) return true;
+                    if (mem_used[m] > mem_budget[m]) return true;
                 return false;
             };
             for (Layer& l : L)
@@ -6103,11 +6428,55 @@ struct Model::Impl {
                 if (!trimmed) break;
             }
             // what the floors left: whole experts, layer by layer (skip l.mtp when dspark_cpu_exp is active)
-            for (Layer& l : L) {
-                if (l.grp != (int) gi || l.cpu_only || (l.mtp && dspark_cpu_exp)) continue;
-                while (l.n_vram < l.n_exp && fits_add(l)) {
-                    ++l.n_vram;
-                    add_mem(l, 1);
+            auto fill_all = [&]() {
+                for (Layer& l : L) {
+                    if (l.grp != (int) gi || l.cpu_only || (l.mtp && dspark_cpu_exp)) continue;
+                    while (l.n_vram < l.n_exp && fits_add(l)) {
+                        ++l.n_vram;
+                        add_mem(l, 1);
+                    }
+                }
+            };
+            fill_all();
+            // Asymmetric TP swap-fill: on odd layer counts (1280/1024 FFN blocks), shift experts from layers heavy on
+            // the tight GPU to layers light on the tight GPU so the slack twin's free headroom unlocks more VRAM experts.
+            if (gnm > 1) {
+                for (int sw = 0; sw < 2048; ++sw) {
+                    size_t tight = 0, slack = 0;
+                    for (size_t m = 1; m < gnm; ++m) {
+                        if (mem_budget[m] - mem_used[m] < mem_budget[tight] - mem_used[tight]) tight = m;
+                        if (mem_budget[m] - mem_used[m] > mem_budget[slack] - mem_used[slack]) slack = m;
+                    }
+                    if (tight == slack || (mem_budget[slack] - mem_used[slack]) < 4.0e6) break;
+                    Layer *lh = nullptr, *ll = nullptr;
+                    for (Layer& l : L) {
+                        if (l.grp != (int) gi || l.mtp || l.cpu_only || (size_t) l.nm < gnm) continue;
+                        const double ut = (double) unit(member(l, (int) tight));
+                        const double us = (double) unit(member(l, (int) slack));
+                        if (l.n_vram > 64 && ut > us) {
+                            if (lh == nullptr || l.n_vram > lh->n_vram ||
+                                (l.n_vram == lh->n_vram && ut > (double) unit(member(*lh, (int) tight))))
+                                lh = &l;
+                        }
+                        if (l.n_vram < l.n_exp && ut < us) {
+                            if (ll == nullptr || ut < (double) unit(member(*ll, (int) tight)) ||
+                                (ut == (double) unit(member(*ll, (int) tight)) && l.n_vram < ll->n_vram))
+                                ll = &l;
+                        }
+                    }
+                    if (lh == nullptr || ll == nullptr) break;
+                    bool ok_sw = true;
+                    for (size_t m = 0; m < gnm; ++m) {
+                        const double dm = (double) unit(member(*ll, (int) m)) - (double) unit(member(*lh, (int) m));
+                        if (mem_used[m] + dm > mem_budget[m]) { ok_sw = false; break; }
+                    }
+                    const double dt = (double) unit(member(*ll, (int) tight)) - (double) unit(member(*lh, (int) tight));
+                    if (!ok_sw || dt >= 0.0) break;
+                    --lh->n_vram;
+                    ++ll->n_vram;
+                    add_mem(*lh, -1);
+                    add_mem(*ll, 1);
+                    fill_all();
                 }
             }
             }
@@ -8264,6 +8633,22 @@ struct Model::Impl {
                         }
                     }
             }
+            // Pool all per-sequence ring & compressor buffers into one contiguous allocation per device:
+            // eliminates thousands of 66 KiB -> 128 KiB CUDA sub-allocator slabs (~85 MB/GPU at --parallel 128).
+            const size_t win_sz = align256((size_t) g.win * win_rb());
+            std::vector<size_t> seq_pool_bytes(devs.size(), 0);
+            for (size_t i = 0; i < L.size(); ++i)
+                for (int m = 0; m < L[i].nm; ++m) {
+                    const Layer& l = member(L[i], m);
+                    size_t per_s = win_sz;
+                    if (l.c_kv != nullptr) per_s += align256((size_t) l.ratio * g.hd * sizeof(float));
+                    if (l.c_score != nullptr) per_s += align256((size_t) l.ratio * g.hd * sizeof(float));
+                    seq_pool_bytes[(size_t) l.dev] += (size_t) (n - 1) * per_s;
+                }
+            std::vector<uint8_t*> seq_pool_cur(devs.size(), nullptr);
+            for (size_t di = 0; di < devs.size(); ++di)
+                if (seq_pool_bytes[di] > 0 && !dalloc(devs[di], seq_pool_cur[di], seq_pool_bytes[di], err, &devs[di].caches))
+                    return false;
             for (int s = 0; s < n; ++s) {
                 SeqState& q = sqs[(size_t) s];
                 q.win.assign((size_t) nmem, nullptr);
@@ -8281,11 +8666,19 @@ struct Model::Impl {
                             q.c_score[k] = l.c_score;
                             continue;
                         }
-                        Dev& d = devs[(size_t) l.dev];
-                        if (!dalloc(d, q.win[k], (size_t) g.win * win_rb(), err, &d.caches)) return false;
-                        if (l.c_kv != nullptr && !dalloc(d, q.c_kv[k], (size_t) l.ratio * g.hd, err, &d.caches)) return false;
-                        if (l.c_score != nullptr && !dalloc(d, q.c_score[k], (size_t) l.ratio * g.hd, err, &d.caches))
-                            return false;
+                        uint8_t*& cur = seq_pool_cur[(size_t) l.dev];
+                        q.win[k] = cur;
+                        cur += win_sz;
+                        if (l.c_kv != nullptr) {
+                            const size_t cs = align256((size_t) l.ratio * g.hd * sizeof(float));
+                            q.c_kv[k] = (float*) cur;
+                            cur += cs;
+                        }
+                        if (l.c_score != nullptr) {
+                            const size_t cs = align256((size_t) l.ratio * g.hd * sizeof(float));
+                            q.c_score[k] = (float*) cur;
+                            cur += cs;
+                        }
                     }
                 auto init_vmm_buf = [&](size_t di, const Src& sr, size_t rb, uint8_t* slab_base, size_t slab_st, KvVmmBuf& b, uint8_t*& out_ptr) -> bool {
                     const size_t gran = kv_vmm_devs[di].gran;
@@ -8364,6 +8757,21 @@ struct Model::Impl {
             q.c_score.assign((size_t) nmem, nullptr);
             q.ckv.assign(srcs.size(), std::vector<uint8_t*>(devs.size(), nullptr));
             q.ik.assign(srcs.size(), std::vector<uint8_t*>(devs.size(), nullptr));
+            const size_t win_sz = align256((size_t) g.win * win_rb());
+            std::vector<uint8_t*> cur(devs.size(), nullptr);
+            if (s > 0) {
+                std::vector<size_t> bytes(devs.size(), 0);
+                for (size_t i = 0; i < L.size(); ++i)
+                    for (int m = 0; m < L[i].nm; ++m) {
+                        const Layer& l = member(L[i], m);
+                        size_t per_s = win_sz;
+                        if (l.c_kv != nullptr) per_s += align256((size_t) l.ratio * g.hd * sizeof(float));
+                        if (l.c_score != nullptr) per_s += align256((size_t) l.ratio * g.hd * sizeof(float));
+                        bytes[(size_t) l.dev] += per_s;
+                    }
+                for (size_t di = 0; di < devs.size(); ++di)
+                    if (bytes[di] > 0 && !dalloc(devs[di], cur[di], bytes[di], err, &devs[di].caches)) return false;
+            }
             for (size_t i = 0; i < L.size(); ++i)
                 for (int m = 0; m < L[i].nm; ++m) {
                     Layer& l = member(L[i], m);
@@ -8374,11 +8782,19 @@ struct Model::Impl {
                         q.c_score[k] = l.c_score;
                         continue;
                     }
-                    Dev& d = devs[(size_t) l.dev];
-                    if (!dalloc(d, q.win[k], (size_t) g.win * win_rb(), err, &d.caches)) return false;
-                    if (l.c_kv != nullptr && !dalloc(d, q.c_kv[k], (size_t) l.ratio * g.hd, err, &d.caches)) return false;
-                    if (l.c_score != nullptr && !dalloc(d, q.c_score[k], (size_t) l.ratio * g.hd, err, &d.caches))
-                        return false;
+                    uint8_t*& p = cur[(size_t) l.dev];
+                    q.win[k] = p;
+                    p += win_sz;
+                    if (l.c_kv != nullptr) {
+                        const size_t cs = align256((size_t) l.ratio * g.hd * sizeof(float));
+                        q.c_kv[k] = (float*) p;
+                        p += cs;
+                    }
+                    if (l.c_score != nullptr) {
+                        const size_t cs = align256((size_t) l.ratio * g.hd * sizeof(float));
+                        q.c_score[k] = (float*) p;
+                        p += cs;
+                    }
                 }
             for (size_t j = 0; j < srcs.size(); ++j)
                 for (size_t di = 0; di < devs.size(); ++di) {
@@ -10825,7 +11241,7 @@ struct Model::Impl {
         const int j = l0.il + a, end = l0.mtp ? g.nl + g.n_mtp : g.nl;
         if (j >= end || j >= (int) L.size()) return nullptr;
         const Layer& n = L[(size_t) j];
-        if (n.dev != l0.dev || n.mtp != l0.mtp || n.lay.fmt != gg::kFmtMXFP4 || n.gate_w == nullptr || n.n_exp > 1024 ||
+        if (n.dev != l0.dev || n.mtp != l0.mtp || n.lay.fmt != gg::kFmtMXFP4 || !has_gate(n) || n.n_exp > 1024 ||
             (int) n.slot.size() < n.n_exp)
             return nullptr;
         for (int e = 0; e < n.n_exp; ++e)
@@ -12513,7 +12929,7 @@ struct Model::Impl {
                     strata::dsv41k::sample_tokens(hd.logits + (size_t) i * V, 1, V, nullptr, 0, sp, d_ints + i + 1, hd.st);
             }
         }
-        confidence(hd.x, d_mk_embed, d_ints, d_conf, T, D, R, d_confv, hd.st);
+        confidence(hd.x, d_mk_embed != nullptr ? d_mk_embed : h_mk_embed, d_ints, d_conf, T, D, R, d_confv, hd.st);
         int tok[kWin + 1];
         float cf[kWin];
 #if defined(STRATA_METAL)
@@ -12734,7 +13150,7 @@ struct Model::Impl {
                 }
         }
         for (int c = 0; c < n; ++c)
-            confidence(hd.x + (size_t) c * T * D, d_mk_embed, d_ints + (size_t) c * W, d_conf, T, D, R, d_confv + (size_t) c * T,
+            confidence(hd.x + (size_t) c * T * D, d_mk_embed != nullptr ? d_mk_embed : h_mk_embed, d_ints + (size_t) c * W, d_conf, T, D, R, d_confv + (size_t) c * T,
                        hd.st);
 #if defined(STRATA_METAL)
         ds4_metal_flush();   // (a host read of a device result: commit the batched dispatches first)
@@ -12994,7 +13410,14 @@ struct Model::Impl {
                 const int ns = std::min(256, T - s0);
                 engram_dequant_tok(c.eg_rows + (size_t) s0 * per, per, cols, ns, ehd, c.eg_x, s, (int) eg_fmt[(size_t) l.eg], eg_rb);
                 x3::rows_f16(c.eg_x, cols * ehd, nullptr, ns, cols * ehd, c.eg_x16, s);
-                if (!gemm(d, c, l.eg_wkv, c.eg_x16, cols * ehd, ns, c.eg_kv, (H + 1) * D, 0.0f, err)) return false;
+                if (l.eg_sharded) {
+                    CK(cudaMemsetAsync(c.eg_kv, 0, (size_t) ns * (size_t) (H + 1) * (size_t) D * sizeof(float), s));
+                    if (!gemm(d, c, l.eg_wkv, c.eg_x16, cols * ehd, ns, c.eg_kv + l.eg_wkv_off, (H + 1) * D, 0.0f, err))
+                        return false;
+                    allreduce_chunks(c.eg_kv, (size_t) ns * (size_t) (H + 1) * (size_t) D, ab, mi, c.arb_seq, d.xcnt, s);
+                } else {
+                    if (!gemm(d, c, l.eg_wkv, c.eg_x16, cols * ehd, ns, c.eg_kv, (H + 1) * D, 0.0f, err)) return false;
+                }
                 engram_gate(c.h + (size_t) s0 * H * D, c.eg_kv, l.eg_w, H, D, ns, g.eps, s);
             }
         }
@@ -13017,9 +13440,16 @@ struct Model::Impl {
         dump_sub(d, "attn_x", l.il, p0, T, c.x, (size_t) T * D * 4);
         x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
         prof_mark(d, 5);
-        if (!kv_only && (!gemm(d, c, l.wq_a, c.x16, D, T, c.qr, g.q_lora, 0.0f, err) ||
-                         !gemm(d, c, l.wkv, c.x16, D, T, c.kvr, HD, 0.0f, err)))
-            return false;
+        if (!kv_only) {
+            if (l.wqa_sharded) {
+                CK(cudaMemsetAsync(c.qr, 0, (size_t) T * (size_t) g.q_lora * sizeof(float), s));
+                if (!gemm(d, c, l.wq_a, c.x16, D, T, c.qr + l.wqa_off, g.q_lora, 0.0f, err)) return false;
+                allreduce_chunks(c.qr, (size_t) T * (size_t) g.q_lora, ab, mi, c.arb_seq, d.xcnt, s);
+            } else {
+                if (!gemm(d, c, l.wq_a, c.x16, D, T, c.qr, g.q_lora, 0.0f, err)) return false;
+            }
+            if (!gemm(d, c, l.wkv, c.x16, D, T, c.kvr, HD, 0.0f, err)) return false;
+        }
         if (l.kv_src && !gemm(d, c, l.c_wkv, c.x16, D, T, c.ckr, HD, 0.0f, err)) return false;
         if (l.kv_src && l.ratio > 1 && !gemm(d, c, l.c_wgate, c.x16, D, T, c.cgr, HD, 0.0f, err)) return false;
         prof_mark(d, 6);
@@ -13110,9 +13540,17 @@ struct Model::Impl {
                     for (int a0 = 0; a0 < T; a0 += c.AI) {
                         const int na = std::min(c.AI, T - a0);
                         const int64_t pa = p0 + a0;
-                        if (!gemm(d, c, l.i_wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.iq,
-                                  g.ix_heads * g.ix_hd, 0.0f, err))
-                            return false;
+                        if (l.ix_sharded) {
+                            CK(cudaMemsetAsync(c.iq, 0, (size_t) na * (size_t) g.ix_heads * (size_t) g.ix_hd * sizeof(float), s));
+                            if (!gemm(d, c, l.i_wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.iq + l.i_wqb_off,
+                                      g.ix_heads * g.ix_hd, 0.0f, err))
+                                return false;
+                            allreduce_chunks(c.iq, (size_t) na * (size_t) g.ix_heads * (size_t) g.ix_hd, ab, mi, c.arb_seq, d.xcnt, s);
+                        } else {
+                            if (!gemm(d, c, l.i_wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.iq,
+                                      g.ix_heads * g.ix_hd, 0.0f, err))
+                                return false;
+                        }
                         Finish fi;
                         fi.rd = g.rd;
                         fi.pos = (int) pa;
@@ -13251,10 +13689,16 @@ struct Model::Impl {
         static const bool router_cublas = std::getenv("DS4_ROUTER_CUBLAS") == nullptr || std::atoi(std::getenv("DS4_ROUTER_CUBLAS")) != 0;
         if (router_cublas && T > 8 && c.blas != nullptr) {
             const float one = 1.0f, zero = 0.0f;
-            if (cublasSgemm(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, l.n_exp, T, D, &one, l.gate_w, D, c.x, D, &zero, c.glog, 1024) != CUBLAS_STATUS_SUCCESS)
-                gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, 1024, s);
+            const float* gw = l.gate_w;
+            if (gw == nullptr && l.gate_w_bf16 != nullptr && c.w16 != nullptr && (size_t) l.n_exp * (size_t) D * 2 <= c.w16_elems) {
+                bf16_to_f32(l.gate_w_bf16, (float*) c.w16, (size_t) l.n_exp * (size_t) D, s);
+                gw = (const float*) c.w16;
+            }
+            if (gw == nullptr ||
+                cublasSgemm(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, l.n_exp, T, D, &one, gw, D, c.x, D, &zero, c.glog, 1024) != CUBLAS_STATUS_SUCCESS)
+                run_gate(l, c.x, D, T, c.glog, s);
         } else {
-            gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, 1024, s);   // (F32 x: the token path's bits)
+            run_gate(l, c.x, D, T, c.glog, s);   // (F32 x: the token path's bits)
         }
         for (int r0 = 0; r0 < T; r0 += kVlRows) {   // (route()'s image bits cover kVlRows rows a call)
             const int nr = std::min(kVlRows, T - r0);
@@ -14346,6 +14790,19 @@ struct Model::Impl {
             cudaSetDevice(devs[di].id);
             cudaStreamSynchronize(devs[di].st);
             if (di < chunks.size() && chunks[di] != nullptr && chunks[di]->cs != nullptr) cudaStreamSynchronize(chunks[di]->cs);
+            if (borrow_all_on() && di < chunks.size() && chunks[di] != nullptr && chunks[di]->borrow) {
+                Chunk& c = *chunks[di];
+                ArGroup& ab = groups[(size_t) devs[di].grp].arb;
+                if (ab.nm == 2 && ab.p2p_mode > 0) ab.p2p_data[devs[di].mi] = nullptr;
+                if (c.fat_borrowed) {
+                    c.fat_w = nullptr;
+                    c.fat_x = nullptr;
+                    c.fat_gu = nullptr;
+                }
+#if !defined(STRATA_METAL)
+                if (iq_light_bytes() > 0) gg::iq::bind_light_scratch(devs[di].st, nullptr, 0, g.dim);
+#endif
+            }
         }
         std::vector<char> restored_dev(devs.size(), 0);
         std::vector<size_t> restore_devs;
@@ -15519,7 +15976,15 @@ struct Model::Impl {
                     if (ix_bypass && clen_max <= g.ix_topk && (!l.cand_src || !restrict_)) {
                         iota_rows(topk_r, T, clen_max, (int) topk_stride(), s);
                     } else {
-                    if (!mv(d, {job(l.i_wq_b, qr, d.iq, T, g.q_lora, (size_t) g.ix_heads * g.ix_hd)}, err)) return false;
+                    if (l.ix_sharded) {
+                        CK(cudaMemsetAsync(d.iq, 0, (size_t) T * (size_t) g.ix_heads * (size_t) g.ix_hd * sizeof(float), s));
+                        if (!mv(d, {job(l.i_wq_b, qr, d.iq + l.i_wqb_off, T, g.q_lora, (size_t) g.ix_heads * g.ix_hd)}, err))
+                            return false;
+                        allreduce_chunks(d.iq, (size_t) T * (size_t) g.ix_heads * (size_t) g.ix_hd,
+                                         groups[(size_t) l.grp].ar, mi, d.ar_seq, d.xcnt, s);
+                    } else {
+                        if (!mv(d, {job(l.i_wq_b, qr, d.iq, T, g.q_lora, (size_t) g.ix_heads * g.ix_hd)}, err)) return false;
+                    }
                     Finish fi;
                     fi.rd = g.rd;
                     fi.pos = (int) p0;
@@ -15530,36 +15995,53 @@ struct Model::Impl {
                     // (iw rows are 64 apart)
                     gemv_f16_rows(l.i_wproj, x, (size_t) D, g.ix_heads, D, T,
                                   1.0f / std::sqrt((float) g.ix_hd) / std::sqrt((float) g.ix_heads), d.iw, 64, s);
-                    const long long ss = (long long) o.max_context + 64;
-                    if (l.uses_cand && restrict_) {
-                        Rows cl;   // the candidate positions of each query: its blocks x blk
-                        int nmax = 0;
-                        for (int t = 0; t < T; ++t) {
-                            cl.n[t] = lim.n[t];
-                            cl.k[t] = wp.cand[l.il][r0 + t];
-                            nmax = std::max(nmax, wp.cand[l.il][r0 + t] * g.cand_blk);
-                        }
-                        index_score(d.iq, d.iw, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, nmax, cand_r,
-                                    (int) cand_stride(), g.cand_blk, cl, d.scores, ss, s);
-                        Rows tr;
-                        for (int t = 0; t < T; ++t) {
-                            tr.n[t] = wp.cand[l.il][r0 + t] * g.cand_blk;
-                            tr.k[t] = lim.k[t];
-                        }
-                        topk(d.scores, ss, T, tr, cand_r, (int) cand_stride(), g.cand_blk, topk_r, (int) topk_stride(), s);
-                    } else {
-                        index_score(d.iq, d.iw, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, clen_max, nullptr, 0, 1,
-                                    lim, d.scores, ss, s);
-                        if (l.cand_src) {
-                            Rows cr;
-                            for (int t = 0; t < T; ++t) {
-                                cr.n[t] = lim.n[t];
-                                cr.k[t] = g.cand_topk;
+                    const long long ss = (long long) d.scores_stride;
+                    const int srows = std::max(1, d.scores_rows);
+                    for (int t0 = 0; t0 < T; t0 += srows) {
+                        const int nt = std::min(srows, T - t0);
+                        const float* iq_s = d.iq + (size_t) t0 * (size_t) g.ix_heads * (size_t) g.ix_hd;
+                        const float* iw_s = d.iw + (size_t) t0 * 64;
+                        int* cand_s = cand_r + (size_t) t0 * cand_stride();
+                        int* topk_s = topk_r + (size_t) t0 * topk_stride();
+                        if (l.uses_cand && restrict_) {
+                            Rows cl;   // the candidate positions of each query: its blocks x blk
+                            int nmax = 0;
+                            for (int t = 0; t < nt; ++t) {
+                                cl.n[t] = lim.n[t0 + t];
+                                cl.k[t] = wp.cand[l.il][r0 + t0 + t];
+                                nmax = std::max(nmax, wp.cand[l.il][r0 + t0 + t] * g.cand_blk);
                             }
-                            cand_blocks(d.scores, ss, T, cr, g.cand_blk, d.bm, (long long) bm_stride(), cand_r,
-                                        (int) cand_stride(), s);
+                            if (nmax <= 0) continue;
+                            index_score(iq_s, iw_s, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, nt, nmax, cand_s,
+                                        (int) cand_stride(), g.cand_blk, cl, d.scores, ss, s);
+                            Rows tr;
+                            for (int t = 0; t < nt; ++t) {
+                                tr.n[t] = wp.cand[l.il][r0 + t0 + t] * g.cand_blk;
+                                tr.k[t] = lim.k[t0 + t];
+                            }
+                            topk(d.scores, ss, nt, tr, cand_s, (int) cand_stride(), g.cand_blk, topk_s, (int) topk_stride(), s);
+                        } else {
+                            Rows lim_s;
+                            int clen_s = 0;
+                            for (int t = 0; t < nt; ++t) {
+                                lim_s.n[t] = lim.n[t0 + t];
+                                lim_s.k[t] = lim.k[t0 + t];
+                                clen_s = std::max(clen_s, lim_s.n[t]);
+                            }
+                            if (clen_s <= 0) continue;
+                            index_score(iq_s, iw_s, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, nt, clen_s, nullptr, 0, 1,
+                                        lim_s, d.scores, ss, s);
+                            if (l.cand_src) {
+                                Rows cr;
+                                for (int t = 0; t < nt; ++t) {
+                                    cr.n[t] = lim_s.n[t];
+                                    cr.k[t] = g.cand_topk;
+                                }
+                                cand_blocks(d.scores, ss, nt, cr, g.cand_blk, d.bm, (long long) bm_stride(), cand_s,
+                                            (int) cand_stride(), s);
+                            }
+                            topk(d.scores, ss, nt, lim_s, nullptr, 0, 1, topk_s, (int) topk_stride(), s);
                         }
-                        topk(d.scores, ss, T, lim, nullptr, 0, 1, topk_r, (int) topk_stride(), s);
                     }
                     }
                 }
@@ -15776,7 +16258,14 @@ struct Model::Impl {
                         break;
                     }
             }
-            if (!mv(d, {job(l.eg_wkv, d.eg_x, d.eg_kv, T, (size_t) cols * ehd, (size_t) (H + 1) * D)}, err)) return false;
+            if (l.eg_sharded) {
+                CK(cudaMemsetAsync(d.eg_kv, 0, (size_t) T * (size_t) (H + 1) * (size_t) D * sizeof(float), s));
+                if (!mv(d, {job(l.eg_wkv, d.eg_x, d.eg_kv + l.eg_wkv_off, T, (size_t) cols * ehd, (size_t) (H + 1) * D)}, err))
+                    return false;
+                allreduce_chunks(d.eg_kv, (size_t) T * (size_t) (H + 1) * (size_t) D, ag, mi, d.ar_seq, d.xcnt, s);
+            } else {
+                if (!mv(d, {job(l.eg_wkv, d.eg_x, d.eg_kv, T, (size_t) cols * ehd, (size_t) (H + 1) * D)}, err)) return false;
+            }
             if (ds4_dbg("DS4_DBG_EG")) dbg_nf("eg_kv", l.il, d.eg_kv, (size_t) T * (H + 1) * D);
             dump_sub(d, "eg_kv", l.il, p0, T, d.eg_kv, (size_t) T * (H + 1) * D * 4);
             dump_sub(d, "eg_h0", l.il, p0, T, d.h, (size_t) T * H * D * 4);
@@ -15803,13 +16292,15 @@ struct Model::Impl {
         dump_sub(d, "pre_in", l.il, p0, T, d.pre, (size_t) T * 8 * 4);
         dump_sub(d, "attn_x", l.il, p0, T, d.x, (size_t) T * D * 4);
         {
+            if (l.wqa_sharded) CK(cudaMemsetAsync(d.qr, 0, (size_t) T * (size_t) g.q_lora * sizeof(float), s));
             x3::MvJob j[4];
             int nj = 0;
-            j[nj++] = job(l.wq_a, d.x, d.qr, T, D, g.q_lora);
+            j[nj++] = job(l.wq_a, d.x, l.wqa_sharded ? d.qr + l.wqa_off : d.qr, T, D, g.q_lora);
             j[nj++] = job(l.wkv, d.x, d.kvr, T, D, HD);
             if (l.kv_src) j[nj++] = job(l.c_wkv, d.x, d.ckr, T, D, HD);
             if (l.kv_src && l.ratio > 1) j[nj++] = job(l.c_wgate, d.x, d.cgr, T, D, HD);
             if (!mv_n(d, j, nj, err)) return false;
+            if (l.wqa_sharded) allreduce_chunks(d.qr, (size_t) T * (size_t) g.q_lora, ag, mi, d.ar_seq, d.xcnt, s);
         }
         dump_sub(d, "qr_raw", l.il, p0, T, d.qr, (size_t) T * g.q_lora * 4);
         dump_sub(d, "kvr_raw", l.il, p0, T, d.kvr, (size_t) T * HD * 4);
@@ -15877,7 +16368,7 @@ struct Model::Impl {
             // the routing goes to the service thread through the mailbox (a group's lead publishes it, the members
             // make the same plan) while the device runs the shared expert and the VRAM experts (from the plan the
             // router made), and waits for the answer only before the experts' sum
-            gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
+            run_gate(l, d.x, D, T, d.glog, s);
             const unsigned sq = wp.seq[l.il];
             const int slot = (int) (sq % kRing);
             const bool lead = mi == 0;
@@ -15887,7 +16378,7 @@ struct Model::Impl {
                 if (nx == nullptr) break;
                 const int m = a == 1 ? std::max(1, std::min(kAhead1, nx->k_exp + ahead_extra)) : std::min(kPicks, nx->k_exp);
                 float* gl = d.glog_a + (size_t) (a - 1) * kWin * 1024;
-                gemv_f32(nx->gate_w, d.x, nx->n_exp, D, T, gl, 1024, s);   // (normed with the next layer's FFN
+                run_gate(*nx, d.x, D, T, gl, s);   // (normed with the next layer's FFN
                                                                          // weights instead: the same hit rate)
                 route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, reqs + slot, (a - 1) * kAhead1, s);
                 na[a - 1] = m;
@@ -16015,7 +16506,7 @@ struct Model::Impl {
         static const bool metal_gpu_only = std::getenv("DS4_METAL_NO_GPU_ONLY") == nullptr;
         if (metal_gpu_only && l.n_vram == l.n_exp && l.lay.fmt == gg::kFmtMXFP4 && l.vram_tab != nullptr &&
             dump_s == nullptr && !ds4_dbg("DS4_PHASES") && !ds4_dbg("DS4_DBG_MOE")) {
-            gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
+            run_gate(l, d.x, D, T, d.glog, s);
             route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
                           d.plan_ptr, nullptr, 0u, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, 0, 0);
             if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
@@ -16082,7 +16573,7 @@ struct Model::Impl {
         static const bool phases = ds4_dbg("DS4_PHASES");   // debugging: where a decode layer's host time goes
         static double ph[8] = {0}, ph_prev = 0; static long ph_n = 0;
         const double ph0 = phases ? now_ms() : 0.0;
-        gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
+        run_gate(l, d.x, D, T, d.glog, s);
         VlBits vb = {};
         vb.w[0] = l.mtp ? 0u : wp.vl;
         route(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, d.ridx, d.rw, s, l.gate_bias_vl,
@@ -16100,8 +16591,8 @@ struct Model::Impl {
                 const int il = l.il + a;
                 if (il >= g.nl) break;
                 const Layer& nx = L[(size_t) il];
-                if (nx.nm != 1 || nx.lay.fmt != gg::kFmtMXFP4 || nx.gate_bias == nullptr || nx.gate_w == nullptr) break;
-                gemv_f32(nx.gate_w, d.x, nx.n_exp, D, 1, d.glog_a + (size_t) (a - 1) * kWin * 1024, 1024, s);
+                if (nx.nm != 1 || nx.lay.fmt != gg::kFmtMXFP4 || nx.gate_bias == nullptr || !has_gate(nx)) break;
+                run_gate(nx, d.x, D, 1, d.glog_a + (size_t) (a - 1) * kWin * 1024, s);
                 route(d.glog_a + (size_t) (a - 1) * kWin * 1024, nx.gate_bias, nx.n_exp, nx.k_exp, 1, g.route_scale, d.ridx_a + (a - 1) * kPicks,
                       d.rw_a + (a - 1) * kPicks, s, nullptr, nullptr);
                 CK(cudaMemcpyAsync(h_idx_a + (a - 1) * kPicks, d.ridx_a + (a - 1) * kPicks, (size_t) kPicks * 4, cudaMemcpyDeviceToHost, s));

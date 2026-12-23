@@ -507,6 +507,45 @@ __global__ void __launch_bounds__(kThreads) gemv_f32_kernel(const float* __restr
     if (lane == 0) y[(size_t) t * ldy + row] = acc;
 }
 
+// ---------------------------------------------------------------- gemv over BF16 weights with exact F32 accumulation (DS4_GATE_BF16=1)
+__global__ void __launch_bounds__(kThreads) gemv_bf16_f32_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x,
+                                                                 int n, int k, float* __restrict__ y, int ldy) {
+    const int row = blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31, t = blockIdx.y;
+    if (row >= n) return;
+    const uint2* w = (const uint2*) (W + (size_t) row * k);
+    const float4* xv = (const float4*) (x + (size_t) t * k);
+    float acc = 0.0f;
+    for (int c = lane; c < k / 4; c += 32) {
+        const uint2 q = w[c];
+        const float4 b = xv[c];
+        acc = fmaf(__uint_as_float(q.x << 16), b.x, acc);
+        acc = fmaf(__uint_as_float(q.x & 0xffff0000u), b.y, acc);
+        acc = fmaf(__uint_as_float(q.y << 16), b.z, acc);
+        acc = fmaf(__uint_as_float(q.y & 0xffff0000u), b.w, acc);
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[(size_t) t * ldy + row] = acc;
+}
+
+__global__ void __launch_bounds__(kThreads) bf16_to_f32_kernel(const uint16_t* __restrict__ src, float* __restrict__ dst,
+                                                               size_t n) {
+    const size_t n4 = n / 4;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (size_t) gridDim.x * blockDim.x) {
+        const uint2 q = ((const uint2*) src)[i];
+        float4 o;
+        o.x = __uint_as_float(q.x << 16);
+        o.y = __uint_as_float(q.x & 0xffff0000u);
+        o.z = __uint_as_float(q.y << 16);
+        o.w = __uint_as_float(q.y & 0xffff0000u);
+        ((float4*) dst)[i] = o;
+    }
+    if (blockIdx.x == 0) {
+        const size_t base = n4 * 4 + threadIdx.x;
+        if (base < n) dst[base] = __uint_as_float((uint32_t) src[base] << 16);
+    }
+}
+
 // ---------------------------------------------------------------- the router
 // A pick that never came out: every score left is NaN (the gate's input went non-finite), so nothing beat -FLT_MAX and the
 // index is still the 0x7fffffff it started as - and the next line read sc[0x7fffffff] (shared memory), then vram[0x7fffffff] /
@@ -2329,8 +2368,9 @@ int cdiv(int a, int b) { return (a + b - 1) / b; }
 
 namespace {
 
-// ---- the split-KV attention's scratch: a device allocation a (device, stream), made on first use and kept
-constexpr int kSplitG = 4, kSplitR = 40, kSplitCap = 24, kSplitMaxT = 8;
+// ---- the split-KV attention's scratch: pre-allocated via init_attn_split() before place_experts() to avoid runtime
+// cudaMalloc deadlocks under DS4_AR_P2P=1 / CUDA Graphs (18 * 40 = 720 rows covers 128 win + 16 + 512 topk = 656)
+constexpr int kSplitG = 4, kSplitR = 40, kSplitCap = 18, kSplitMaxT = 8;
 bool split_enabled() {
     static const bool on = [] {
         const char* e = std::getenv("DS4_ATTN_SPLIT");
@@ -2411,17 +2451,23 @@ bool fast_attn_enabled() {
     return env == 1;
 #endif
 }
+std::mutex g_split_mu;
+std::map<std::pair<int, cudaStream_t>, attnsplit::AttnSplitScratch> g_split_map;
+std::atomic<bool> g_split_preinit{false};
+
 attnsplit::AttnSplitScratch split_scratch(cudaStream_t s, int heads) {
-    static std::mutex mu;
-    static std::map<std::pair<int, cudaStream_t>, attnsplit::AttnSplitScratch> m;
     int dev = 0;
     cudaGetDevice(&dev);
-    std::lock_guard<std::mutex> lk(mu);
-    auto it = m.find({dev, s});
-    if (it != m.end()) return it->second;
+    std::lock_guard<std::mutex> lk(g_split_mu);
+    auto it = g_split_map.find({dev, s});
+    if (it != g_split_map.end())
+        return (it->second.part != nullptr && it->second.max_heads >= heads) ? it->second : attnsplit::AttnSplitScratch{};
+    // Never call cudaMalloc lazily at runtime once init_attn_split() has run (prevents P2P spin-kernel deadlock).
+    if (g_split_preinit.load(std::memory_order_acquire)) return attnsplit::AttnSplitScratch{};
     attnsplit::AttnSplitScratch sc;
     sc.nsplit = kSplitCap;
     sc.max_t = kSplitMaxT;
+    sc.max_heads = heads;
     const size_t np = (size_t) kSplitMaxT * heads * kSplitCap;
     if (cudaMalloc((void**) &sc.part, np * 512 * sizeof(float)) != cudaSuccess ||
         cudaMalloc((void**) &sc.ml, np * 2 * sizeof(float)) != cudaSuccess) {
@@ -2429,7 +2475,7 @@ attnsplit::AttnSplitScratch split_scratch(cudaStream_t s, int heads) {
         if (sc.part != nullptr) cudaFree(sc.part);
         sc = attnsplit::AttnSplitScratch{};
     }
-    m[{dev, s}] = sc;
+    g_split_map[{dev, s}] = sc;
     return sc;
 }
 }  // namespace
@@ -2669,6 +2715,17 @@ void gemv_f32(const float* W, const float* x, int n, int k, int T, float* y, int
     if (T > 0) strata_ds4_launch(gemv_f32_kernel, dim3(cdiv(n, kThreads / 32), T), kThreads, 0, s, W, x, n, k, y, ldy);
 }
 
+void gemv_bf16_f32(const uint16_t* W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s) {
+    if (T > 0) strata_ds4_launch(gemv_bf16_f32_kernel, dim3(cdiv(n, kThreads / 32), T), kThreads, 0, s, W, x, n, k, y, ldy);
+}
+
+void bf16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s) {
+    if (n == 0) return;
+    const size_t n4 = n / 4;
+    const int blocks = (int) std::max<size_t>(1, std::min<size_t>(4096, (n4 + kThreads - 1) / kThreads));
+    strata_ds4_launch(bf16_to_f32_kernel, blocks, kThreads, 0, s, src, dst, n);
+}
+
 void route(const float* logits, const float* bias, int n, int k, int T, float route_scale, int* idx, float* w,
            cudaStream_t s, const float* bias_vl, const VlBits* vl) {
     static const VlBits none = {};
@@ -2767,6 +2824,53 @@ static int sm_count() {
     return v;
 }
 
+bool init_attn_split(cudaStream_t s, int heads, size_t* bytes_out) {
+    if (bytes_out) *bytes_out = 0;
+    if (!split_enabled() || heads <= 0) return true;
+#if defined(STRATA_METAL)
+    (void) s;
+    return true;
+#else
+    int dev = 0;
+    cudaGetDevice(&dev);
+#if !defined(STRATA_USE_HIP)
+    // Prefer 96 KiB shared memory carveout on Volta+ so two 42.3 KiB attn_part<4, 40> blocks co-reside per SM.
+    (void) cudaFuncSetAttribute(attnsplit::attn_part<kSplitG, kSplitR>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+#endif
+    std::lock_guard<std::mutex> lk(g_split_mu);
+    auto it = g_split_map.find({dev, s});
+    if (it != g_split_map.end() && it->second.part != nullptr && it->second.max_heads >= heads) {
+        g_split_preinit.store(true, std::memory_order_release);
+        return true;
+    }
+    if (it != g_split_map.end()) {
+        if (it->second.part != nullptr) cudaFree(it->second.part);
+        if (it->second.ml != nullptr) cudaFree(it->second.ml);
+        g_split_map.erase(it);
+    }
+    attnsplit::AttnSplitScratch sc;
+    sc.nsplit = kSplitCap;
+    sc.max_t = kSplitMaxT;
+    sc.max_heads = heads;
+    const size_t np = (size_t) kSplitMaxT * (size_t) heads * (size_t) kSplitCap;
+    const size_t b_part = np * 512 * sizeof(float);
+    const size_t b_ml = np * 2 * sizeof(float);
+    if (cudaMalloc((void**) &sc.part, b_part) != cudaSuccess ||
+        cudaMalloc((void**) &sc.ml, b_ml) != cudaSuccess) {
+        cudaGetLastError();
+        if (sc.part != nullptr) cudaFree(sc.part);
+        if (sc.ml != nullptr) cudaFree(sc.ml);
+        g_split_map[{dev, s}] = attnsplit::AttnSplitScratch{};
+        g_split_preinit.store(true, std::memory_order_release);
+        return false;
+    }
+    g_split_map[{dev, s}] = sc;
+    g_split_preinit.store(true, std::memory_order_release);
+    if (bytes_out) *bytes_out = b_part + b_ml;
+    return true;
+#endif
+}
+
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
                  int ckv_fmt, int heads_per_block, const AttnScratch* scr) {
@@ -2792,7 +2896,7 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
         for (int t = 0; t < T; ++t) total_max = std::max(total_max, a.nwin[t] + a.nsel[t]);
         if (total_max > 0 && total_max <= kSplitCap * kSplitR) {
             const attnsplit::AttnSplitScratch sc = split_scratch(s, heads);
-            if (sc.part != nullptr) {
+            if (sc.part != nullptr && sc.max_heads >= heads) {
                 attnsplit::sparse_attn_split<kSplitG, kSplitR>(q, win, (const uint8_t*) ckv, kv_row_bytes(kKvFp4, d), sel,
                                                                sel_stride, a, sink, heads, T, scale, out, sc, total_max, s);
                 return;
