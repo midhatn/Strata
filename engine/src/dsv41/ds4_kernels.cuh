@@ -15,7 +15,7 @@
 
 namespace strata::ds4 {
 
-constexpr int kWin = 16;      // tokens a window takes at most (the EXL3 GEMV's activations per job)
+constexpr int kWin = 64;      // tokens a window takes at most (verify / multi-slot decode; mv slices > 16)
 constexpr int kPicks = 8;     // routed experts a token can take at most
 
 /// The caches' rows: DeepSeek's own roundings kept as codes and scales - lossless, the values are on those grids already
@@ -140,6 +140,13 @@ struct Rows {
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
                  int kfmt = kKvFp4p);
+/// (DS4_MULTI_ATTN) Per-row key cache pointers passed by value with the launch.
+struct KeyRows {
+    const void* p[kWin] = {};
+};
+bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int heads, int hd, int T, int n,
+                      const int* cand, int cand_stride, int blk, const Rows& lim, float* out, long long out_stride,
+                      cudaStream_t s, int kfmt = kKvFp4p);
 /// The top r.k[t] of vals[t][0, r.n[t]) (row t at vals + t * stride): their positions (unordered; with candidates
 /// cand[t][i / blk] * blk + i % blk) into out[t][0, k).  r.k[t] >= r.n[t] takes them all.
 void topk(const float* vals, long long stride, int T, const Rows& r, const int* cand, int cand_stride, int blk,
@@ -173,6 +180,14 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
 /// Pre-allocate DS4_ATTN_SPLIT scratch on the active device for stream s before experts are placed (prevents runtime
 /// cudaMalloc deadlocks when DS4_AR_P2P=1 or CUDA Graphs are active). Returns true if disabled or allocated.
 bool init_attn_split(cudaStream_t s, int heads, size_t* bytes_out = nullptr);
+/// (DS4_MULTI_ATTN) Batched few-queries sparse attention across multiple conversations.
+bool attn_few(int T, int sel_stride, const AttnScratch* scr);
+struct AttnCkv {
+    const void* ckv[kWin] = {};
+};
+bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, const int* sel, int sel_stride,
+                      const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out,
+                      cudaStream_t s, bool one, const AttnScratch* scr);
 /// The window buffer: ext[r] = ring[(p0 - n + r) % n] for the n rows before p0 (zeros before position 0); afterwards
 /// ring[(p0 + t) % n] = ext[n + t] for t < T.  The ring's rows kKvFp8 (each group of 32 at the smallest power-of-two
 /// scale its BF16 values fit under: exact for values on the FP8 grid, the window's), the window buffer's BF16 (p0 = n:
@@ -180,6 +195,25 @@ bool init_attn_split(cudaStream_t s, int heads, size_t* bytes_out = nullptr);
 void ring_to_ext(const uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, cudaStream_t s);
 void ext_to_ring(const uint16_t* ext, uint8_t* ring, int64_t p0, int n, int T, int d, cudaStream_t s,
                  uint8_t* backup = nullptr);
+/// (DS4_MULTI_ATTN) Batched per-run ring <-> shared ext buffer transfers, per-row finish, and per-row iota.
+struct RingRuns {
+    uint8_t* ring[kWin] = {};
+    uint8_t* bak[kWin] = {};
+    long long p0[kWin] = {};
+    int e0[kWin] = {}, T[kWin] = {};
+    int runs = 0;
+};
+void ring_to_ext_runs(const RingRuns& r, uint16_t* ext, int n, int d, cudaStream_t s);
+void ext_to_ring_runs(const RingRuns& r, const uint16_t* ext, int n, int d, cudaStream_t s);
+struct FinishRows {
+    int pos[kWin] = {};
+    int dst[kWin] = {};
+};
+bool finish_rows(float* x, int n_vec, int len, long long stride, const Finish& f, const FinishRows& r, cudaStream_t s);
+struct IotaRows {
+    int base[kWin] = {}, n[kWin] = {};
+};
+void iota_rows_at(int* out, int T, const IotaRows& r, int stride, cudaStream_t s);
 /// A speculative window's rollback: ring[(p0 + t) % n] = backup[t] for keep <= t < T (the rows ext_to_ring replaced).
 void ring_restore(uint8_t* ring, const uint8_t* backup, int64_t p0, int n, int keep, int T, int d, cudaStream_t s);
 /// The same for up to kMaxRingBatch layers' rings at once (one launch).
@@ -246,7 +280,7 @@ struct Resp {
 void route_publish(const float* logits, const float* bias, int n, int k, int T, float route_scale,
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl = nullptr,
-                   unsigned vl = 0, int na0 = 0, int na1 = 0);
+                   uint64_t vl = 0, int na0 = 0, int na1 = 0);
 /// Lookahead: the m picks a later layer will likely make (its gate's logits on this layer's FFN input, the routing's
 /// score + bias, the m best of n) into req->ahead[t][off ..) for the T tokens - before route_publish, which publishes them.
 void route_ahead(const float* logits, const float* bias, int n, int m, int T, Req* req, int off, cudaStream_t s);

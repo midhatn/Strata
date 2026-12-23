@@ -44,7 +44,7 @@ void fail(const char* what) {
 }
 
 constexpr int kWarps = 8, kThreads = kWarps * 32;
-constexpr int kMaxEnt = 16;   // a group's entries in one pass (a window's tokens at most)
+constexpr int kMaxEnt = 64;   // a group's entries in one pass (a window's tokens at most)
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -1316,6 +1316,29 @@ x3::Mat view(const x3::Mat& m, int c0, int nc) {
 
 bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
     if (n <= 0 || n > x3::kMaxMvJobs) return false;
+#if !defined(STRATA_METAL)
+    {
+        int max_col = 0;
+        for (int i = 0; i < n; ++i) max_col = std::max(max_col, jobs[i].ncol);
+        if (max_col > x3::kMaxMvCols) {
+            for (int c0 = 0; c0 < max_col; c0 += x3::kMaxMvCols) {
+                x3::MvJob sub[x3::kMaxMvJobs];
+                int ns = 0;
+                for (int i = 0; i < n; ++i) {
+                    if (jobs[i].ncol <= c0) continue;
+                    x3::MvJob q = jobs[i];
+                    const int nc = std::min(x3::kMaxMvCols, q.ncol - c0);
+                    q.xf = jobs[i].xf + (size_t) c0 * jobs[i].xf_cs;
+                    q.y = jobs[i].y + (size_t) c0 * jobs[i].y_cs;
+                    q.ncol = nc;
+                    sub[ns++] = q;
+                }
+                if (ns > 0 && !strata::ds4::gguf::mv(sub, ns, s)) return false;
+            }
+            return true;
+        }
+    }
+#endif
 #if defined(STRATA_METAL)
     if (ds4_dbg("DS4_MV_LOG")) {   // how the engine batches its matvec jobs (one call = one quantiser dispatch)
         static std::atomic<unsigned long long> calls{0}, jobsum{0};

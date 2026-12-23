@@ -1836,13 +1836,14 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const int vmax = std::max(1, m.verify_max());
             static const int pipe_bs_env = [] {
                 const char* v = std::getenv("DS4_PIPE_BS");
-                return v != nullptr ? std::atoi(v) : 8;
+                return v != nullptr ? std::atoi(v) : 16;
             }();
             const size_t bs_cap = (size_t) std::clamp(pipe_bs_env > 0 ? pipe_bs_env : vmax, 1, vmax);
-            const bool cold_fill = pipe_q.empty() && pipe_wait.size() <= (size_t) nsl * bs_cap;
-            const size_t target_bs = cold_fill ? std::max<size_t>(1, (pipe_wait.size() + (size_t) nsl - 1) / (size_t) nsl) : bs_cap;
+            size_t n_active = pipe_wait.size();
+            for (const PipeGroup& pg : pipe_q) n_active += pg.acts.size();
+            const size_t bs_eff = std::max<size_t>(1, std::min<size_t>(bs_cap, (n_active + (size_t) nsl - 1) / (size_t) nsl));
             while ((int) pipe_q.size() < nsl && !pipe_wait.empty()) {
-                const size_t bs = std::min<size_t>(std::min<size_t>(bs_cap, target_bs), pipe_wait.size());
+                const size_t bs = std::min<size_t>(bs_eff, pipe_wait.size());
                 std::vector<Act*> grp;
                 grp.reserve(bs);
                 for (size_t i = 0; i < bs; ++i) {
@@ -2117,7 +2118,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         const auto read_turn_next = [&](bool answering) {
             pipe_drain();
             static const bool pipe_pf_on = std::getenv("DS4_PIPE_PREFILL") == nullptr || std::atoi(std::getenv("DS4_PIPE_PREFILL")) != 0;
-            static const int pipe_pf_bs = std::getenv("DS4_PIPE_FEED_BS") ? std::clamp(std::atoi(std::getenv("DS4_PIPE_FEED_BS")), 1, 16) : 16;
+            static const int pipe_pf_bs = std::getenv("DS4_PIPE_FEED_BS") ? std::clamp(std::atoi(std::getenv("DS4_PIPE_FEED_BS")), 1, 64) : 16;
             if (pipe_pf_on && m.pipe_ready() && read_line.size() >= 2) {
                 std::deque<Act*> elig;
                 std::deque<Act*> rest;
@@ -2135,6 +2136,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     const int wmax = std::min(pipe_pf_bs, std::max(1, m.verify_max()));
                     struct PfSlot { int slot = 0; Act* act = nullptr; int n = 0; bool last = false; };
                     std::deque<PfSlot> pq;
+                    std::vector<Act*> pf_done;
                     bool used[8] = {};
                     const auto pf_take = [&]() {
                         if (pq.empty()) return;
@@ -2153,11 +2155,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         }
                         x->P.done += (size_t) ps.n;
                         if (ps.last) {
-                            prompt_end(x->P);
                             x->reading = false;
                             x->t1 = now_ms();
                             x->limit = x->r.max_new > 0 ? x->r.max_new : m.max_context() - (long long) x->r.ids.size();
                             x->tok = tok;
+                            pf_done.push_back(x);
                         } else {
                             elig.push_back(x);
                         }
@@ -2190,6 +2192,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                             pq.push_back({sl, x, n, last});
                         }
                         if (!pq.empty()) pf_take();
+                    }
+                    // Finalize completed prompts only after pipe_feed drains (pipe_live_n == 0, unparked) with bind(x->seq)
+                    for (Act* x : pf_done) {
+                        bind(x->seq);
+                        prompt_end(x->P);
                     }
                     read_line = std::move(rest);
                     return;
