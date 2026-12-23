@@ -868,6 +868,8 @@ struct Chunk {
     // Dev::tail) or their own (laid out once at the largest chunk)
     bool borrow = false;
     uint8_t* own = nullptr;
+    uint8_t* ffn_borrow_base = nullptr;
+    size_t ffn_borrow_bytes = 0;
     float *h = nullptr, *x = nullptr, *acc = nullptr, *qr = nullptr, *kvr = nullptr, *ckr = nullptr, *cgr = nullptr,
           *latent = nullptr, *ikr = nullptr, *q = nullptr, *o = nullptr, *oa = nullptr, *iq = nullptr, *iw = nullptr,
           *scores = nullptr, *bm = nullptr, *mix = nullptr, *a_pre = nullptr, *a_post = nullptr, *a_comb = nullptr,
@@ -4306,6 +4308,10 @@ struct Model::Impl {
             cudaSetDevice(d.id);
             size_t split_b = 0;
             if (init_attn_split(d.st, d.max_ahn, &split_b) && split_b > 0) d.scratch += split_b;
+            if (d.scores_rows > 0) {
+                size_t tp_b = 0;
+                if (init_topk_par(d.st, &tp_b) && tp_b > 0) d.scratch += tp_b;
+            }
         }
         // the CPU lane's experts read in place (decided above): how much of them the load reads ahead, from what VRAM
         // now leaves over
@@ -4748,8 +4754,14 @@ struct Model::Impl {
             put(c.cand, Z * cand_stride()), put(c.mix, Z * 32), put(c.a_pre, Z * 8), put(c.a_post, Z * 8);
             put(c.a_comb, Z * 64), put(c.f_pre, Z * 8), put(c.f_post, Z * 8), put(c.f_comb, Z * 64), put(c.pre, Z * 8);
             put(c.glog, Z * 1024), put(c.ridx, Z * kPicks), put(c.rw, Z * kPicks), put(c.row_tok, Z * kPicks);
-            put(c.pos, Z * kPicks), put(c.sg, Z * FF), put(c.su, Z * FF), put(c.sh16, Z * FF), put(c.h16, (Z + kH16Pad) * FF);
+            put(c.pos, Z * kPicks);
+            const size_t ffn_b0 = off;
+            put(c.sg, Z * FF), put(c.su, Z * FF), put(c.sh16, Z * FF), put(c.h16, (Z + kH16Pad) * FF);
             put(c.y, Z * D);
+            if (base != nullptr) {
+                c.ffn_borrow_base = base + ffn_b0;
+                c.ffn_borrow_bytes = off - ffn_b0;
+            }
             if (c.has_first) put(c.emb, Z * D);
             if (c.has_eg) put(c.eg_rows, Z * cols * (eg_rb + ehd / 32));
         }
@@ -4887,7 +4899,7 @@ struct Model::Impl {
         c.A = std::max(64, (int) (((size_t) 8 << 20) / (size_t) HQ) / 64 * 64);
         const TightVramProfile tp_ai = tight_prof();
         const size_t ix_mb = tp_ai.active ? (size_t) tp_ai.indexer_scores_mb : 64u;
-        const int ix_al = tp_ai.active ? 16 : 32;
+        const int ix_al = (tp_ai.active || o.max_context > 262144) ? 16 : 32;
         c.AI = std::max(ix_al, std::min(128, (int) ((ix_mb << 20) / (((size_t) o.max_context + 64) * 4)) / ix_al * ix_al));
         c.w16_elems = (size_t) 8 << 20;
     }
@@ -4965,7 +4977,7 @@ struct Model::Impl {
             {
                 const TightVramProfile tp_ai = tight_prof();
                 const size_t ix_mb = tp_ai.active ? (size_t) tp_ai.indexer_scores_mb : 64u;
-                const int ix_al = tp_ai.active ? 16 : 32;
+                const int ix_al = (tp_ai.active || o.max_context > 262144) ? 16 : 32;
                 c.AI = std::max(ix_al, std::min(128, (int) ((ix_mb << 20) / (((size_t) o.max_context + 64) * 4)) / ix_al * ix_al));
             }
             c.w16_elems = (size_t) 8 << 20;
@@ -5959,21 +5971,39 @@ struct Model::Impl {
                 // shared tile): with 18-36 column blocks an expert the F32 rows were read that many times
                 sa.x16 = strata::ds4::gate_up_x16_default(defaults_026()) ? c.x16 : nullptr;
                 // the busy experts (DS4_FAT_ROWS=N: those of N rows or more): their weights decoded to FP16 once and
-                // multiplied by the library's GEMM - the tiles decode an expert's weights again for every 64 of its rows
-                std::vector<int> fat;
+                // multiplied by the library's GEMM - the tiles decode an expert's weights again for every 64 of its rows.
+                // When DS4_IQ1S_WMMA=1|3 handles IQ1_S/IQ1_M down, keep gate+up at fat_rows() (e.g. 32) and raise down
+                // threshold to 128 (or DS4_FAT_ROWS_DOWN) where SMEM-LUT BK=128 beats cuBLAS dequant+GEMM by 1.3-2.1x.
+                std::vector<int> fat_gu, fat_dn;
+                x3::SetArgs sa_dn = sa;
                 if (sa.lay.fmt == gg::kFmtMXFP4 && !gg::mx_experts(sa.lay) && D % 256 == 0 && FF % 256 == 0 &&
                     gg::expert_type(sa.lay, 1) == gg::expert_type(sa.lay, 0) &&
                     gg::iq::f16_rows_ok(gg::expert_type(sa.lay, 0)) && gg::iq::f16_rows_ok(gg::expert_type(sa.lay, 2)) &&
                     fat_ready(d, c, D, FF)) {
-                    int rest = 0;
+                    const int f_gu = fat_rows();
+                    static const int f_dn_env = [] {
+                        const char* ev = std::getenv("DS4_FAT_ROWS_DOWN");
+                        return ev != nullptr ? std::max(0, std::atoi(ev)) : -1;
+                    }();
+                    const int f_dn = f_dn_env >= 0 ? f_dn_env
+                                                   : (gg::iq::iq1_wmma_down_active(gg::expert_type(sa.lay, 2))
+                                                          ? std::max(f_gu, 128)
+                                                          : f_gu);
+                    int rest_gu = 0, rest_dn = 0;
                     for (int i = i0; i < j; ++i) {
                         const int r = b[i + 1] - b[i];
-                        if (r >= fat_rows()) fat.push_back(i);
-                        else rest = std::max(rest, r);
+                        if (r >= f_gu) fat_gu.push_back(i);
+                        else rest_gu = std::max(rest_gu, r);
+                        if (f_dn > 0 && r >= f_dn) fat_dn.push_back(i);
+                        else rest_dn = std::max(rest_dn, r);
                     }
-                    if (!fat.empty()) {
-                        sa.skip_ge = fat_rows();
-                        sa.max_rows = rest;
+                    if (!fat_gu.empty()) {
+                        sa.skip_ge = f_gu;
+                        sa.max_rows = rest_gu;
+                    }
+                    if (!fat_dn.empty()) {
+                        sa_dn.skip_ge = f_dn;
+                        sa_dn.max_rows = rest_dn;
                     }
                 }
                 EkMark ek{};
@@ -5994,14 +6024,14 @@ struct Model::Impl {
                 }
                 if (sa.lay.fmt == gg::kFmtMXFP4) {
                     gg::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st, b + i0);
-                    for (const int i : fat)
+                    for (const int i : fat_gu)
                         if (!fat_gate_up(c, sa, sa.wbase + (size_t) (i - i0) * stride, b[i], b[i + 1] - b[i], a, D, FF,
                                          d.st, err))
                             return false;
                     if (ekp) cudaEventRecord(ek.e1, d.st);
-                    gg::set_down(sa, c.h16, FF, c.y, D, d.st, b + i0);
-                    for (const int i : fat)
-                        if (!fat_down(c, sa, sa.wbase + (size_t) (i - i0) * stride, b[i] - a, b[i + 1] - b[i], D, FF,
+                    gg::set_down(sa_dn, c.h16, FF, c.y, D, d.st, b + i0);
+                    for (const int i : fat_dn)
+                        if (!fat_down(c, sa_dn, sa_dn.wbase + (size_t) (i - i0) * stride, b[i] - a, b[i + 1] - b[i], D, FF,
                                       d.st, err))
                             return false;
                 } else {
@@ -14100,17 +14130,67 @@ struct Model::Impl {
                     if (!gemm_f16w(c, l.i_wproj, g.ix_heads, D, c.x16, D, T,
                                    1.0f / std::sqrt((float) g.ix_hd) / std::sqrt((float) g.ix_heads), c.iw, 64, err))
                         return false;
-                    for (int a0 = 0; a0 < T; a0 += c.AI) {
-                        const int na = std::min(c.AI, T - a0);
+                    // Dynamic stride + zero-VRAM borrow of dead FFN chunk scratch (c.sg..c.y) during indexer phase:
+                    // avoids >131K / 1M-ctx slab collapse (c.AI=16/32) with 0 B permanent VRAM.
+                    static const bool borrow_ix_on = [] {
+                        const char* v = std::getenv("DS4_BORROW_IX_SCORES");
+                        return v == nullptr || std::atoi(v) != 0;
+                    }();
+                    const int n_cols_max = (l.uses_cand && g.cand_topk > 0 && g.cand_blk > 0)
+                                               ? std::min(clen_max, g.cand_topk * g.cand_blk)
+                                               : clen_max;
+                    const long long ss_dyn = (long long) (((size_t) std::max(1, n_cols_max) + 63u) & ~(size_t) 63u);
+                    const long long bm_ss_dyn =
+                        l.cand_src ? (long long) (((size_t) ((clen_max + std::max(1, g.cand_blk) - 1) / std::max(1, g.cand_blk)) + 63u) & ~(size_t) 63u)
+                                   : 0ll;
+                    int ix_slab = c.AI;
+                    float* ix_iq = c.iq;
+                    float* ix_scores = c.scores;
+                    float* ix_bm = c.bm;
+                    long long ix_ss = ss_dyn <= ss ? ss_dyn : ss;
+                    long long ix_bm_ss = (l.cand_src && bm_ss_dyn <= (long long) bm_stride()) ? bm_ss_dyn : (long long) bm_stride();
+                    if (borrow_ix_on && c.ffn_borrow_base != nullptr && c.ffn_borrow_bytes > 4096) {
+                        const size_t row_iq_b = (size_t) g.ix_heads * (size_t) g.ix_hd * sizeof(float);
+                        const size_t row_sc_b = (size_t) ss_dyn * sizeof(float);
+                        const size_t row_bm_b = l.cand_src ? (size_t) bm_ss_dyn * sizeof(float) : 0u;
+                        const size_t bpr = row_iq_b + row_sc_b + row_bm_b;
+                        const size_t usable = c.ffn_borrow_bytes - 1024u;
+                        int cand_slab = (bpr > 0) ? (int) std::min<size_t>((size_t) std::min(T, 256), usable / bpr) : 0;
+                        if (cand_slab >= 32) cand_slab = (cand_slab / 16) * 16;
+                        else if (cand_slab >= 16) cand_slab = (cand_slab / 8) * 8;
+                        if (cand_slab > ix_slab) {
+                            size_t off = 0;
+                            uint8_t* base = c.ffn_borrow_base;
+                            ix_iq = (float*) (base + off);
+                            off += align256((size_t) cand_slab * row_iq_b);
+                            if (l.cand_src) {
+                                ix_bm = (float*) (base + off);
+                                off += align256((size_t) cand_slab * row_bm_b);
+                            }
+                            ix_scores = (float*) (base + off);
+                            off += align256((size_t) cand_slab * row_sc_b);
+                            if (off <= c.ffn_borrow_bytes) {
+                                ix_slab = cand_slab;
+                                ix_ss = ss_dyn;
+                                ix_bm_ss = bm_ss_dyn;
+                            } else {
+                                ix_iq = c.iq;
+                                ix_scores = c.scores;
+                                ix_bm = c.bm;
+                            }
+                        }
+                    }
+                    for (int a0 = 0; a0 < T; a0 += ix_slab) {
+                        const int na = std::min(ix_slab, T - a0);
                         const int64_t pa = p0 + a0;
                         if (l.ix_sharded) {
-                            CK(cudaMemsetAsync(c.iq, 0, (size_t) na * (size_t) g.ix_heads * (size_t) g.ix_hd * sizeof(float), s));
-                            if (!gemm(d, c, l.i_wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.iq + l.i_wqb_off,
+                            CK(cudaMemsetAsync(ix_iq, 0, (size_t) na * (size_t) g.ix_heads * (size_t) g.ix_hd * sizeof(float), s));
+                            if (!gemm(d, c, l.i_wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, ix_iq + l.i_wqb_off,
                                       g.ix_heads * g.ix_hd, 0.0f, err))
                                 return false;
-                            allreduce_chunks(c.iq, (size_t) na * (size_t) g.ix_heads * (size_t) g.ix_hd, ab, mi, c.arb_seq, d.xcnt, s);
+                            allreduce_chunks(ix_iq, (size_t) na * (size_t) g.ix_heads * (size_t) g.ix_hd, ab, mi, c.arb_seq, d.xcnt, s);
                         } else {
-                            if (!gemm(d, c, l.i_wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.iq,
+                            if (!gemm(d, c, l.i_wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, ix_iq,
                                       g.ix_heads * g.ix_hd, 0.0f, err))
                                 return false;
                         }
@@ -14120,7 +14200,7 @@ struct Model::Impl {
                         fi.vpp = g.ix_heads;
                         fi.freqs = freqs;
                         fi.quant = 3;
-                        finish(c.iq, na * g.ix_heads, g.ix_hd, g.ix_hd, fi, s);
+                        finish(ix_iq, na * g.ix_heads, g.ix_hd, g.ix_hd, fi, s);
                         Rows lim;
                         lim.gen = 1;
                         lim.p0 = pa;
@@ -14136,21 +14216,21 @@ struct Model::Impl {
                         if (l.uses_cand && (nlast + g.cand_blk - 1) / g.cand_blk > g.cand_topk) {
                             Rows cl = lim;
                             cl.gen = 2;
-                            index_score(c.iq, iw, ks.ik[(size_t) l.dev], g.ix_heads, g.ix_hd, na, g.cand_topk * g.cand_blk,
-                                        cd, (int) cand_stride(), g.cand_blk, cl, c.scores, ss, s);
+                            index_score(ix_iq, iw, ks.ik[(size_t) l.dev], g.ix_heads, g.ix_hd, na, g.cand_topk * g.cand_blk,
+                                        cd, (int) cand_stride(), g.cand_blk, cl, ix_scores, ix_ss, s);
                             Rows tr = lim;
                             tr.gen = 3;
-                            topk(c.scores, ss, na, tr, cd, (int) cand_stride(), g.cand_blk, tk, (int) topk_stride(), s);
+                            topk(ix_scores, ix_ss, na, tr, cd, (int) cand_stride(), g.cand_blk, tk, (int) topk_stride(), s);
                         } else {
-                            index_score(c.iq, iw, ks.ik[(size_t) l.dev], g.ix_heads, g.ix_hd, na, nlast, nullptr, 0, 1,
-                                        lim, c.scores, ss, s);
+                            index_score(ix_iq, iw, ks.ik[(size_t) l.dev], g.ix_heads, g.ix_hd, na, nlast, nullptr, 0, 1,
+                                        lim, ix_scores, ix_ss, s);
                             if (l.cand_src) {
                                 Rows cr = lim;
                                 cr.kcap = g.cand_topk;
-                                cand_blocks(c.scores, ss, na, cr, g.cand_blk, c.bm, (long long) bm_stride(), cd,
+                                cand_blocks(ix_scores, ix_ss, na, cr, g.cand_blk, ix_bm, ix_bm_ss, cd,
                                             (int) cand_stride(), s);
                             }
-                            topk(c.scores, ss, na, lim, nullptr, 0, 1, tk, (int) topk_stride(), s);
+                            topk(ix_scores, ix_ss, na, lim, nullptr, 0, 1, tk, (int) topk_stride(), s);
                         }
                     }
                 }

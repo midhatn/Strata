@@ -180,6 +180,8 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
 /// Pre-allocate DS4_ATTN_SPLIT scratch on the active device for stream s before experts are placed (prevents runtime
 /// cudaMalloc deadlocks when DS4_AR_P2P=1 or CUDA Graphs are active). Returns true if disabled or allocated.
 bool init_attn_split(cudaStream_t s, int heads, size_t* bytes_out = nullptr);
+/// Pre-allocate DS4_TOPK_PAR multi-CTA exact top-k scratch (~1.28 MiB/dev) before experts are placed.
+bool init_topk_par(cudaStream_t s, size_t* bytes_out = nullptr);
 /// (DS4_MULTI_ATTN) Batched few-queries sparse attention across multiple conversations.
 bool attn_few(int T, int sel_stride, const AttnScratch* scr);
 struct AttnCkv {

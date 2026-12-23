@@ -3622,7 +3622,9 @@ template <bool GU>
 static bool try_launch(const SetArgs& a, cudaStream_t s, const int* h_bounds) {
     const int vm = mode();
     if (vm <= 0) return false;
-    if constexpr (!GU) {
+    if constexpr (GU) {
+        if (vm == 3) return false;   // DS4_IQ1S_WMMA=3: down only (keep cuBLAS fat_gate_up at FAT=32)
+    } else {
         if (vm == 2) return false;   // DS4_IQ1S_WMMA=2: gate+up only diagnostic
     }
     const int ty = GU ? a.tg : a.td;
@@ -4208,6 +4210,15 @@ void f16_to_f32(const uint16_t* src, int lds, float* dst, int ldd, int rows, int
 
 int default_fat_rows() {
     return iq_arch_tune().fat_rows_def;
+}
+bool iq1_wmma_down_active(int type) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    const int vm = iq1_wmma::mode();
+    return (vm == 1 || vm == 3) && (type == kIQ1_S || type == kIQ1_M);
+#else
+    (void) type;
+    return false;
+#endif
 }
 
 bool device_is_gb10() {

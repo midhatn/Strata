@@ -164,6 +164,8 @@ bool use_wmma_dense_gemm();
 bool use_fp32_dense_gemm();
 void f16_to_f32(const uint16_t* src, int lds, float* dst, int ldd, int rows, int cols, cudaStream_t s);
 int default_fat_rows();
+/// True when Volta BK=128 SMEM-LUT IQ1_S/IQ1_M WMMA down path is enabled (DS4_IQ1S_WMMA=1 or 3).
+bool iq1_wmma_down_active(int type);
 bool device_is_gb10();
 bool gemm_f16_f32_wmma(const uint16_t* w16, int ldw, const uint16_t* x16, int ldx,
                        float* y, int ldy, int rows, int nc, int k, float beta, cudaStream_t s);
