@@ -1321,7 +1321,7 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
         bool any_w = false;
         for (int i = 0; i < n; ++i) {
             const x3::Mat& m = *jobs[i].m;
-            if (m.fmt == kFmtGG && m.K == iq::kQ5_K && jobs[i].ncol >= 16 && m.k >= 256 && m.k % 256 == 0) {
+            if (m.fmt == kFmtGG && m.K == iq::kQ5_K && jobs[i].ncol >= iq::q5k_wmma_min_t() && m.k >= 256 && m.k % 256 == 0) {
                 any_w = true;
                 break;
             }
@@ -1338,7 +1338,7 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
                 for (int i = 0; i < n; ++i) {
                     const x3::MvJob& q = jobs[i];
                     const x3::Mat& m = *q.m;
-                    if (m.fmt == kFmtGG && m.K == iq::kQ5_K && q.ncol >= 16 && m.k >= 256 && m.k % 256 == 0 &&
+                    if (m.fmt == kFmtGG && m.K == iq::kQ5_K && q.ncol >= iq::q5k_wmma_min_t() && m.k >= 256 && m.k % 256 == 0 &&
                         m.raw != nullptr && q.xf != nullptr && q.y != nullptr) {
                         const size_t xcs = q.ncol > 1 ? q.xf_cs : (size_t) m.k;
                         const bool reuse = (q.xf == last_xf && xcs == last_cs && q.ncol == last_col && m.k == last_k);

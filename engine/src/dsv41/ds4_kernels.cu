@@ -263,7 +263,8 @@ template <bool kPack = false>
 __global__ void __launch_bounds__(kThreads) finish_rows_kernel(float* x, int len, long long stride, Finish f,
                                                                FinishRows fr) {
     const int v = (int) blockIdx.x, row = v / f.vpp;
-    finish_vec<kPack>(x + (long long) v * stride, len, f, fr.pos[row],
+    const int pos = fr.pos_ptr != nullptr ? fr.pos_ptr[row] : fr.pos[row];
+    finish_vec<kPack>(x + (long long) v * stride, len, f, pos,
                       f.dst != nullptr ? f.dst + ((long long) fr.dst[row] * f.vpp + v % f.vpp) * f.dst_stride : nullptr, v);
 }
 
@@ -2297,6 +2298,143 @@ __global__ void __launch_bounds__(1024) confidence_kernel(const float* __restric
     if (threadIdx.x == 0) out[t] = 1.0f / (1.0f + expf(-a));
 }
 
+// Batched multi-conversation Markov share: reads H[v, :] ONCE for all n conversations in [c0, c0 + nc) at step `step`.
+template <int MAX_N>
+__global__ void __launch_bounds__(kThreads) markov_share_batch_kernel(
+    float* __restrict__ logits_base, size_t row_stride, const uint16_t* __restrict__ H,
+    const uint16_t* __restrict__ erows, int c0, int nc, int T, int step, int vn, int R) {
+    extern __shared__ float er[];   // [nc][R]
+    const int tot = nc * R;
+    const uint16_t* esrc = erows + (size_t) c0 * R;
+    for (int i = threadIdx.x; i < tot; i += blockDim.x) er[i] = bf16f(esrc[i]);
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    const int v = blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
+    if (v >= vn) return;
+    const uint16_t* hr = H + (size_t) v * R;
+    float a[MAX_N];
+#pragma unroll
+    for (int s = 0; s < MAX_N; ++s) a[s] = 0.0f;
+    for (int c = lane * 8; c < R; c += 32 * 8) {
+        const uint4 q = *(const uint4*) (hr + c);
+        const __half2* hp = (const __half2*) &q;
+        float2 fv[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) fv[i] = __half22float2(hp[i]);
+        for (int s = 0; s < nc; ++s) {
+            const float* es = er + (size_t) s * R + c;
+            float acc = a[s];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) acc += fv[i].x * es[2 * i] + fv[i].y * es[2 * i + 1];
+            a[s] = acc;
+        }
+    }
+    for (int s = 0; s < nc; ++s) {
+        const float sum = warp_sum(a[s]);
+        if (lane == 0) logits_base[(size_t) ((c0 + s) * T + step) * row_stride + v] += sum;
+    }
+}
+
+__global__ void __launch_bounds__(1024) argmax_share_batch_kernel(
+    const float* __restrict__ logits_base, size_t row_stride, int n, int T, int step,
+    int vn, int v0, unsigned* slots_base, int nm, int m, unsigned seq) {
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    const int c = (int) blockIdx.x;
+    if (c >= n) return;
+    const int r = c * T + step;
+    const float* row = logits_base + (size_t) r * row_stride;
+    unsigned* slot = slots_base + ((size_t) r * nm + m) * 4;
+
+    float bv = __int_as_float(0xff800000);
+    int bi = 0x7fffffff;
+    if ((((uintptr_t) row & 15u) == 0u) && (vn >= 4)) {
+        const int vn4 = vn >> 2;
+        const float4* r4 = (const float4*) row;
+        for (int q = threadIdx.x; q < vn4; q += blockDim.x) {
+            const float4 f = r4[q];
+            const int b = q << 2;
+            if (f.x > bv) bv = f.x, bi = b;
+            if (f.y > bv) bv = f.y, bi = b + 1;
+            if (f.z > bv) bv = f.z, bi = b + 2;
+            if (f.w > bv) bv = f.w, bi = b + 3;
+        }
+        for (int i = (vn4 << 2) + (int) threadIdx.x; i < vn; i += blockDim.x) {
+            const float x = row[i];
+            if (x > bv) bv = x, bi = i;
+        }
+    } else {
+        for (int i = threadIdx.x; i < vn; i += blockDim.x) {
+            const float x = row[i];
+            if (x > bv) bv = x, bi = i;
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
+    }
+    if ((threadIdx.x & 31) == 0) sv[threadIdx.x >> 5] = bv, si[threadIdx.x >> 5] = bi;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int w = 1; w < (int) (blockDim.x >> 5); ++w)
+            if (sv[w] > bv || (sv[w] == bv && si[w] < bi)) bv = sv[w], bi = si[w];
+        slot[0] = __float_as_uint(bv);
+        slot[1] = (unsigned) (v0 + (bi == 0x7fffffff ? 0 : bi));
+        __threadfence_system();
+        *(volatile unsigned*) (slot + 2) = seq;
+    }
+}
+
+__global__ void __launch_bounds__(256) markov_pick_batch_kernel(
+    const unsigned* slots_base, int n, int T, int step, int W, int nm, unsigned seq,
+    int* toks_base, const uint16_t* E, uint16_t* erows_base, int R) {
+    __shared__ int pick;
+    const int c = (int) blockIdx.x;
+    if (c >= n) return;
+    const int r = c * T + step;
+    const unsigned* slots = slots_base + (size_t) r * nm * 4;
+    if ((int) threadIdx.x < nm)
+        while ((int) (*(volatile const unsigned*) (slots + (size_t) threadIdx.x * 4 + 2) - seq) < 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            __nanosleep(32);
+#endif
+        }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float bv = __int_as_float(0xff800000);
+        int bi = 0x7fffffff;
+        for (int m = 0; m < nm; ++m) {
+            const float v = __uint_as_float(*(volatile const unsigned*) (slots + (size_t) m * 4));
+            const int i = (int) *(volatile const unsigned*) (slots + (size_t) m * 4 + 1);
+            if (v > bv || (v == bv && i < bi)) bv = v, bi = i;
+        }
+        pick = bi;
+        toks_base[(size_t) c * W + step + 1] = bi;
+    }
+    __syncthreads();
+    uint16_t* erow = erows_base + (size_t) c * R;
+#if defined(STRATA_USE_HIP)
+    for (int i = threadIdx.x; i < R; i += blockDim.x) erow[i] = E[(size_t) pick * R + i];
+#else
+    for (int i = threadIdx.x; i < R; i += blockDim.x) erow[i] = __ldcv(E + (size_t) pick * R + i);
+#endif
+}
+
+__global__ void __launch_bounds__(1024) confidence_multi_kernel(
+    const float* __restrict__ x, const uint16_t* __restrict__ E, const int* __restrict__ toks,
+    const float* __restrict__ w, int T, int W, int dim, int R, float* __restrict__ out) {
+    const int r = (int) blockIdx.x;
+    const int c = r / T, i = r % T;
+    const float* xt = x + (size_t) r * dim;
+    const uint16_t* er = E + (size_t) toks[(size_t) c * W + i] * R;
+    float a = 0.0f;
+    for (int k = threadIdx.x; k < dim + R; k += blockDim.x) a += w[k] * (k < dim ? xt[k] : bf16f(er[k - dim]));
+    a = block_sum(a);
+    if (threadIdx.x == 0) out[r] = 1.0f / (1.0f + expf(-a));
+}
+
+
 // ---------------------------------------------------------------- engram
 // ggml's IQ4_NL: a block of 32 values is 18 bytes, an fp16 d then 16 packed nibble bytes; the low nibble of qs[j] is
 // value j and its high nibble value j + 16, each an index into this codebook (ggml-common.h's kvalues_iq4nl,
@@ -3432,11 +3570,611 @@ bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int
     return true;
 }
 
+
+// ---------------------------------------------------------------- parallel multi-CTA exact top-k (DS4_TOPK_PAR)
+// For long-context decode (N >= 16K, T <= 16) and >=131K prefill, saturates all SMs via 12-bit coarse histogram +
+// parallel filter + exact in-SMEM radix finish with lowest-index tie-break (0 stack spills, 100% bit-exact).
+#if !defined(STRATA_METAL)
+namespace topkpar {
+
+constexpr int kMaxT = 16;
+constexpr int kBins = 4096;
+constexpr int kCandCap = 8192;
+
+struct Meta {
+    uint32_t b_thr;
+    int n_above;
+    int rem;
+    int bucket_cnt;
+    unsigned gt_pos;
+    unsigned cand_pos;
+    int fallback;   // 0=normal, 1=radix fallback, 2=n<=0, 3=k>=n
+};
+
+struct Scratch {
+    unsigned* hist = nullptr;   // [kMaxT * kBins]
+    Meta* meta = nullptr;       // [kMaxT]
+    uint32_t* cand_u = nullptr; // [kMaxT * kCandCap]
+    int* cand_i = nullptr;      // [kMaxT * kCandCap]
+};
+
+static std::mutex g_mu;
+static std::map<std::pair<int, cudaStream_t>, Scratch> g_map;
+static std::atomic<bool> g_preinit{false};
+
+static bool enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("DS4_TOPK_PAR");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+__global__ void __launch_bounds__(256, 4) hist12_kernel(
+    const float* __restrict__ vals, long long stride, Rows r, int n_ctas, unsigned* __restrict__ g_hist) {
+    __shared__ unsigned sh[kBins];
+    const int tid = (int) threadIdx.x;
+    const int cta = (int) blockIdx.x;
+    const int t = (int) blockIdx.y;
+    int n, k;
+    rows_at(r, t, n, k);
+    if (n <= 0 || k <= 0 || k >= n) return;
+
+    for (int i = tid; i < kBins; i += blockDim.x) sh[i] = 0u;
+    __syncthreads();
+
+    const float* row = vals + (long long) t * stride;
+    const int chunk = (n + n_ctas - 1) / n_ctas;
+    const int lo = cta * chunk;
+    const int hi = min(n, lo + chunk);
+    if (lo < hi) {
+        const bool aligned = (((uintptr_t) row & 15u) == 0u);
+        if (aligned) {
+            const int lo4 = (lo + 3) & ~3;
+            const int hi4 = hi & ~3;
+            for (int j = lo + tid; j < min(lo4, hi); j += blockDim.x)
+                atomicAdd(&sh[ord_key(row[j]) >> 20], 1u);
+            const float4* v4 = (const float4*) row;
+            for (int q = (lo4 >> 2) + tid; q < (hi4 >> 2); q += blockDim.x) {
+                const float4 f = v4[q];
+                atomicAdd(&sh[ord_key(f.x) >> 20], 1u);
+                atomicAdd(&sh[ord_key(f.y) >> 20], 1u);
+                atomicAdd(&sh[ord_key(f.z) >> 20], 1u);
+                atomicAdd(&sh[ord_key(f.w) >> 20], 1u);
+            }
+            for (int j = max(lo, hi4) + tid; j < hi; j += blockDim.x)
+                atomicAdd(&sh[ord_key(row[j]) >> 20], 1u);
+        } else {
+            for (int j = lo + tid; j < hi; j += blockDim.x)
+                atomicAdd(&sh[ord_key(row[j]) >> 20], 1u);
+        }
+    }
+    __syncthreads();
+    unsigned* gh = g_hist + (size_t) t * kBins;
+    for (int b = tid; b < kBins; b += blockDim.x) {
+        const unsigned c = sh[b];
+        if (c != 0u) atomicAdd(&gh[b], c);
+    }
+}
+
+__global__ void __launch_bounds__(1024, 1) pivot12_kernel(
+    unsigned* __restrict__ g_hist, Rows r, Meta* __restrict__ meta) {
+    __shared__ unsigned wsum[32];
+    const int tid = (int) threadIdx.x;
+    const int t = (int) blockIdx.x;
+    const int lane = tid & 31, wid = tid >> 5;
+
+    unsigned* gh = g_hist + (size_t) t * kBins;
+    unsigned local_sum = 0u;
+    unsigned v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int rev = tid * 4 + j;
+        const int bin = (kBins - 1) - rev;
+        const unsigned c = gh[bin];
+        gh[bin] = 0u;
+        v[j] = c;
+        local_sum += c;
+    }
+    int n, k;
+    rows_at(r, t, n, k);
+    if (n <= 0 || k <= 0) {
+        if (tid == 0) meta[t] = {0u, 0, 0, 0, 0u, 0u, 2};
+        return;
+    }
+    if (k >= n) {
+        if (tid == 0) meta[t] = {0u, 0, 0, 0, 0u, 0u, 3};
+        return;
+    }
+    unsigned ws = local_sum;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const unsigned a = __shfl_up_sync(0xffffffffu, ws, o);
+        if (lane >= o) ws += a;
+    }
+    if (lane == 31) wsum[wid] = ws;
+    __syncthreads();
+    if (wid == 0) {
+        unsigned gs = wsum[lane];
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const unsigned a = __shfl_up_sync(0xffffffffu, gs, o);
+            if (lane >= o) gs += a;
+        }
+        wsum[lane] = gs;
+    }
+    __syncthreads();
+    const unsigned base = (wid > 0 ? wsum[wid - 1] : 0u) + (ws - local_sum);
+    unsigned run = base;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned prev = run;
+        run += v[j];
+        if (prev < (unsigned) k && run >= (unsigned) k) {
+            const int rev = tid * 4 + j;
+            const uint32_t b_thr = (uint32_t) ((kBins - 1) - rev);
+            Meta m;
+            m.b_thr = b_thr;
+            m.n_above = (int) prev;
+            m.rem = k - (int) prev;
+            m.bucket_cnt = (int) v[j];
+            m.gt_pos = 0u;
+            m.cand_pos = 0u;
+            m.fallback = ((int) v[j] > kCandCap) ? 1 : 0;
+            meta[t] = m;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) collect12_kernel(
+    const float* __restrict__ vals, long long stride, Rows r,
+    const int* __restrict__ cand, int cand_stride, int blk, int n_ctas,
+    Meta* __restrict__ meta, uint32_t* __restrict__ cand_u, int* __restrict__ cand_i,
+    int* __restrict__ out, int out_stride) {
+    const int tid = (int) threadIdx.x;
+    const int cta = (int) blockIdx.x;
+    const int t = (int) blockIdx.y;
+    int n, k;
+    rows_at(r, t, n, k);
+    if (n <= 0 || k <= 0) return;
+
+    Meta& mt = meta[t];
+    const int fb = mt.fallback;
+    if (fb == 1 || fb == 2) return;
+
+    int* o = out + (size_t) t * out_stride;
+    const int* cd = cand != nullptr ? cand + (size_t) t * cand_stride : nullptr;
+    const int chunk = (n + n_ctas - 1) / n_ctas;
+    const int lo = cta * chunk;
+    const int hi = min(n, lo + chunk);
+    if (lo >= hi) return;
+
+    if (fb == 3) {
+        for (int j = lo + tid; j < hi; j += blockDim.x)
+            o[j] = cd != nullptr ? cd[j / blk] * blk + j % blk : j;
+        return;
+    }
+
+    const uint32_t b_thr = mt.b_thr;
+    const float* row = vals + (long long) t * stride;
+    uint32_t* cu = cand_u + (size_t) t * kCandCap;
+    int* ci = cand_i + (size_t) t * kCandCap;
+
+    auto emit = [&](uint32_t u, int idx) {
+        const uint32_t b = u >> 20;
+        if (b > b_thr) {
+            const unsigned pos = atomicAdd(&mt.gt_pos, 1u);
+            o[pos] = cd != nullptr ? cd[idx / blk] * blk + idx % blk : idx;
+        } else if (b == b_thr) {
+            const unsigned pos = atomicAdd(&mt.cand_pos, 1u);
+            if (pos < (unsigned) kCandCap) {
+                cu[pos] = u;
+                ci[pos] = idx;
+            }
+        }
+    };
+
+    const bool aligned = (((uintptr_t) row & 15u) == 0u);
+    if (aligned) {
+        const int lo4 = (lo + 3) & ~3;
+        const int hi4 = hi & ~3;
+        for (int j = lo + tid; j < min(lo4, hi); j += blockDim.x) emit(ord_key(row[j]), j);
+        const float4* v4 = (const float4*) row;
+        for (int q = (lo4 >> 2) + tid; q < (hi4 >> 2); q += blockDim.x) {
+            const float4 f = v4[q];
+            const int base = q << 2;
+            emit(ord_key(f.x), base + 0);
+            emit(ord_key(f.y), base + 1);
+            emit(ord_key(f.z), base + 2);
+            emit(ord_key(f.w), base + 3);
+        }
+        for (int j = max(lo, hi4) + tid; j < hi; j += blockDim.x) emit(ord_key(row[j]), j);
+    } else {
+        for (int j = lo + tid; j < hi; j += blockDim.x) emit(ord_key(row[j]), j);
+    }
+}
+
+__global__ void __launch_bounds__(1024, 1) finish12_kernel(
+    const float* __restrict__ vals, long long stride, Rows r,
+    const int* __restrict__ cand, int cand_stride, int blk,
+    const Meta* __restrict__ meta, const uint32_t* __restrict__ cand_u, const int* __restrict__ cand_i,
+    int* __restrict__ out, int out_stride) {
+    __shared__ unsigned hist[256];
+    __shared__ uint32_t prefix_s, mask_s;
+    __shared__ int remaining_s, cnt_gt, cnt_eq;
+    __shared__ int wgt[32], weq[32];
+
+    const int t = (int) blockIdx.x, tid = (int) threadIdx.x;
+    const int lane = tid & 31, wid = tid >> 5, nw = blockDim.x >> 5;
+    const unsigned below = (1u << lane) - 1u;
+    int n, k;
+    rows_at(r, t, n, k);
+    if (n <= 0 || k <= 0 || k >= n) return;
+
+    const Meta mt = meta[t];
+    if (mt.fallback == 2 || mt.fallback == 3) return;
+    int* o = out + (size_t) t * out_stride;
+    const int* cd = cand != nullptr ? cand + (size_t) t * cand_stride : nullptr;
+
+    if (mt.fallback == 0) {
+        const int nc = mt.bucket_cnt;
+        const int rem0 = mt.rem;
+        if (rem0 <= 0) return;
+        const uint32_t* cu = cand_u + (size_t) t * kCandCap;
+        const int* ci = cand_i + (size_t) t * kCandCap;
+        const int out_off = mt.n_above;
+
+        if (nc == rem0) {
+            for (int i = tid; i < nc; i += blockDim.x) {
+                const int ii = ci[i];
+                o[out_off + i] = cd != nullptr ? cd[ii / blk] * blk + ii % blk : ii;
+            }
+            return;
+        }
+        if (tid == 0) {
+            prefix_s = mt.b_thr << 20;
+            mask_s = 0xfff00000u;
+            remaining_s = rem0;
+            cnt_gt = 0;
+            cnt_eq = 0;
+        }
+        __syncthreads();
+        const int shifts[3] = {16, 8, 0};
+        const uint32_t bmasks[3] = {0x0fu, 0xffu, 0xffu};
+        const int nbins[3] = {16, 256, 256};
+#pragma unroll
+        for (int p = 0; p < 3; ++p) {
+            const int sh = shifts[p];
+            const uint32_t bm = bmasks[p];
+            const int nb = nbins[p];
+            if (tid < nb) hist[tid] = 0u;
+            __syncthreads();
+            const uint32_t prefix = prefix_s, mask = mask_s;
+            for (int i = tid; i < nc; i += blockDim.x) {
+                const uint32_t u = cu[i];
+                if ((u & mask) == prefix) atomicAdd(&hist[(u >> sh) & bm], 1u);
+            }
+            __syncthreads();
+            if (tid == 0) {
+                const int rem = remaining_s;
+                int cum = 0;
+                for (int d = nb - 1; d >= 0; --d) {
+                    const int h = (int) hist[d];
+                    if (cum + h >= rem) {
+                        prefix_s = prefix | ((uint32_t) d << sh);
+                        mask_s = mask | (bm << sh);
+                        remaining_s = rem - cum;
+                        break;
+                    }
+                    cum += h;
+                }
+            }
+            __syncthreads();
+        }
+        const uint32_t thr = prefix_s;
+        const int remaining = remaining_s;
+        const int n_gt = rem0 - remaining;
+
+        for (int i0 = 0; i0 < nc; i0 += blockDim.x) {
+            const int idx = i0 + tid;
+            const uint32_t u = idx < nc ? cu[idx] : 0u;
+            const bool gt = idx < nc && u > thr;
+            const bool eq = idx < nc && u == thr;
+            const unsigned bg = __ballot_sync(0xffffffffu, gt);
+            const unsigned be = __ballot_sync(0xffffffffu, eq);
+            if (lane == 0) { wgt[wid] = __popc(bg); weq[wid] = __popc(be); }
+            __syncthreads();
+            if (wid == 0) {
+                const int g0 = lane < nw ? wgt[lane] : 0, e0 = lane < nw ? weq[lane] : 0;
+                int gs = g0, es = e0;
+                for (int oo = 1; oo < 32; oo <<= 1) {
+                    const int a = __shfl_up_sync(0xffffffffu, gs, oo), b = __shfl_up_sync(0xffffffffu, es, oo);
+                    if (lane >= oo) { gs += a; es += b; }
+                }
+                if (lane < nw) { wgt[lane] = cnt_gt + gs - g0; weq[lane] = cnt_eq + es - e0; }
+                __syncwarp();
+                if (lane == 31) { cnt_gt += gs; cnt_eq += es; }
+            }
+            __syncthreads();
+            if (gt) {
+                const int ii = ci[idx];
+                o[out_off + wgt[wid] + __popc(bg & below)] = cd != nullptr ? cd[ii / blk] * blk + ii % blk : ii;
+            }
+            __syncthreads();
+        }
+        if (remaining > 0) {
+            if (cnt_eq <= remaining) {
+                if (tid == 0) cnt_eq = 0;
+                __syncthreads();
+                for (int i0 = 0; i0 < nc; i0 += blockDim.x) {
+                    const int idx = i0 + tid;
+                    const bool eq = idx < nc && cu[idx] == thr;
+                    const unsigned be = __ballot_sync(0xffffffffu, eq);
+                    if (lane == 0) weq[wid] = __popc(be);
+                    __syncthreads();
+                    if (wid == 0) {
+                        const int e0 = lane < nw ? weq[lane] : 0;
+                        int es = e0;
+                        for (int oo = 1; oo < 32; oo <<= 1) {
+                            const int b = __shfl_up_sync(0xffffffffu, es, oo);
+                            if (lane >= oo) es += b;
+                        }
+                        if (lane < nw) weq[lane] = cnt_eq + es - e0;
+                        __syncwarp();
+                        if (lane == 31) cnt_eq += es;
+                    }
+                    __syncthreads();
+                    if (eq) {
+                        const int ii = ci[idx];
+                        o[out_off + n_gt + weq[wid] + __popc(be & below)] = cd != nullptr ? cd[ii / blk] * blk + ii % blk : ii;
+                    }
+                    __syncthreads();
+                }
+            } else {
+                if (tid == 0) { prefix_s = 0u; mask_s = 0u; remaining_s = remaining; cnt_eq = 0; }
+                __syncthreads();
+#pragma unroll
+                for (int sh = 24; sh >= 0; sh -= 8) {
+                    if (tid < 256) hist[tid] = 0u;
+                    __syncthreads();
+                    const uint32_t prefix = prefix_s, mask = mask_s;
+                    for (int i = tid; i < nc; i += blockDim.x) {
+                        if (cu[i] == thr) {
+                            const uint32_t id = (uint32_t) ci[i];
+                            if ((id & mask) == prefix) atomicAdd(&hist[(id >> sh) & 0xffu], 1u);
+                        }
+                    }
+                    __syncthreads();
+                    if (tid == 0) {
+                        const int rem = remaining_s;
+                        int cum = 0;
+                        for (int d = 0; d < 256; ++d) {
+                            const int h = (int) hist[d];
+                            if (cum + h >= rem) {
+                                prefix_s = prefix | ((uint32_t) d << sh);
+                                mask_s = mask | (0xffu << sh);
+                                remaining_s = rem - cum;
+                                break;
+                            }
+                            cum += h;
+                        }
+                    }
+                    __syncthreads();
+                }
+                const uint32_t id_thr = prefix_s;
+                for (int i0 = 0; i0 < nc; i0 += blockDim.x) {
+                    const int idx = i0 + tid;
+                    const bool keep = idx < nc && cu[idx] == thr && (uint32_t) ci[idx] <= id_thr;
+                    const unsigned be = __ballot_sync(0xffffffffu, keep);
+                    if (lane == 0) weq[wid] = __popc(be);
+                    __syncthreads();
+                    if (wid == 0) {
+                        const int e0 = lane < nw ? weq[lane] : 0;
+                        int es = e0;
+                        for (int oo = 1; oo < 32; oo <<= 1) {
+                            const int b = __shfl_up_sync(0xffffffffu, es, oo);
+                            if (lane >= oo) es += b;
+                        }
+                        if (lane < nw) weq[lane] = cnt_eq + es - e0;
+                        __syncwarp();
+                        if (lane == 31) cnt_eq += es;
+                    }
+                    __syncthreads();
+                    if (keep) {
+                        const int ii = ci[idx];
+                        o[out_off + n_gt + weq[wid] + __popc(be & below)] = cd != nullptr ? cd[ii / blk] * blk + ii % blk : ii;
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+        return;
+    }
+
+    // Exact fallback (when > kCandCap elements fall in the exact same 12-bit float bucket)
+    const float* row = vals + (long long) t * stride;
+    if (tid == 0) { prefix_s = 0u; mask_s = 0u; remaining_s = k; cnt_gt = 0; cnt_eq = 0; }
+    __syncthreads();
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (tid < 256) hist[tid] = 0u;
+        __syncthreads();
+        const uint32_t prefix = prefix_s, mask = mask_s;
+        for (int i = tid; i < n; i += blockDim.x) {
+            const uint32_t u = ord_key(row[i]);
+            if ((u & mask) == prefix) atomicAdd(&hist[(u >> shift) & 0xffu], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            const int rem = remaining_s;
+            int cum = 0;
+            for (int d = 255; d >= 0; --d) {
+                const int h = (int) hist[d];
+                if (cum + h >= rem) {
+                    prefix_s = prefix | ((uint32_t) d << shift);
+                    mask_s = mask | (0xffu << shift);
+                    remaining_s = rem - cum;
+                    break;
+                }
+                cum += h;
+            }
+        }
+        __syncthreads();
+    }
+    const uint32_t thr = prefix_s;
+    const int remaining = remaining_s;
+    const int n_gt = k - remaining;
+    for (int i0 = 0; i0 < n; i0 += blockDim.x) {
+        const int idx = i0 + tid;
+        const uint32_t u = idx < n ? ord_key(row[idx]) : 0u;
+        const bool gt = idx < n && u > thr, eq = idx < n && u == thr;
+        const unsigned bg = __ballot_sync(0xffffffffu, gt), be = __ballot_sync(0xffffffffu, eq);
+        if (lane == 0) { wgt[wid] = __popc(bg); weq[wid] = __popc(be); }
+        __syncthreads();
+        if (wid == 0) {
+            const int g0 = lane < nw ? wgt[lane] : 0, e0 = lane < nw ? weq[lane] : 0;
+            int gs = g0, es = e0;
+            for (int oo = 1; oo < 32; oo <<= 1) {
+                const int a = __shfl_up_sync(0xffffffffu, gs, oo), b = __shfl_up_sync(0xffffffffu, es, oo);
+                if (lane >= oo) { gs += a; es += b; }
+            }
+            if (lane < nw) { wgt[lane] = cnt_gt + gs - g0; weq[lane] = cnt_eq + es - e0; }
+            __syncwarp();
+            if (lane == 31) { cnt_gt += gs; cnt_eq += es; }
+        }
+        __syncthreads();
+        int slot = -1;
+        if (gt) slot = wgt[wid] + __popc(bg & below);
+        else if (eq) {
+            const int e = weq[wid] + __popc(be & below);
+            if (e < remaining) slot = n_gt + e;
+        }
+        if (slot >= 0) o[slot] = cd != nullptr ? cd[idx / blk] * blk + idx % blk : idx;
+        __syncthreads();
+    }
+}
+
+static int rows_nmax(const Rows& r, int T) {
+    if (T <= 0) return 0;
+    if (r.gen == 0) {
+        int mx = 0;
+        for (int t = 0; t < T; ++t) if (r.n[t] > mx) mx = r.n[t];
+        return mx;
+    }
+    const int nn = (int) ((r.p0 + T) / std::max(1, r.R));
+    const int cb = std::min(r.ccap, (nn + std::max(1, r.blk) - 1) / std::max(1, r.blk));
+    switch (r.gen) {
+    case 1:
+    case 2: return nn;
+    case 3: return cb * r.blk;
+    default: return (nn + std::max(1, r.blk) - 1) / std::max(1, r.blk);
+    }
+}
+
+static bool launch_strip(const Scratch& sc, const float* vals, long long stride, int T, const Rows& r,
+                         const int* cand, int cand_stride, int blk, int* out, int out_stride, int n_max, cudaStream_t s) {
+    const int n_ctas = std::min(160, std::max(1, (n_max + 4095) / 4096));
+    strata_ds4_launch(hist12_kernel, dim3((unsigned) n_ctas, (unsigned) T), 256, 0, s, vals, stride, r, n_ctas, sc.hist);
+    strata_ds4_launch(pivot12_kernel, (unsigned) T, 1024, 0, s, sc.hist, r, sc.meta);
+    strata_ds4_launch(collect12_kernel, dim3((unsigned) n_ctas, (unsigned) T), 256, 0, s, vals, stride, r, cand,
+                      cand_stride, blk, n_ctas, sc.meta, sc.cand_u, sc.cand_i, out, out_stride);
+    strata_ds4_launch(finish12_kernel, (unsigned) T, 1024, 0, s, vals, stride, r, cand, cand_stride, blk, sc.meta,
+                      sc.cand_u, sc.cand_i, out, out_stride);
+    return true;
+}
+
+static bool try_launch(const float* vals, long long stride, int T, const Rows& r,
+                       const int* cand, int cand_stride, int blk, int* out, int out_stride, cudaStream_t s) {
+    if (!enabled() || T <= 0) return false;
+    const int n_max = rows_nmax(r, T);
+    if (T <= kMaxT) {
+        if (n_max < 16384) return false;
+    } else {
+        if (n_max < 131072) return false;
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    Scratch sc{};
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        auto it = g_map.find({dev, s});
+        if (it == g_map.end() || it->second.hist == nullptr) return false;
+        sc = it->second;
+    }
+    if (T <= kMaxT) return launch_strip(sc, vals, stride, T, r, cand, cand_stride, blk, out, out_stride, n_max, s);
+    for (int t0 = 0; t0 < T; t0 += kMaxT) {
+        const int nt = std::min(kMaxT, T - t0);
+        Rows sub{};
+        if (r.gen == 0) {
+            sub.gen = 0;
+            for (int j = 0; j < nt; ++j) {
+                sub.n[j] = r.n[t0 + j];
+                sub.k[j] = r.k[t0 + j];
+            }
+        } else {
+            sub = r;
+            sub.p0 = r.p0 + t0;
+        }
+        const int sn = rows_nmax(sub, nt);
+        const float* vp = vals + (long long) t0 * stride;
+        const int* cp = cand != nullptr ? cand + (size_t) t0 * cand_stride : nullptr;
+        int* op = out + (size_t) t0 * out_stride;
+        if (sn >= 16384) launch_strip(sc, vp, stride, nt, sub, cp, cand_stride, blk, op, out_stride, sn, s);
+        else strata_ds4_launch(topk_kernel, nt, 1024, 0, s, vp, stride, sub, cp, cand_stride, blk, op, out_stride);
+    }
+    return true;
+}
+
+}  // namespace topkpar
+#endif
+
+bool init_topk_par(cudaStream_t s, size_t* bytes_out) {
+    if (bytes_out) *bytes_out = 0;
+#if defined(STRATA_METAL)
+    (void) s;
+    return true;
+#else
+    if (!topkpar::enabled()) return true;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    std::lock_guard<std::mutex> lk(topkpar::g_mu);
+    auto it = topkpar::g_map.find({dev, s});
+    if (it != topkpar::g_map.end() && it->second.hist != nullptr) {
+        topkpar::g_preinit.store(true, std::memory_order_release);
+        return true;
+    }
+    topkpar::Scratch sc{};
+    const size_t b_h = (size_t) topkpar::kMaxT * topkpar::kBins * sizeof(unsigned);
+    const size_t b_m = (size_t) topkpar::kMaxT * sizeof(topkpar::Meta);
+    const size_t b_u = (size_t) topkpar::kMaxT * topkpar::kCandCap * sizeof(uint32_t);
+    const size_t b_i = (size_t) topkpar::kMaxT * topkpar::kCandCap * sizeof(int);
+    if (cudaMalloc((void**) &sc.hist, b_h) != cudaSuccess ||
+        cudaMalloc((void**) &sc.meta, b_m) != cudaSuccess ||
+        cudaMalloc((void**) &sc.cand_u, b_u) != cudaSuccess ||
+        cudaMalloc((void**) &sc.cand_i, b_i) != cudaSuccess ||
+        cudaMemsetAsync(sc.hist, 0, b_h, s) != cudaSuccess) {
+        cudaGetLastError();
+        if (sc.hist) cudaFree(sc.hist);
+        if (sc.meta) cudaFree(sc.meta);
+        if (sc.cand_u) cudaFree(sc.cand_u);
+        if (sc.cand_i) cudaFree(sc.cand_i);
+        topkpar::g_map[{dev, s}] = topkpar::Scratch{};
+        topkpar::g_preinit.store(true, std::memory_order_release);
+        return false;
+    }
+    topkpar::g_map[{dev, s}] = sc;
+    topkpar::g_preinit.store(true, std::memory_order_release);
+    if (bytes_out) *bytes_out = b_h + b_m + b_u + b_i;
+    return true;
+#endif
+}
+
 void topk(const float* vals, long long stride, int T, const Rows& r, const int* cand, int cand_stride, int blk,
           int* out, int out_stride, cudaStream_t s) {
 #if defined(STRATA_METAL)
     // topk_kernel on the Metal dispatch; the launch below is the fallback
     if (strata::dsv41::metal_host::topk(vals, stride, T, &r, cand, cand_stride, blk, out, out_stride)) return;
+#else
+    if (topkpar::try_launch(vals, stride, T, r, cand, cand_stride, blk, out, out_stride, s)) return;
 #endif
     strata_ds4_launch(topk_kernel, T, 1024, 0, s, vals, stride, r, cand, cand_stride, blk, out, out_stride);
 }
@@ -3734,6 +4472,36 @@ void markov_pick(const unsigned* slots, int nm, unsigned seq, int* tok, const ui
                  cudaStream_t s) {
     strata_ds4_launch(markov_pick_kernel, 1, 256, 0, s, slots, nm, seq, tok, E, erow, R);
 }
+void markov_share_batch(float* logits_base, size_t row_stride, const uint16_t* H, const uint16_t* erows,
+                        int n, int T, int step, int vn, int R, cudaStream_t s) {
+    const int grid = cdiv(vn, kThreads / 32);
+    const int max_nc = std::max(1, std::min(12, (int) (49152u / std::max<size_t>(1u, (size_t) R * sizeof(float)))));
+    for (int c0 = 0; c0 < n; c0 += max_nc) {
+        const int nc = std::min(max_nc, n - c0);
+        const size_t smem = (size_t) nc * (size_t) R * sizeof(float);
+        if (nc <= 4)
+            strata_ds4_launch(markov_share_batch_kernel<4>, grid, kThreads, smem, s, logits_base, row_stride, H, erows,
+                              c0, nc, T, step, vn, R);
+        else if (nc <= 8)
+            strata_ds4_launch(markov_share_batch_kernel<8>, grid, kThreads, smem, s, logits_base, row_stride, H, erows,
+                              c0, nc, T, step, vn, R);
+        else
+            strata_ds4_launch(markov_share_batch_kernel<12>, grid, kThreads, smem, s, logits_base, row_stride, H, erows,
+                              c0, nc, T, step, vn, R);
+    }
+}
+void argmax_share_batch(const float* logits_base, size_t row_stride, int n, int T, int step, int vn, int v0,
+                        unsigned* slots_base, int nm, int m, unsigned seq, cudaStream_t s) {
+    if (n > 0)
+        strata_ds4_launch(argmax_share_batch_kernel, (unsigned) n, 1024, 0, s, logits_base, row_stride, n, T, step,
+                          vn, v0, slots_base, nm, m, seq);
+}
+void markov_pick_batch(const unsigned* slots_base, int n, int T, int step, int W, int nm, unsigned seq,
+                       int* toks_base, const uint16_t* E, uint16_t* erows_base, int R, cudaStream_t s) {
+    if (n > 0)
+        strata_ds4_launch(markov_pick_batch_kernel, (unsigned) n, 256, 0, s, slots_base, n, T, step, W, nm, seq,
+                          toks_base, E, erows_base, R);
+}
 void confidence(const float* x, const uint16_t* E, const int* tok, const float* w, int T, int dim, int R, float* out,
                 cudaStream_t s) {
 #if defined(STRATA_METAL)
@@ -3741,6 +4509,11 @@ void confidence(const float* x, const uint16_t* E, const int* tok, const float* 
     if (strata::dsv41::metal_host::confidence(x, E, tok, w, T, dim, R, out)) return;
 #endif
     strata_ds4_launch(confidence_kernel, T, 1024, 0, s, x, E, tok, w, dim, R, out);
+}
+void confidence_multi(const float* x, const uint16_t* E, const int* toks, const float* w, int n, int T, int W,
+                      int dim, int R, float* out, cudaStream_t s) {
+    if (n > 0 && T > 0)
+        strata_ds4_launch(confidence_multi_kernel, (unsigned) (n * T), 1024, 0, s, x, E, toks, w, T, W, dim, R, out);
 }
 
 void engram_dequant(const uint8_t* rows, const uint8_t* scales, int n, int hd, float* out, cudaStream_t s, int fmt,

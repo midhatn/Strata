@@ -1,4 +1,4 @@
-// engine/src/dsv41/ds4_mtp_graph_policy.hpp - Per-sequence & TP=2 CUDA graph eligibility and cache policy for DS4_MTP_GRAPH.
+// engine/src/dsv41/ds4_mtp_graph_policy.hpp - Per-sequence, multi-slot & TP=2 CUDA graph eligibility and cache policy for DS4_MTP_GRAPH.
 #pragma once
 
 #include <array>
@@ -9,6 +9,7 @@
 namespace strata::ds4 {
 
 inline constexpr int kMaxMtpGraphLayers = 8;
+inline constexpr int kMaxMultiMtpSeqs = 16;
 
 struct MtpGraphLayerInfo {
     int dev = -1;
@@ -111,13 +112,15 @@ class MtpGraphCache {
         MtpGraphKey key{};
         GraphExec exec = nullptr;
         unsigned ar_count = 0;
+        uint64_t stamp = 0;
         bool valid = false;
     };
 
-    GraphExec lookup(const MtpGraphKey& key, unsigned* ar_count_out = nullptr) const {
+    GraphExec lookup(const MtpGraphKey& key, unsigned* ar_count_out = nullptr) {
         if (key.slot < 0 || (size_t) key.slot >= slots_.size()) return nullptr;
-        const Slot& s = slots_[(size_t) key.slot];
+        Slot& s = slots_[(size_t) key.slot];
         if (s.valid && s.exec != nullptr && s.key == key) {
+            s.stamp = ++tick_;
             if (ar_count_out != nullptr) *ar_count_out = s.ar_count;
             return s.exec;
         }
@@ -125,18 +128,43 @@ class MtpGraphCache {
     }
 
     template <class DestroyFn>
-    void store(const MtpGraphKey& key, GraphExec exec, DestroyFn&& destroy, unsigned ar_count = 0) {
+    void store(const MtpGraphKey& key, GraphExec exec, DestroyFn&& destroy, unsigned ar_count = 0,
+               size_t max_live = 16) {
         if (key.slot < 0) {
             if (exec != nullptr) destroy(exec);
             return;
         }
         if ((size_t) key.slot >= slots_.size()) slots_.resize((size_t) key.slot + 1);
-        Slot& s = slots_[(size_t) key.slot];
-        if (s.exec != nullptr && s.exec != exec) destroy(s.exec);
-        s.key = key;
-        s.exec = exec;
-        s.ar_count = ar_count;
-        s.valid = (exec != nullptr);
+        Slot& dst = slots_[(size_t) key.slot];
+        const bool replacing_live = dst.valid && dst.exec != nullptr;
+        if (exec != nullptr && max_live > 0 && !replacing_live && live_count_ >= max_live) {
+            // Evict least-recently-used live slot so --parallel 128 never leaks CUDA graph memory.
+            size_t victim = slots_.size();
+            uint64_t oldest = ~uint64_t{0};
+            for (size_t i = 0; i < slots_.size(); ++i) {
+                if (i == (size_t) key.slot) continue;
+                if (slots_[i].valid && slots_[i].exec != nullptr && slots_[i].stamp < oldest) {
+                    oldest = slots_[i].stamp;
+                    victim = i;
+                }
+            }
+            if (victim < slots_.size()) {
+                destroy(slots_[victim].exec);
+                slots_[victim].exec = nullptr;
+                slots_[victim].valid = false;
+                if (live_count_ > 0) --live_count_;
+            }
+        }
+        if (dst.exec != nullptr && dst.exec != exec) {
+            destroy(dst.exec);
+        }
+        dst.key = key;
+        dst.exec = exec;
+        dst.ar_count = ar_count;
+        dst.stamp = ++tick_;
+        dst.valid = (exec != nullptr);
+        if (dst.valid && !replacing_live) ++live_count_;
+        else if (!dst.valid && replacing_live && live_count_ > 0) --live_count_;
     }
 
     template <class DestroyFn>
@@ -149,10 +177,102 @@ class MtpGraphCache {
             s.valid = false;
         }
         slots_.clear();
+        live_count_ = 0;
     }
 
   private:
     std::vector<Slot> slots_;
+    size_t live_count_ = 0;
+    uint64_t tick_ = 0;
+};
+
+// Multi-conversation batched draft_multi_() CUDA Graph key & small LRU cache (all seqs + every MTP win pointer verified).
+struct MultiMtpGraphKey {
+    int n = 0;
+    int T = 0;
+    int n_mtp = 0;
+    bool async_win = false;
+    const void* h = nullptr;
+    const void* h2 = nullptr;
+    std::array<int, kMaxMultiMtpSeqs> seqs{};
+    std::array<const void*, kMaxMultiMtpSeqs * kMaxMtpGraphLayers> wins{};
+
+    bool operator==(const MultiMtpGraphKey& o) const {
+        if (n != o.n || T != o.T || n_mtp != o.n_mtp || async_win != o.async_win || h != o.h || h2 != o.h2)
+            return false;
+        if (n < 0 || n > kMaxMultiMtpSeqs || n_mtp < 0 || n_mtp > kMaxMtpGraphLayers) return false;
+        for (int c = 0; c < n; ++c)
+            if (seqs[(size_t) c] != o.seqs[(size_t) c]) return false;
+        const int nw = n * n_mtp;
+        for (int i = 0; i < nw; ++i)
+            if (wins[(size_t) i] != o.wins[(size_t) i]) return false;
+        return true;
+    }
+};
+
+template <class GraphExec>
+class MultiMtpGraphCache {
+  public:
+    static constexpr size_t kMaxEntries = 8;
+    struct Entry {
+        MultiMtpGraphKey key{};
+        GraphExec exec = nullptr;
+        unsigned ar_count = 0;
+        uint64_t stamp = 0;
+        bool valid = false;
+    };
+
+    GraphExec lookup(const MultiMtpGraphKey& key, unsigned* ar_count_out = nullptr) {
+        for (Entry& e : entries_) {
+            if (e.valid && e.exec != nullptr && e.key == key) {
+                e.stamp = ++tick_;
+                if (ar_count_out != nullptr) *ar_count_out = e.ar_count;
+                return e.exec;
+            }
+        }
+        return nullptr;
+    }
+
+    template <class DestroyFn>
+    void store(const MultiMtpGraphKey& key, GraphExec exec, DestroyFn&& destroy, unsigned ar_count = 0) {
+        if (exec == nullptr) return;
+        size_t slot = kMaxEntries;
+        for (size_t i = 0; i < kMaxEntries; ++i) {
+            if (entries_[i].valid && entries_[i].key == key) { slot = i; break; }
+            if (!entries_[i].valid && slot == kMaxEntries) slot = i;
+        }
+        if (slot == kMaxEntries) {
+            uint64_t oldest = ~uint64_t{0};
+            for (size_t i = 0; i < kMaxEntries; ++i) {
+                if (entries_[i].stamp < oldest) {
+                    oldest = entries_[i].stamp;
+                    slot = i;
+                }
+            }
+        }
+        Entry& e = entries_[slot];
+        if (e.exec != nullptr && e.exec != exec) destroy(e.exec);
+        e.key = key;
+        e.exec = exec;
+        e.ar_count = ar_count;
+        e.stamp = ++tick_;
+        e.valid = true;
+    }
+
+    template <class DestroyFn>
+    void clear(DestroyFn&& destroy) {
+        for (Entry& e : entries_) {
+            if (e.exec != nullptr) {
+                destroy(e.exec);
+                e.exec = nullptr;
+            }
+            e.valid = false;
+        }
+    }
+
+  private:
+    std::array<Entry, kMaxEntries> entries_{};
+    uint64_t tick_ = 0;
 };
 
 }   // namespace strata::ds4
