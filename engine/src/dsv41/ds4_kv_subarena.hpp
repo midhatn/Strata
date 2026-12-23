@@ -1,0 +1,236 @@
+// Dynamic power-of-2 sub-chunk arena & split-prefix KV layout policy for shared VMM KV pools.
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace strata::ds4 {
+
+// Power-of-2 sub-chunk allocator carved on demand from 2 MiB CUDA VMM physical chunks.
+// Zero upfront VRAM: pages are allocated only when small buffers exist and returned to the
+// VMM free pool as soon as their last slot is freed.
+class SubChunkArena {
+public:
+    static constexpr int kSubClasses = 7;              // 16 KiB .. 1024 KiB (256B aligned)
+    static constexpr size_t kSubMinBytes = 16ULL << 10;
+    static constexpr int kMaxSlotsPerPage = 128;       // 2 MiB / 16 KiB = 128 slots/page
+
+    struct Page {
+        uint64_t va = 0;
+        uint64_t handle = 0;
+        int cls = -1;
+        int n_slots = 0;
+        int used_cnt = 0;
+        uint64_t used_lo = 0;   // bits 0..63
+        uint64_t used_hi = 0;   // bits 64..127
+        bool alive = false;
+    };
+
+    static constexpr size_t block_bytes(int cls) {
+        return (cls >= 0 && cls < kSubClasses) ? (kSubMinBytes << (unsigned) cls) : 0u;
+    }
+
+    static constexpr int class_for(size_t bytes, size_t gran) {
+        if (gran < kSubMinBytes * 2 || bytes == 0 || bytes > gran / 2) return -1;
+        for (int c = 0; c < kSubClasses; ++c) {
+            const size_t sz = kSubMinBytes << (unsigned) c;
+            if (sz > gran / 2) return -1;
+            if (bytes <= sz) return c;
+        }
+        return -1;
+    }
+
+    static constexpr int slots_for(int cls, size_t gran) {
+        const size_t sz = block_bytes(cls);
+        if (sz == 0 || gran < sz) return 0;
+        const size_t raw = gran / sz;
+        return raw > (size_t) kMaxSlotsPerPage ? kMaxSlotsPerPage : (int) raw;
+    }
+
+    bool try_alloc_existing(int cls, int& out_page, int& out_slot, uint64_t& out_va) {
+        const size_t bsz = block_bytes(cls);
+        if (bsz == 0) return false;
+        for (size_t pi = 0; pi < pages_.size(); ++pi) {
+            Page& p = pages_[pi];
+            if (!p.alive || p.cls != cls || p.used_cnt >= p.n_slots) continue;
+            const int slot = find_free_bit(p);
+            if (slot < 0) continue;
+            set_bit(p, slot);
+            ++p.used_cnt;
+            out_page = (int) pi;
+            out_slot = slot;
+            out_va = p.va + (uint64_t) slot * (uint64_t) bsz;
+            return true;
+        }
+        return false;
+    }
+
+    bool add_page(int cls, size_t gran, uint64_t va, uint64_t handle, int& out_page, int& out_slot, uint64_t& out_va) {
+        const int ns = slots_for(cls, gran);
+        if (ns <= 0 || va == 0) return false;
+        int pi = -1;
+        for (size_t i = 0; i < pages_.size(); ++i) {
+            if (!pages_[i].alive) {
+                pi = (int) i;
+                break;
+            }
+        }
+        if (pi < 0) {
+            pi = (int) pages_.size();
+            pages_.emplace_back();
+        }
+        Page& p = pages_[(size_t) pi];
+        p = Page{};
+        p.va = va;
+        p.handle = handle;
+        p.cls = cls;
+        p.n_slots = ns;
+        p.used_cnt = 1;
+        p.used_lo = 1ULL;
+        p.used_hi = 0ULL;
+        p.alive = true;
+        out_page = pi;
+        out_slot = 0;
+        out_va = va;
+        return true;
+    }
+
+    // Frees (page, slot). Returns true iff the page drained to 0 used slots and must be unmapped & returned to pool.
+    bool free_slot(int page, int slot, uint64_t& out_freed_va, uint64_t& out_freed_handle) {
+        out_freed_va = 0;
+        out_freed_handle = 0;
+        if (page < 0 || (size_t) page >= pages_.size()) return false;
+        Page& p = pages_[(size_t) page];
+        if (!p.alive || slot < 0 || slot >= p.n_slots) return false;
+        if (!test_bit(p, slot)) return false;
+        clear_bit(p, slot);
+        --p.used_cnt;
+        if (p.used_cnt == 0) {
+            out_freed_va = p.va;
+            out_freed_handle = p.handle;
+            p = Page{};
+            return true;
+        }
+        return false;
+    }
+
+    bool page_is_exclusive(int page) const {
+        if (page < 0 || (size_t) page >= pages_.size()) return false;
+        const Page& p = pages_[(size_t) page];
+        return p.alive && p.used_cnt == 1;
+    }
+
+    int page_cls(int page) const {
+        if (page < 0 || (size_t) page >= pages_.size()) return -1;
+        return pages_[(size_t) page].alive ? pages_[(size_t) page].cls : -1;
+    }
+
+    size_t alive_pages() const {
+        size_t n = 0;
+        for (const Page& p : pages_)
+            if (p.alive) ++n;
+        return n;
+    }
+
+    size_t total_used_slots() const {
+        size_t n = 0;
+        for (const Page& p : pages_)
+            if (p.alive) n += (size_t) p.used_cnt;
+        return n;
+    }
+
+    template <class Fn>
+    void clear_all(Fn&& on_alive_page) {
+        for (Page& p : pages_) {
+            if (p.alive) {
+                on_alive_page(p.va, p.handle);
+                p = Page{};
+            }
+        }
+        pages_.clear();
+    }
+
+private:
+    static bool test_bit(const Page& p, int slot) {
+        return slot < 64 ? (((p.used_lo >> (unsigned) slot) & 1ULL) != 0)
+                         : (((p.used_hi >> (unsigned) (slot - 64)) & 1ULL) != 0);
+    }
+    static void set_bit(Page& p, int slot) {
+        if (slot < 64) p.used_lo |= (1ULL << (unsigned) slot);
+        else p.used_hi |= (1ULL << (unsigned) (slot - 64));
+    }
+    static void clear_bit(Page& p, int slot) {
+        if (slot < 64) p.used_lo &= ~(1ULL << (unsigned) slot);
+        else p.used_hi &= ~(1ULL << (unsigned) (slot - 64));
+    }
+    static int ctz64(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+        return __builtin_ctzll(x);
+#else
+        int n = 0;
+        while ((x & 1ULL) == 0ULL) { x >>= 1; ++n; }
+        return n;
+#endif
+    }
+    static int find_free_bit(const Page& p) {
+        const int lo_lim = p.n_slots < 64 ? p.n_slots : 64;
+        const uint64_t lo_mask = lo_lim == 64 ? ~0ULL : ((1ULL << (unsigned) lo_lim) - 1ULL);
+        const uint64_t lo_free = (~p.used_lo) & lo_mask;
+        if (lo_free != 0ULL) return ctz64(lo_free);
+        if (p.n_slots > 64) {
+            const int hi_lim = p.n_slots - 64;
+            const uint64_t hi_mask = hi_lim >= 64 ? ~0ULL : ((1ULL << (unsigned) hi_lim) - 1ULL);
+            const uint64_t hi_free = (~p.used_hi) & hi_mask;
+            if (hi_free != 0ULL) return 64 + ctz64(hi_free);
+        }
+        return -1;
+    }
+
+    std::vector<Page> pages_;
+};
+
+// Row-exact split-prefix helpers (shared by host VMM manager and unit tests).
+inline int64_t split_kv_pfx_rows(int64_t pfx_pos, int ratio) {
+    return (pfx_pos > 0 && ratio > 0) ? (pfx_pos / ratio) : 0;
+}
+
+inline int64_t split_kv_sfx_rows(int64_t need_pos, int64_t pfx_pos, int ratio, int64_t cap) {
+    const int r = ratio > 0 ? ratio : 1;
+    const int64_t tot = std::min<int64_t>(cap, std::max<int64_t>(1, (need_pos + r - 1) / r + 1));
+    const int64_t pfx_r = split_kv_pfx_rows(pfx_pos, r);
+    return std::max<int64_t>(1, tot - pfx_r);
+}
+
+inline void split_kv_row_addr(int64_t row, int64_t pfx_rows, size_t rb, bool& in_pfx, size_t& byte_off) {
+    if (row < pfx_rows) {
+        in_pfx = true;
+        byte_off = (size_t) row * rb;
+    } else {
+        in_pfx = false;
+        byte_off = (size_t) (row - pfx_rows) * rb;
+    }
+}
+
+// Packs non-zero buffers tightly at 256-byte alignment into a single VMM VA region.
+// Returns the chunk-aligned VA size (out_chunks * gran); sets out_offs[i] and out_chunks.
+inline size_t pack_prefix_layout(const std::vector<size_t>& buf_bytes, size_t gran,
+                                 std::vector<size_t>& out_offs, size_t& out_chunks) {
+    out_offs.assign(buf_bytes.size(), 0u);
+    size_t cur = 0;
+    for (size_t i = 0; i < buf_bytes.size(); ++i) {
+        if (buf_bytes[i] == 0) continue;
+        cur = (cur + 255u) & ~size_t(255u);
+        out_offs[i] = cur;
+        cur += buf_bytes[i];
+    }
+    if (cur == 0 || gran == 0) {
+        out_chunks = 0;
+        return 0;
+    }
+    out_chunks = (cur + gran - 1u) / gran;
+    return out_chunks * gran;
+}
+
+}  // namespace strata::ds4
