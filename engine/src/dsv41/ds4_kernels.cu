@@ -774,12 +774,18 @@ __device__ __forceinline__ void rows_at(const Rows& r, int t, int& n, int& k) {
 // ---------------------------------------------------------------- the indexer
 // a thread a position: its key row (KF: kKvFp4p packed, or BF16) against every head's query (shared memory), relu,
 // weighted sum
+__device__ __forceinline__ const uint8_t* kv_row_ptr(const uint8_t* sfx, const uint8_t* pfx, int pfx_n, int row,
+                                                     size_t rb) {
+    return (row < pfx_n) ? (pfx + (size_t) row * rb) : (sfx + (size_t) (row - pfx_n) * rb);
+}
+
 template <int HD, int KF>
 __global__ void __launch_bounds__(kThreads) index_score_kernel(const float* __restrict__ q, const float* __restrict__ w,
                                                                const uint8_t* __restrict__ kc, int heads, int n,
                                                                const int* __restrict__ cand, int cand_stride, int blk,
                                                                Rows lim, float* __restrict__ out,
-                                                               long long out_stride) {
+                                                               long long out_stride,
+                                                               const uint8_t* __restrict__ kc_pfx, int kc_pfx_n) {
     extern __shared__ float qs[];   // heads * HD, then heads weights
     const int t = blockIdx.y;
     for (int i = threadIdx.x; i < heads * HD; i += blockDim.x) qs[i] = q[(size_t) t * heads * HD + i];
@@ -802,7 +808,7 @@ __global__ void __launch_bounds__(kThreads) index_score_kernel(const float* __re
         o[i] = -INFINITY;
         return;
     }
-    const uint8_t* kr = kc + (size_t) p * kv_row_bytes(KF, HD);
+    const uint8_t* kr = kv_row_ptr(kc, kc_pfx, kc_pfx_n, p, kv_row_bytes(KF, HD));
     float acc[32];
 #pragma unroll
     for (int h = 0; h < 32; ++h) acc[h] = 0.0f;
@@ -855,7 +861,8 @@ __global__ void __launch_bounds__(kThreads, 2) index_score_wmma_sm70_kernel(
     const float* __restrict__ q, const float* __restrict__ w,
     const uint8_t* __restrict__ kc, int heads, int T, int n,
     const int* __restrict__ cand, int cand_stride, int blk,
-    Rows lim, float* __restrict__ out, long long out_stride) {
+    Rows lim, float* __restrict__ out, long long out_stride,
+    const uint8_t* __restrict__ kc_pfx, int kc_pfx_n) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     namespace wm = nvcuda::wmma;
     constexpr int HD = 128;
@@ -947,7 +954,7 @@ __global__ void __launch_bounds__(kThreads, 2) index_score_wmma_sm70_kernel(
                 }
             }
             half* dst = u.ks + sr * LD + grp * 32;
-            const uint8_t* kr = any_ok ? (kc + (size_t) p * krb) : nullptr;
+            const uint8_t* kr = any_ok ? kv_row_ptr(kc, kc_pfx, kc_pfx_n, p, krb) : nullptr;
             if constexpr (KF == kKvFp4p) {
                 const float ks = any_ok ? ue8m0_val(kr[64 + grp]) : 0.0f;
                 float kmax = ks;
@@ -1068,6 +1075,8 @@ __global__ void __launch_bounds__(kThreads) index_score_rows_kernel(const float*
     extern __shared__ float qs[];
     const int t = blockIdx.y;
     const uint8_t* const kc = (const uint8_t*) k_rows.p[t];
+    const uint8_t* const kc_pfx = (const uint8_t*) k_rows.pfx[t];
+    const int kc_pfx_n = k_rows.pfx_n[t];
     for (int i = threadIdx.x; i < heads * HD; i += blockDim.x) qs[i] = q[(size_t) t * heads * HD + i];
     for (int i = threadIdx.x; i < heads; i += blockDim.x) qs[heads * HD + i] = w[(size_t) t * 64 + i];
     __syncthreads();
@@ -1088,7 +1097,7 @@ __global__ void __launch_bounds__(kThreads) index_score_rows_kernel(const float*
         o[i] = -INFINITY;
         return;
     }
-    const uint8_t* kr = kc + (size_t) p * kv_row_bytes(KF, HD);
+    const uint8_t* kr = kv_row_ptr(kc, kc_pfx, kc_pfx_n, p, kv_row_bytes(KF, HD));
     float acc[32];
 #pragma unroll
     for (int h = 0; h < 32; ++h) acc[h] = 0.0f;
@@ -1631,7 +1640,8 @@ __device__ __forceinline__ void unpack32(const uint8_t* rr, int part, uint4* dst
 // query, not once a head)
 __global__ void __launch_bounds__(kThreads) unpack_sel_kernel(const uint8_t* __restrict__ ckv,
                                                               const int* __restrict__ sel, int sel_stride, AttnRows ar,
-                                                              int cap, uint16_t* __restrict__ out) {
+                                                              int cap, uint16_t* __restrict__ out,
+                                                              const uint8_t* __restrict__ ckv_pfx, int ckv_pfx_n) {
     const int t = blockIdx.y, i = blockIdx.x * kStage + (int) (threadIdx.x >> 4), part = threadIdx.x & 15;
     int n_sel;
     if (ar.gen) {
@@ -1642,7 +1652,8 @@ __global__ void __launch_bounds__(kThreads) unpack_sel_kernel(const uint8_t* __r
     }
     if (i >= n_sel) return;
     const size_t r = (size_t) t * cap + i;
-    unpack32(ckv + (size_t) sel[(size_t) t * sel_stride + i] * kv_row_bytes(kKvFp4, 512), part, (uint4*) (out + r * 512 + part * 32));
+    const uint8_t* row = kv_row_ptr(ckv, ckv_pfx, ckv_pfx_n, sel[(size_t) t * sel_stride + i], kv_row_bytes(kKvFp4, 512));
+    unpack32(row, part, (uint4*) (out + r * 512 + part * 32));
 }
 
 __global__ void __launch_bounds__(kThreads) unpack_sel_rows_kernel(const AttnCkv c, const int* __restrict__ sel,
@@ -1651,8 +1662,9 @@ __global__ void __launch_bounds__(kThreads) unpack_sel_rows_kernel(const AttnCkv
     const int t = blockIdx.y, i = blockIdx.x * kStage + (int) (threadIdx.x >> 4), part = threadIdx.x & 15;
     if (i >= ar.nsel[t]) return;
     const size_t r = (size_t) t * cap + i;
-    unpack32((const uint8_t*) c.ckv[t] + (size_t) sel[(size_t) t * sel_stride + i] * kv_row_bytes(kKvFp4, 512), part,
-             (uint4*) (out + r * 512 + part * 32));
+    const uint8_t* row = kv_row_ptr((const uint8_t*) c.ckv[t], (const uint8_t*) c.pfx[t], c.pfx_n[t],
+                                    sel[(size_t) t * sel_stride + i], kv_row_bytes(kKvFp4, 512));
+    unpack32(row, part, (uint4*) (out + r * 512 + part * 32));
 }
 
 template <int G>
@@ -1661,7 +1673,8 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
                                                                       const uint8_t* __restrict__ ckv,
                                                                       const int* __restrict__ sel, int sel_stride,
                                                                       AttnRows ar, const float* __restrict__ sink,
-                                                                      int heads, float scale, float* __restrict__ out) {
+                                                                      int heads, float scale, float* __restrict__ out,
+                                                                      const uint8_t* __restrict__ ckv_pfx, int ckv_pfx_n) {
     constexpr int d = 512, W = 8 / G;   // (kThreads / 32 warps)
     const int hb = blockIdx.x * G, t = blockIdx.y;
     int n_win, n_sel, w0;
@@ -1714,7 +1727,8 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
         const int nt = min(kAttTile, total - t0);
         if (threadIdx.x < nt) {
             const int j = t0 + threadIdx.x;
-            rows[threadIdx.x] = j < n_win ? (const uint8_t*) (wbase + (size_t) j * d) : ckv + (size_t) sl[j - n_win] * crow;
+            rows[threadIdx.x] = j < n_win ? (const uint8_t*) (wbase + (size_t) j * d)
+                                          : kv_row_ptr(ckv, ckv_pfx, ckv_pfx_n, sl[j - n_win], crow);
         }
         __syncthreads();
         for (int s0 = 0; s0 < nt; s0 += kStage) {   // the dots
@@ -1809,7 +1823,8 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_wmma_kernel(const float*
                                                                     const uint8_t* __restrict__ ckv,
                                                                     const int* __restrict__ sel, int sel_stride,
                                                                     AttnRows ar, const float* __restrict__ sink,
-                                                                    int heads, float scale, float* __restrict__ out) {
+                                                                    int heads, float scale, float* __restrict__ out,
+                                                                    const uint8_t* __restrict__ ckv_pfx, int ckv_pfx_n) {
     __shared__ __align__(16) uint16_t qs[kFaHeads * kFaLd];
     __shared__ __align__(16) uint16_t ks[kFaKeys * kFaLd];
     __shared__ float sc[kFaHeads][kFaKeys];
@@ -1871,7 +1886,8 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_wmma_kernel(const float*
         const int nt = min(kFaKeys, total - t0);
         if (tid < nt) {
             const int j = t0 + tid;
-            rows[tid] = j < n_win ? (const uint8_t*) (wbase + (size_t) j * kFaD) : ckv + (size_t) sl[j - n_win] * crow;
+            rows[tid] = j < n_win ? (const uint8_t*) (wbase + (size_t) j * kFaD)
+                                  : kv_row_ptr(ckv, ckv_pfx, ckv_pfx_n, sl[j - n_win], crow);
         }
         __syncthreads();
         stage(t0, nt);
@@ -1966,7 +1982,8 @@ __global__ void __launch_bounds__(kThreads, 2) sparse_attn_wmma_sm70_kernel(
     const uint8_t* __restrict__ ckv,
     const int* __restrict__ sel, int sel_stride,
     AttnRows ar, const float* __restrict__ sink,
-    int heads, float scale, float* __restrict__ out) {
+    int heads, float scale, float* __restrict__ out,
+    const uint8_t* __restrict__ ckv_pfx, int ckv_pfx_n) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     using namespace nvcuda;
     __shared__ __align__(16) half qs[kFaHeads * kFaLd];
@@ -2048,7 +2065,8 @@ __global__ void __launch_bounds__(kThreads, 2) sparse_attn_wmma_sm70_kernel(
         const int nt = min(kFaKeys, total - t0);
         if (tid < nt) {
             const int j = t0 + tid;
-            rows[tid] = j < n_win ? (const uint8_t*) (wbase + (size_t) j * kFaD) : ckv + (size_t) sl[j - n_win] * crow;
+            rows[tid] = j < n_win ? (const uint8_t*) (wbase + (size_t) j * kFaD)
+                                  : kv_row_ptr(ckv, ckv_pfx, ckv_pfx_n, sl[j - n_win], crow);
         }
         __syncthreads();
         stage(t0, nt);
@@ -3572,7 +3590,7 @@ void compress_win(const float* kv, const float* score, float* kv_state, float* s
 
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
-                 int kfmt) {
+                 int kfmt, const void* k_pfx, int k_pfx_n) {
     if (hd != 128 || heads > 32 || (kfmt != kKvFp4p && kfmt != kKvBf16)) {
         std::fprintf(stderr, "ds4 index_score: %d heads of %d (keys %d) not covered\n", heads, hd, kfmt);
         return;
@@ -3580,10 +3598,12 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
     if (n <= 0) return;
 #if defined(STRATA_METAL)
     // index_score_kernel<128, kfmt> on the Metal dispatch; the launches below are the fallback
-    if (strata::dsv41::metal_host::index_score(q, w, (const uint8_t*) k, heads, hd, T, n, cand, cand_stride, blk, &lim,
+    if (k_pfx_n == 0 &&
+        strata::dsv41::metal_host::index_score(q, w, (const uint8_t*) k, heads, hd, T, n, cand, cand_stride, blk, &lim,
                                                out, out_stride, kfmt))
         return;
 #endif
+    const uint8_t* const kp = (const uint8_t*) k_pfx;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     if (fast_index_enabled() && heads >= 1 && heads <= 32 && hd == 128 && n >= 64) {
         static std::atomic<uint64_t> fi_checked{0}, fi_cfg{0};
@@ -3610,26 +3630,26 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
                     const dim3 wgrid(cdiv(n, 256), cdiv(T, 2));
                     if (kfmt == kKvFp4p)
                         strata_ds4_launch(index_score_wmma_sm70_kernel<kKvFp4p, 2, 4>, wgrid, kThreads, 0, s, q, w, (const uint8_t*) k,
-                                          heads, T, n, cand, cand_stride, blk, lim, out, out_stride);
+                                          heads, T, n, cand, cand_stride, blk, lim, out, out_stride, kp, k_pfx_n);
                     else
                         strata_ds4_launch(index_score_wmma_sm70_kernel<kKvBf16, 2, 4>, wgrid, kThreads, 0, s, q, w, (const uint8_t*) k,
-                                          heads, T, n, cand, cand_stride, blk, lim, out, out_stride);
+                                          heads, T, n, cand, cand_stride, blk, lim, out, out_stride, kp, k_pfx_n);
                 } else if (T >= 16 && n >= 1024) {
                     const dim3 wgrid(cdiv(n, 256), T);
                     if (kfmt == kKvFp4p)
                         strata_ds4_launch(index_score_wmma_sm70_kernel<kKvFp4p, 1, 4>, wgrid, kThreads, 0, s, q, w, (const uint8_t*) k,
-                                          heads, T, n, cand, cand_stride, blk, lim, out, out_stride);
+                                          heads, T, n, cand, cand_stride, blk, lim, out, out_stride, kp, k_pfx_n);
                     else
                         strata_ds4_launch(index_score_wmma_sm70_kernel<kKvBf16, 1, 4>, wgrid, kThreads, 0, s, q, w, (const uint8_t*) k,
-                                          heads, T, n, cand, cand_stride, blk, lim, out, out_stride);
+                                          heads, T, n, cand, cand_stride, blk, lim, out, out_stride, kp, k_pfx_n);
                 } else {
                     const dim3 wgrid(cdiv(n, 64), T);
                     if (kfmt == kKvFp4p)
                         strata_ds4_launch(index_score_wmma_sm70_kernel<kKvFp4p, 1, 1>, wgrid, kThreads, 0, s, q, w, (const uint8_t*) k,
-                                          heads, T, n, cand, cand_stride, blk, lim, out, out_stride);
+                                          heads, T, n, cand, cand_stride, blk, lim, out, out_stride, kp, k_pfx_n);
                     else
                         strata_ds4_launch(index_score_wmma_sm70_kernel<kKvBf16, 1, 1>, wgrid, kThreads, 0, s, q, w, (const uint8_t*) k,
-                                          heads, T, n, cand, cand_stride, blk, lim, out, out_stride);
+                                          heads, T, n, cand, cand_stride, blk, lim, out, out_stride, kp, k_pfx_n);
                 }
                 return;
             }
@@ -3640,10 +3660,10 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
     const dim3 grid(cdiv(n, kThreads), T);
     if (kfmt == kKvFp4p)
         strata_ds4_launch(index_score_kernel<128, kKvFp4p>, grid, kThreads, smem, s, q, w, (const uint8_t*) k, heads, n, cand,
-                                                                       cand_stride, blk, lim, out, out_stride);
+                                                                       cand_stride, blk, lim, out, out_stride, kp, k_pfx_n);
     else
         strata_ds4_launch(index_score_kernel<128, kKvBf16>, grid, kThreads, smem, s, q, w, (const uint8_t*) k, heads, n, cand,
-                                                                       cand_stride, blk, lim, out, out_stride);
+                                                                       cand_stride, blk, lim, out, out_stride, kp, k_pfx_n);
 }
 
 bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int heads, int hd, int T, int n,
@@ -4359,14 +4379,16 @@ bool init_attn_split(cudaStream_t s, int heads, size_t* bytes_out) {
 
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
-                 int ckv_fmt, int heads_per_block, const AttnScratch* scr) {
+                 int ckv_fmt, int heads_per_block, const AttnScratch* scr,
+                 const void* ckv_pfx, int ckv_pfx_n) {
     if (d != 512 || (ckv_fmt != kKvFp4 && ckv_fmt != kKvBf16)) {
         std::fprintf(stderr, "ds4 sparse_attn: head dim %d (rows %d) not covered\n", d, ckv_fmt);
         return;
     }
 #if defined(STRATA_METAL)
     // sparse_attn_packed_kernel<G> / sparse_attn_kernel<false> on the Metal dispatch; the launches below are the fallback
-    if (strata::dsv41::metal_host::sparse_attn(q, win, ckv, sel, sel_stride, &a, sink, heads, d, T, scale, out, ckv_fmt))
+    if (ckv_pfx_n == 0 &&
+        strata::dsv41::metal_host::sparse_attn(q, win, ckv, sel, sel_stride, &a, sink, heads, d, T, scale, out, ckv_fmt))
         return;
 #endif
     if (ckv_fmt == kKvBf16) {
@@ -4374,6 +4396,7 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
                                                                        sink, heads, d, scale, out);
         return;
     }
+    const uint8_t* const cp = (const uint8_t*) ckv_pfx;
     // a decode step / short verify window of packed rows: the split-KV kernel (Strata's CUDA lab, ds4_attn_split.cuh; 2.9x at
     // one query on an A4000).  The same inputs; the merge sums the chunks in another order, so the bits differ in the last
     // place (4e-7 against a double reference).  DS4_ATTN_SPLIT=1 turns it on (off by default: no measurable decode gain on the R9700 box, the decode is bound elsewhere).
@@ -4384,7 +4407,7 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
             const attnsplit::AttnSplitScratch sc = split_scratch(s, heads);
             if (sc.part != nullptr && sc.max_heads >= heads) {
                 attnsplit::sparse_attn_split<kSplitG, kSplitR>(q, win, (const uint8_t*) ckv, kv_row_bytes(kKvFp4, d), sel,
-                                                               sel_stride, a, sink, heads, T, scale, out, sc, total_max, s);
+                                                               sel_stride, a, sink, heads, T, scale, out, sc, total_max, s, cp, ckv_pfx_n);
                 return;
             }
         }
@@ -4394,11 +4417,12 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
     const bool few = heads_per_block == -1 || (heads_per_block == 0 && T <= kAttnScratchT);
     if (few && scr != nullptr && scr->rows != nullptr && T <= scr->max_t && sel_stride <= scr->cap) {
 #if defined(STRATA_METAL)
-        if (strata::dsv41::metal_host::unpack_sel(ckv, sel, sel_stride, a.gen, a.p0, a.t0, a.R, a.kcap, a.nsel,
+        if (ckv_pfx_n == 0 &&
+            strata::dsv41::metal_host::unpack_sel(ckv, sel, sel_stride, a.gen, a.p0, a.t0, a.R, a.kcap, a.nsel,
                 scr->cap, scr->rows, T, a.gen ? 1 : (T < kWin ? T : kWin), kv_row_bytes(kKvFp4, 512))) return;
 #endif
         strata_ds4_launch(unpack_sel_kernel, dim3(cdiv(sel_stride, kStage), T), kThreads, 0, s, (const uint8_t*) ckv, sel, sel_stride, a,
-                                                                               scr->cap, scr->rows);
+                                                                               scr->cap, scr->rows, cp, ckv_pfx_n);
 #if !defined(STRATA_USE_HIP)
         if (T == 1)   // (V100: the loads ahead pay for the decode's kernel at one query, not at more)
             strata_ds4_launch(sparse_attn_kernel<true, 8>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr, scr->cap, a, sink,
@@ -4414,7 +4438,7 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
 #if defined(STRATA_USE_HIP)
     if (fast_attn_enabled() && a.gen != 0 && T >= kFaKeys && heads % kFaHeads == 0) {
         strata_ds4_launch(sparse_attn_wmma_kernel, dim3(heads / kFaHeads, T), kThreads, 0, s, q, win, (const uint8_t*) ckv, sel, sel_stride,
-                                                                              a, sink, heads, scale, out);
+                                                                              a, sink, heads, scale, out, cp, ckv_pfx_n);
         return;
     }
 #elif !defined(STRATA_METAL)
@@ -4424,7 +4448,7 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
             (void) cudaFuncSetAttribute(sparse_attn_wmma_sm70_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         });
         strata_ds4_launch(sparse_attn_wmma_sm70_kernel, dim3(heads / kFaHeads, T), kThreads, 0, s, q, win, (const uint8_t*) ckv, sel, sel_stride,
-                                                                                   a, sink, heads, scale, out);
+                                                                                   a, sink, heads, scale, out, cp, ckv_pfx_n);
         return;
     }
 #endif
@@ -4436,10 +4460,10 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
     if (heads % G != 0) G = 1;
     const dim3 grid(heads / G, T);
     const uint8_t* c = (const uint8_t*) ckv;
-    if (G == 8) strata_ds4_launch(sparse_attn_packed_kernel<8>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
-    else if (G == 4) strata_ds4_launch(sparse_attn_packed_kernel<4>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
-    else if (G == 2) strata_ds4_launch(sparse_attn_packed_kernel<2>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
-    else strata_ds4_launch(sparse_attn_packed_kernel<1>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
+    if (G == 8) strata_ds4_launch(sparse_attn_packed_kernel<8>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out, cp, ckv_pfx_n);
+    else if (G == 4) strata_ds4_launch(sparse_attn_packed_kernel<4>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out, cp, ckv_pfx_n);
+    else if (G == 2) strata_ds4_launch(sparse_attn_packed_kernel<2>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out, cp, ckv_pfx_n);
+    else strata_ds4_launch(sparse_attn_packed_kernel<1>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out, cp, ckv_pfx_n);
 }
 
 bool attn_few(int T, int sel_stride, const AttnScratch* scr) {

@@ -42,7 +42,8 @@ template <int G, int R>
 __global__ void __launch_bounds__(256) attn_part(const float* __restrict__ q, const uint16_t* __restrict__ win,
                                                  const uint8_t* __restrict__ ckv, size_t ckv_row_bytes, const int* __restrict__ sel,
                                                  int sel_stride, AttnRows ar, int heads, float scale, float* __restrict__ part,
-                                                 float* __restrict__ ml, int nsplit) {
+                                                 float* __restrict__ ml, int nsplit,
+                                                 const uint8_t* __restrict__ ckv_pfx, int ckv_pfx_n) {
     constexpr int D = 512;
     __shared__ __align__(16) uint16_t rows[R][D];
     __shared__ float sc[G][R];
@@ -85,7 +86,9 @@ __global__ void __launch_bounds__(256) attn_part(const float* __restrict__ q, co
 #pragma unroll
     for (int i = 0; i < RPW; ++i)
         if (rowoff[i] >= 0) {
-            const uint8_t* r = ckv + (size_t) rowoff[i] * ckv_row_bytes;
+            const int ro = rowoff[i];
+            const uint8_t* r = (ro < ckv_pfx_n) ? (ckv_pfx + (size_t) ro * ckv_row_bytes)
+                                                : (ckv + (size_t) (ro - ckv_pfx_n) * ckv_row_bytes);
             cwv[i] = *(const uint2*) (r + lane * 8);
             sbv[i] = r[D / 2 + lane];
         }
@@ -197,9 +200,9 @@ struct AttnSplitScratch {
 template <int G, int R>
 void sparse_attn_split(const float* q, const uint16_t* win, const uint8_t* ckv, size_t ckv_row_bytes, const int* sel, int sel_stride,
                        const AttnRows& ar, const float* sink, int heads, int T, float scale, float* out, const AttnSplitScratch& sc,
-                       int total_max, cudaStream_t s) {
+                       int total_max, cudaStream_t s, const uint8_t* ckv_pfx = nullptr, int ckv_pfx_n = 0) {
     const int nsplit = (total_max + R - 1) / R;
-    strata_ds4_launch(attn_part<G, R>, dim3(heads / G, nsplit, T), 256, 0, s, q, win, ckv, ckv_row_bytes, sel, sel_stride, ar, heads, scale, sc.part, sc.ml, sc.nsplit);
+    strata_ds4_launch(attn_part<G, R>, dim3(heads / G, nsplit, T), 256, 0, s, q, win, ckv, ckv_row_bytes, sel, sel_stride, ar, heads, scale, sc.part, sc.ml, sc.nsplit, ckv_pfx, ckv_pfx_n);
     strata_ds4_launch(attn_merge, dim3(heads, T), 256, 0, s, sc.part, sc.ml, sink, heads, sc.nsplit, R, ar, out);
 }
 

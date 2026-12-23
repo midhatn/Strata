@@ -151,10 +151,12 @@ struct Rows {
 /// k rows of format kfmt (the cache's kKvFp4p, or kKvBf16).
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
-                 int kfmt = kKvFp4p);
+                 int kfmt = kKvFp4p, const void* k_pfx = nullptr, int k_pfx_n = 0);
 /// (DS4_MULTI_ATTN) Per-row key cache pointers passed by value with the launch.
 struct KeyRows {
     const void* p[kWin] = {};
+    const void* pfx[kWin] = {};
+    int pfx_n[kWin] = {};
 };
 bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int heads, int hd, int T, int n,
                       const int* cand, int cand_stride, int blk, const Rows& lim, float* out, long long out_stride,
@@ -188,7 +190,8 @@ struct AttnRows {
 };
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
-                 int ckv_fmt = kKvFp4, int heads_per_block = 0, const AttnScratch* scr = nullptr);
+                 int ckv_fmt = kKvFp4, int heads_per_block = 0, const AttnScratch* scr = nullptr,
+                 const void* ckv_pfx = nullptr, int ckv_pfx_n = 0);
 /// Pre-allocate DS4_ATTN_SPLIT scratch on the active device for stream s before experts are placed (prevents runtime
 /// cudaMalloc deadlocks when DS4_AR_P2P=1 or CUDA Graphs are active). Returns true if disabled or allocated.
 bool init_attn_split(cudaStream_t s, int heads, size_t* bytes_out = nullptr);
@@ -198,6 +201,8 @@ bool init_topk_par(cudaStream_t s, size_t* bytes_out = nullptr);
 bool attn_few(int T, int sel_stride, const AttnScratch* scr);
 struct AttnCkv {
     const void* ckv[kWin] = {};
+    const void* pfx[kWin] = {};
+    int pfx_n[kWin] = {};
 };
 bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, const int* sel, int sel_stride,
                       const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out,
