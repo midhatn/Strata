@@ -232,6 +232,17 @@ public:
                           float temp, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter,
                           std::string& err);
     bool pipe_feed_complete(int slot, int* out_token, std::string& err);
+    /// Multi-conversation packed pipelined prompt-suffix prefill (DS4_BATCH_SUFFIX=1 / DS4_FEED_MULTI_FAST=1):
+    /// packs n_segs distinct conversations' prompt segments (sum(lens) <= verify_max()) into one pipeline slot,
+    /// sampling finished segments asynchronously on the head stream.
+    bool pipe_feed_multi_submit(int slot, const int* seqs, const int* const* tokens, const int* lens,
+                                const bool* want_sample, int n_segs,
+                                const float* temps, const float* top_ps, const int* top_ks, const float* min_ps,
+                                const uint64_t* seeds, const uint64_t* counters, std::string& err);
+    bool pipe_feed_multi_complete(int slot, int* out_tokens, int n_samp, std::string& err);
+    /// Periodic recent-slot / expert-cache tick hook for pipelined decode loops (non-blocking via kTabIn=4).
+    bool pipe_tick_due() const;
+    void pipe_tick();
     int sample_multi(int row, float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter);
     /// The drafter beside --parallel (Project Maya #611): n conversations' verify windows through the model together -
     /// window i is conversation seqs[i]'s token y and its drafts (each conversation's own draft(), bound to it),
@@ -260,6 +271,14 @@ public:
     };
     /// Batched 1-sync verdict + batched rollback + single-pass drafter seeding for all n open verify windows.
     bool verify_multi_batch(const VerifySpec* specs, int n, int* accepted, int* next, std::string& err);
+    /// Zero-extra-logits-VRAM multi-slot speculative decode pipeline (DS4_PIPE_SPEC=1 / MAYA_DS4_PIPE_SPEC=1).
+    bool pipe_spec_ready() const;
+    int pipe_spec_slots() const;
+    bool pipe_spec_draft(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& drafts,
+                         std::vector<std::vector<float>>& conf, std::string& err);
+    bool pipe_spec_submit(int slot, const int* seqs, const int* const* toks, const int* lens, int n,
+                          const VerifySpec* specs, std::string& err);
+    bool pipe_spec_complete(int slot, int* accepted, int* next, std::string& err);
     /// Clear any cached drafter proposal distribution (e.g. before verifying prompt-lookup drafts at temperature > 0).
     void clear_draft_q();
     int verify_max() const;   // the rows a window or a multi step takes at most

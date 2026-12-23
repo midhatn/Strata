@@ -18,6 +18,9 @@
 #include "ds4_ring_link.hpp"
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_model.hpp"
+#include "ds4_lane_wave.hpp"
+#include "ds4_lane_quant.hpp"
+#include "ds4_table_input.hpp"
 #include "ds4_pick_rule.hpp"
 #include "ds4_experts_rule.hpp"
 #include "ds4_engram_io.hpp"
@@ -1954,6 +1957,57 @@ struct Model::Impl {
     // the page cache while the first tokens decode; stopped by the next prompt
     std::thread warm_th;
     std::atomic<bool> warm_stop{false};
+    // ---- Track S9b fields (kTabIn=4 async tick_flush, pipe_tick, zero-extra-logits-VRAM DS4_PIPE_SPEC)
+    static const char* s9b_env(const char* name) {
+        if (const char* v = std::getenv(name)) return v;
+        std::string alt = std::string("MAYA_") + name;
+        return std::getenv(alt.c_str());
+    }
+    static constexpr int kTabIn = 4;
+    std::vector<cudaEvent_t> tab_ev;            // [devs.size() * kTabIn]: per-slot tab_set completion events
+    std::vector<int> tab_next;                  // [devs.size()]: ring cursor for take_table_input()
+    int pipe_tick_ctr = 0;
+    int pipe_tick_toks = 0;
+    static constexpr int kSpecPipeMax = 4;
+    static constexpr int kSpecSnapMax = 8;
+    struct SpecPipeRun {
+        int seq = 0, r0 = 0, n = 0;
+        int64_t p0 = 0;
+        float temperature = 0.0f;
+        std::vector<int> drafts;
+    };
+    struct SpecPipeSlot {
+        float* h_taps = nullptr;
+        float* h_seed_taps = nullptr;
+        cudaEvent_t ev_seed = nullptr;
+        std::vector<uint8_t*> ring_bak;
+        std::vector<float*> c_snap;
+        std::vector<float*> c_rows;
+        int* h_verdict = nullptr;
+        int* h_bonus = nullptr;
+        strata::dsv41k::SpecList* h_specq = nullptr;
+        int* h_drafts = nullptr;
+        std::vector<SpecPipeRun> runs;
+        bool nospec = false;
+        bool all_greedy = false;
+        bool live = false;
+    };
+    struct SpipeHead {
+        cudaStream_t st_draft = nullptr;
+        float* draft_x = nullptr;
+        float* draft_ao = nullptr;
+        float* draft_logits = nullptr;
+        int draft_ld = 0;
+    };
+    static constexpr int kSpecDraftRows = 32;
+    SpecPipeSlot spipe[kSpecPipeMax];
+    std::vector<SpipeHead> spipe_hd;   // concurrent head_group st_draft streams + buffers (0 B on non-head GPUs)
+    float* spipe_draft_bounce = nullptr;    // pinned [kWin * dim]: avoids racing dl.bounce with forward_par_wp
+    cudaEvent_t spipe_ev_draft_x = nullptr; // on d_dev: avoids racing dl.ev_out with forward_par_wp
+    int spipe_n = 2;
+    bool spipe_made = false;
+    bool spipe_failed = false;
+    uint16_t* h_emb_draft = nullptr;
     int64_t decay_tokens = 0;
     bool check_swaps = std::getenv("DS4_CHECK_SWAPS") != nullptr;
     std::vector<float> host_logits;
@@ -2873,6 +2927,27 @@ struct Model::Impl {
         for (std::thread& t : cache_ths)
             if (t.joinable()) t.join();
         if (ram_th.joinable()) ram_th.join();
+        for (size_t di = 0; di < devs.size() && !tab_ev.empty(); ++di) {
+            if (cudaSetDevice(devs[di].id) != cudaSuccess) continue;
+            for (int k = 0; k < kTabIn; ++k) {
+                const size_t idx = di * (size_t) kTabIn + (size_t) k;
+                if (idx < tab_ev.size() && tab_ev[idx] != nullptr) (void) cudaEventDestroy(tab_ev[idx]);
+            }
+        }
+        if (spipe_made && d_dev >= 0 && (size_t) d_dev < devs.size() && cudaSetDevice(devs[(size_t) d_dev].id) == cudaSuccess) {
+            if (spipe_ev_draft_x != nullptr) (void) cudaEventDestroy(spipe_ev_draft_x);
+            for (int s = 1; s < spipe_n; ++s)
+                if (spipe[s].ev_seed != nullptr) (void) cudaEventDestroy(spipe[s].ev_seed);
+        }
+        if (!spipe_hd.empty() && head_dev >= 0 && (size_t) head_dev < devs.size()) {
+            const std::vector<int>& hg = groups[(size_t) devs[(size_t) head_dev].grp].mem;
+            for (size_t m = 0; m < spipe_hd.size() && m < hg.size(); ++m) {
+                if (spipe_hd[m].st_draft != nullptr && cudaSetDevice(devs[(size_t) hg[m]].id) == cudaSuccess) {
+                    (void) cudaStreamSynchronize(spipe_hd[m].st_draft);
+                    (void) cudaStreamDestroy(spipe_hd[m].st_draft);
+                }
+            }
+        }
         kv_pool_free();
         for (size_t i = 0; i < ram_chunks.size(); ++i) {
             if (ram_pinned || (i < zc_chunk.size() && zc_chunk[i] == 1)) (void) cudaHostUnregister(ram_chunks[i]);
@@ -12885,9 +12960,19 @@ struct Model::Impl {
             std::fflush(stderr);
             std::abort();
         }
-        // Finer 32-row blocks for 16-row Q1_0 LUT kernels eliminate tail load imbalance across cores on 1-4 missed experts.
-        const int RB_G = (fm.tg == gg::kTypeQ1_0) ? 32 : 64;
-        const int RB_D = (fm.td == gg::kTypeQ1_0) ? 32 : 64;
+        static const long lane_jobs = [] {
+            const char* v = s9b_env("DS4_LANE_JOBS");
+            return v != nullptr ? std::max(0L, std::strtol(v, nullptr, 10)) : 0L;
+        }();
+        static const bool lane_wave = lane_wave_enabled(s9b_env("DS4_LANE_WAVE"));
+        const int pool_n = pools.empty() ? 1 : pools[0]->size();
+        // Finer 32-row blocks for 16-row Q1_0 LUT kernels; DS4_LANE_JOBS / DS4_LANE_WAVE adapt row blocks for IQ1_M/IQ2_XXS.
+        const int RB_G = (fm.tg == gg::kTypeQ1_0)
+                             ? 32
+                             : lane_row_block(FFh, ne, pool_n, lane_jobs, 8, lane_wave, 4, 96);
+        const int RB_D = (fm.td == gg::kTypeQ1_0)
+                             ? 32
+                             : lane_row_block(Eh, ne, pool_n, lane_jobs, 8, lane_wave, 8, 96);
         const int GB = (FFh + RB_G - 1) / RB_G, DB = (Eh + RB_D - 1) / RB_D;
         static double t_pre = 0, t_q1 = 0, t_r1 = 0, t_q2 = 0, t_r2 = 0; static long n_calls = 0; static bool reg = false;
         if (ds4_dbg("DS4_CPU_LOG") && !reg) { reg = true; std::atexit([] { std::fprintf(stderr, "cpu_experts_iq phases (ms over %ld calls): prefetch %.1f, quant1 %.1f, gate_up %.1f, quant2 %.1f, down %.1f\n", n_calls, t_pre, t_q1, t_r1, t_q2, t_r2); }); }
@@ -12950,84 +13035,211 @@ struct Model::Impl {
         auto x_lut = [&](const Ent& en, int i) -> uint8_t* {
             return lut_base + (size_t) x_slot_idx(en, i) * lut_stride;
         };
-        {
-            bool done[kWin] = {};
-            for (const Ent& en : ents)
-                for (int i = 0; i < en.n; ++i) {
-                    const int t = en.tok[i];
-                    if (t < kWin && done[t]) continue;
-                    if (t < kWin) done[t] = true;
-                    uint8_t* dst = x_act(en, i);
-                    gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, dst);
-                    if (gu_q10) gg::q10_prepare_act_lut(dst, E, x_lut(en, i));
-                }
-        }
-        double tq1 = now_ms(); if (cpulog) t_q1 += tq1 - tp1;
-        std::function<void(int)> f[4];
-        for (int X = 0; X < NH; ++X)
-            f[X] = [&, X](int j) {
-                const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / GB] : j / GB)];
-                const int r0 = X * FFh + (j % GB) * RB_G, r1 = std::min(X * FFh + FFh, r0 + RB_G);
-                const void* ap[kEntMax];
-                float* hp[kEntMax];
-                for (int i = 0; i < en.n; ++i) {
-                    ap[i] = gu_q10 ? (const void*) x_lut(en, i) : (const void*) x_act(en, i);
-                    hp[i] = c_xhd.data() + (size_t) (en.slot0 + i) * FF + (size_t) X * FFh;
-                }
-                if (gu_q10) {
-                    gg::q10_gate_up_lut(mx_part_ptr(l, en.e, 0, X), mx_part_ptr(l, en.e, 1, X), fm.gu_row, E,
-                                        ap, en.n, hp, r0 - X * FFh, r1 - X * FFh, lim);
-                } else {
-                    gg::iq_cpu_gate_up(fm, mx_part_ptr(l, en.e, 0, X), mx_part_ptr(l, en.e, 1, X), ap, en.n, hp,
-                                       r0 - X * FFh, r1 - X * FFh, lim);
-                }
-            };
-        run_nodes(ne * GB, f);
-        double tr1 = now_ms(); if (cpulog) t_r1 += tr1 - tq1;
-        {
-            int n_hq = 0;
-            int hq_slots[kSlots];
-            for (const Ent& en : ents)
-                for (int i = 0; i < en.n; ++i) hq_slots[n_hq++] = en.slot0 + i;
-            if (n_hq >= 2 && dn_q10 && !pools.empty()) {
-                // Run once on pool 0 only (avoids duplicate writes and cross-socket cache-line ping-pong when NH > 1).
-                auto fq0 = [&](int j) {
-                    const int sl = hq_slots[j];
-                    uint8_t* hdst = aq + (size_t) (kWin + sl) * E * 4;
-                    gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) sl * FF, FF, hdst);
-                    gg::q10_prepare_act_lut(hdst, FF, lut_base + (size_t) (kWin + sl) * lut_stride);
-                };
-                pools[0]->run(n_hq, fq0);
-            } else {
-                for (int j = 0; j < n_hq; ++j) {
-                    const int sl = hq_slots[j];
-                    uint8_t* hdst = aq + (size_t) (kWin + sl) * E * 4;
-                    gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) sl * FF, FF, hdst);
-                    if (dn_q10) gg::q10_prepare_act_lut(hdst, FF, lut_base + (size_t) (kWin + sl) * lut_stride);
+        static const bool cpu_flow_on = [] {
+            const char* v = s9b_env("DS4_CPU_FLOW");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        static const bool lane_xq_on = [] {
+            const char* v = s9b_env("DS4_LANE_XQ");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        static const bool lane_par_q_on = [] {
+            const char* v = s9b_env("DS4_LANE_PAR_QUANT");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        static const bool lane_lpt_on = [] {
+            const char* v = s9b_env("DS4_LANE_LPT");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        double tq1 = tp1, tr1 = tp1, tq2 = tp1;
+        // Zero-barrier ticket-driven CPU flow (DS4_CPU_FLOW=1 + DS4_LANE_XQ=1 + DS4_LANE_LPT=1) for IQ1_M/IQ1_S/IQ2_XXS.
+        // Preserves Q1_0 LUT path untouched.
+        if (!gu_q10 && !dn_q10 && cpu_flow_on && ne > 0 && ne <= kSlots && !pools.empty()) {
+            auto x_act_of = [&](int t) -> uint8_t* { return aq + (size_t) t * E * 4; };
+            int xq_tok[kWin];
+            int nq = 0;
+            {
+                bool seen[kWin] = {};
+                for (const Ent& en : ents)
+                    for (int i = 0; i < en.n; ++i) {
+                        const int t = en.tok[i];
+                        if (t < kWin) {
+                            if (!seen[t]) { seen[t] = true; xq_tok[nq++] = t; }
+                        } else {
+                            gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, x_act(en, i));
+                        }
+                    }
+            }
+            const bool xq_tickets = lane_xq_on && nq > 0;
+            const auto qmode = choose_lane_x_quant(lane_par_q_on, xq_tickets, 1, nq);
+            alignas(64) std::atomic<int> xq_flag[kWin];
+            for (int t = 0; t < kWin; ++t) xq_flag[t].store(0, std::memory_order_relaxed);
+            if (qmode == LaneXQuantMode::kParallel && nq > 1) {
+                pools[0]->run(nq, [&](int q) {
+                    const int t = xq_tok[q];
+                    gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, x_act_of(t));
+                });
+            } else if (qmode == LaneXQuantMode::kSerial || (qmode == LaneXQuantMode::kParallel && nq == 1)) {
+                for (int q = 0; q < nq; ++q) {
+                    const int t = xq_tok[q];
+                    gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, x_act_of(t));
                 }
             }
-        }
-        double tq2 = now_ms(); if (cpulog) t_q2 += tq2 - tr1;
-        for (int X = 0; X < NH; ++X)
-            f[X] = [&, X](int j) {
-                const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / DB] : j / DB)];
-                const int r0 = X * Eh + (j % DB) * RB_D, r1 = std::min(X * Eh + Eh, r0 + RB_D);
-                const void* hp[kEntMax];
-                float* yp[kEntMax];
-                for (int i = 0; i < en.n; ++i) {
-                    const int sl = en.slot0 + i;
-                    hp[i] = dn_q10 ? (const void*) (lut_base + (size_t) (kWin + sl) * lut_stride)
-                                   : (const void*) (aq + (size_t) (kWin + sl) * E * 4);
-                    yp[i] = c_yd.data() + (size_t) sl * E + (size_t) X * Eh;
-                }
-                if (dn_q10) {
-                    gg::q10_rows_lut(mx_part_ptr(l, en.e, 2, X), fm.d_row, FF, hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
-                } else {
-                    gg::iq_cpu_down(fm, mx_part_ptr(l, en.e, 2, X), hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
-                }
+            tq1 = now_ms(); if (cpulog) t_q1 += tq1 - tp1;
+            int lpt[kSlots];
+            if (ord == nullptr && ne > 1 && lane_lpt_on) {
+                for (int j = 0; j < ne; ++j) lpt[j] = j;
+                std::stable_sort(lpt, lpt + ne, [&](int a, int b) { return ents[(size_t) a].n > ents[(size_t) b].n; });
+                ord = lpt;
+            }
+            struct alignas(64) FlowCnt {
+                std::atomic<int> gu{0};
+                std::atomic<int> q{0};
             };
-        run_nodes(ne * DB, f);
-        if (cpulog) t_r2 += now_ms() - tq2;
+            alignas(64) FlowCnt fc[kSlots];
+            auto flow_until = [](const std::atomic<int>& a, int want) {
+                while (a.load(std::memory_order_acquire) < want) cpu_relax();
+            };
+            const int xq_n = (qmode == LaneXQuantMode::kFlowTickets) ? nq : 0;
+            const int J0 = ne * GB, J2 = ne * DB;
+            std::function<void(int)> f[4];
+            for (int X = 0; X < NH; ++X)
+                f[X] = [&, X](int j) {
+                    if (j < xq_n) {
+                        if (j % NH == X) {
+                            const int t = xq_tok[j];
+                            gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, x_act_of(t));
+                            xq_flag[t].store(1, std::memory_order_release);
+                        }
+                        return;
+                    }
+                    j -= xq_n;
+                    if (j < J0) {
+                        const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / GB] : j / GB)];
+                        if (xq_n > 0)
+                            for (int i = 0; i < en.n; ++i)
+                                if (en.tok[i] < kWin) flow_until(xq_flag[en.tok[i]], 1);
+                        const int r0 = X * FFh + (j % GB) * RB_G, r1 = std::min(X * FFh + FFh, r0 + RB_G);
+                        const void* ap[kEntMax];
+                        float* hp[kEntMax];
+                        for (int i = 0; i < en.n; ++i) {
+                            ap[i] = x_act(en, i);
+                            hp[i] = c_xhd.data() + (size_t) (en.slot0 + i) * FF + (size_t) X * FFh;
+                        }
+                        gg::iq_cpu_gate_up(fm, mx_part_ptr(l, en.e, 0, X), mx_part_ptr(l, en.e, 1, X), ap, en.n, hp,
+                                           r0 - X * FFh, r1 - X * FFh, lim);
+                        fc[j / GB].gu.fetch_add(1, std::memory_order_release);
+                        return;
+                    }
+                    j -= J0;
+                    if (j < ne) {
+                        if (j % NH == X) {
+                            flow_until(fc[j].gu, NH * GB);
+                            const Ent& en = ents[(size_t) (ord != nullptr ? ord[j] : j)];
+                            for (int i = 0; i < en.n; ++i) {
+                                const int sl = en.slot0 + i;
+                                gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) sl * FF, FF,
+                                                 aq + (size_t) (kWin + sl) * E * 4);
+                            }
+                            fc[j].q.store(1, std::memory_order_release);
+                        }
+                        return;
+                    }
+                    j -= ne;
+                    flow_until(fc[j / DB].q, 1);
+                    const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / DB] : j / DB)];
+                    const int r0 = X * Eh + (j % DB) * RB_D, r1 = std::min(X * Eh + Eh, r0 + RB_D);
+                    const void* hp[kEntMax];
+                    float* yp[kEntMax];
+                    for (int i = 0; i < en.n; ++i) {
+                        const int sl = en.slot0 + i;
+                        hp[i] = aq + (size_t) (kWin + sl) * E * 4;
+                        yp[i] = c_yd.data() + (size_t) sl * E + (size_t) X * Eh;
+                    }
+                    gg::iq_cpu_down(fm, mx_part_ptr(l, en.e, 2, X), hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
+                };
+            run_nodes(xq_n + J0 + ne + J2, f);
+            tr1 = tq2 = now_ms();
+            if (cpulog) t_r2 += tr1 - tq1;
+        } else {
+            {
+                bool done[kWin] = {};
+                for (const Ent& en : ents)
+                    for (int i = 0; i < en.n; ++i) {
+                        const int t = en.tok[i];
+                        if (t < kWin && done[t]) continue;
+                        if (t < kWin) done[t] = true;
+                        uint8_t* dst = x_act(en, i);
+                        gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, dst);
+                        if (gu_q10) gg::q10_prepare_act_lut(dst, E, x_lut(en, i));
+                    }
+            }
+            tq1 = now_ms(); if (cpulog) t_q1 += tq1 - tp1;
+            std::function<void(int)> f[4];
+            for (int X = 0; X < NH; ++X)
+                f[X] = [&, X](int j) {
+                    const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / GB] : j / GB)];
+                    const int r0 = X * FFh + (j % GB) * RB_G, r1 = std::min(X * FFh + FFh, r0 + RB_G);
+                    const void* ap[kEntMax];
+                    float* hp[kEntMax];
+                    for (int i = 0; i < en.n; ++i) {
+                        ap[i] = gu_q10 ? (const void*) x_lut(en, i) : (const void*) x_act(en, i);
+                        hp[i] = c_xhd.data() + (size_t) (en.slot0 + i) * FF + (size_t) X * FFh;
+                    }
+                    if (gu_q10) {
+                        gg::q10_gate_up_lut(mx_part_ptr(l, en.e, 0, X), mx_part_ptr(l, en.e, 1, X), fm.gu_row, E,
+                                            ap, en.n, hp, r0 - X * FFh, r1 - X * FFh, lim);
+                    } else {
+                        gg::iq_cpu_gate_up(fm, mx_part_ptr(l, en.e, 0, X), mx_part_ptr(l, en.e, 1, X), ap, en.n, hp,
+                                           r0 - X * FFh, r1 - X * FFh, lim);
+                    }
+                };
+            run_nodes(ne * GB, f);
+            tr1 = now_ms(); if (cpulog) t_r1 += tr1 - tq1;
+            {
+                int n_hq = 0;
+                int hq_slots[kSlots];
+                for (const Ent& en : ents)
+                    for (int i = 0; i < en.n; ++i) hq_slots[n_hq++] = en.slot0 + i;
+                if (n_hq >= 2 && !pools.empty()) {
+                    auto fq0 = [&](int j) {
+                        const int sl = hq_slots[j];
+                        uint8_t* hdst = aq + (size_t) (kWin + sl) * E * 4;
+                        gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) sl * FF, FF, hdst);
+                        if (dn_q10) gg::q10_prepare_act_lut(hdst, FF, lut_base + (size_t) (kWin + sl) * lut_stride);
+                    };
+                    pools[0]->run(n_hq, fq0);
+                } else {
+                    for (int j = 0; j < n_hq; ++j) {
+                        const int sl = hq_slots[j];
+                        uint8_t* hdst = aq + (size_t) (kWin + sl) * E * 4;
+                        gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) sl * FF, FF, hdst);
+                        if (dn_q10) gg::q10_prepare_act_lut(hdst, FF, lut_base + (size_t) (kWin + sl) * lut_stride);
+                    }
+                }
+            }
+            tq2 = now_ms(); if (cpulog) t_q2 += tq2 - tr1;
+            for (int X = 0; X < NH; ++X)
+                f[X] = [&, X](int j) {
+                    const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / DB] : j / DB)];
+                    const int r0 = X * Eh + (j % DB) * RB_D, r1 = std::min(X * Eh + Eh, r0 + RB_D);
+                    const void* hp[kEntMax];
+                    float* yp[kEntMax];
+                    for (int i = 0; i < en.n; ++i) {
+                        const int sl = en.slot0 + i;
+                        hp[i] = dn_q10 ? (const void*) (lut_base + (size_t) (kWin + sl) * lut_stride)
+                                       : (const void*) (aq + (size_t) (kWin + sl) * E * 4);
+                        yp[i] = c_yd.data() + (size_t) sl * E + (size_t) X * Eh;
+                    }
+                    if (dn_q10) {
+                        gg::q10_rows_lut(mx_part_ptr(l, en.e, 2, X), fm.d_row, FF, hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
+                    } else {
+                        gg::iq_cpu_down(fm, mx_part_ptr(l, en.e, 2, X), hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
+                    }
+                };
+            run_nodes(ne * DB, f);
+            if (cpulog) t_r2 += now_ms() - tq2;
+        }
         {   // DS4_PROF: where the CPU lane's time goes (act prep + prefetch, gate/up, h quant, down), summed
             static const bool on = std::getenv("DS4_PROF") != nullptr;
             if (on) {
@@ -13583,11 +13795,20 @@ struct Model::Impl {
         if (!rc_upd.empty()) return true;
         std::string e0;
         rc_go.assign(devs.size(), nullptr);
+        tab_ev.assign(devs.size() * (size_t) kTabIn, nullptr);
+        tab_next.assign(devs.size(), 0);
         rc_upd.assign(devs.size(), nullptr);
         for (size_t di = 0; di < devs.size(); ++di) {
             cudaSetDevice(devs[di].id);
             cudaEventCreateWithFlags(&rc_go[di], cudaEventDisableTiming);
-            if (!hmap(rc_upd[di], (size_t) 2 * kRcUpd, e0)) {
+            for (int k = 0; k < kTabIn; ++k) {
+                if (cudaEventCreateWithFlags(&tab_ev[di * (size_t) kTabIn + (size_t) k], cudaEventDisableTiming) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    rc_upd.clear();
+                    return false;
+                }
+            }
+            if (!hmap(rc_upd[di], (size_t) kTabIn * 2 * kRcUpd, e0)) {
                 rc_upd.clear();
                 return false;
             }
@@ -13600,33 +13821,82 @@ struct Model::Impl {
         for (auto& u : tick_upd) u.clear();
         tick_jobs.clear();
     }
-    // (stream order: one launch a device, before the next window; then rc_go there, the fills after it - a copy of
-    // each entry on its own was ~10 us of the host's)
+    // Non-blocking kTabIn=4 ring-buffered tick_flush (DS4_HEAD_TAB_ASYNC=1): avoids per-tick cudaStreamSynchronize
+    // across all GPUs so recent-slot LFU updates never stall the 4-stage pipeline.
     void tick_flush() {
         const std::vector<RcJob>& jobs = tick_jobs;
         bool any = !jobs.empty();
         for (const auto& u : tick_upd) any = any || !u.empty();
         if (!any || !tab_bufs()) return;
-        for (size_t di = 0; di < devs.size(); ++di) {
+        std::vector<char> has_job(devs.size(), 0);
+        for (const RcJob& j : jobs) {
+            const Layer& l = L[(size_t) j.layer];
+            for (int m = 0; m < l.nm; ++m) has_job[(size_t) member(l, m).dev] = 1;
+        }
+        static const bool head_async = [] {
+            const char* e = s9b_env("DS4_HEAD_TAB_ASYNC");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        auto flush_dev = [&](size_t di) {
             const std::vector<unsigned long long>& u = tick_upd[di];
-            if (u.empty() && jobs.empty()) continue;
             cudaSetDevice(devs[di].id);
-            const int n = (int) std::min<size_t>(u.size() / 2, (size_t) kRcUpd);
-            if (n > 0) {
-                // tab_set reads this host-mapped input only when it eventually executes. Before every overwrite,
-                // finish all earlier work on this stream (in particular back-to-back cache_drain / rc_drain flushes).
-                // Ordinary forward ticks already synchronized this stream, so their added wait is normally a no-op.
-                // (Project Maya 32f3c8c, handmade0octopus)
-                const cudaError_t update_sync = cudaStreamSynchronize(devs[di].st);
-                if (update_sync != cudaSuccess) {
-                    std::fprintf(stderr, "ds4: table-input predecessor sync: %s - the expert tables are unknown\n",
-                                 cudaGetErrorString(update_sync));
+            for (size_t done = 0; done < u.size() / 2; done += (size_t) kRcUpd) {
+                const int n = (int) std::min<size_t>(u.size() / 2 - done, (size_t) kRcUpd);
+                if (n <= 0) continue;
+                if ((int) di == head_dev && !head_async) {
+                    const cudaError_t update_sync = cudaStreamSynchronize(devs[di].st);
+                    if (update_sync != cudaSuccess) {
+                        std::fprintf(stderr, "ds4: table-input predecessor sync: %s - the expert tables are unknown\n",
+                                     cudaGetErrorString(update_sync));
+                        std::abort();
+                    }
+                    std::memcpy(rc_upd[di], u.data() + done * 2, (size_t) n * 16);
+                    tab_set(rc_upd[di], n, devs[di].st);
+                    continue;
+                }
+                cudaError_t te = cudaSuccess;
+                cudaEvent_t* ev = &tab_ev[di * (size_t) kTabIn];
+                const int k = take_table_input(
+                    tab_next[di], kTabIn,
+                    [&](int i) {
+                        te = cudaEventQuery(ev[i]);
+                        return te == cudaSuccess ? 0 : (te == cudaErrorNotReady ? 1 : -1);
+                    },
+                    [&](int i) {
+                        te = cudaEventSynchronize(ev[i]);
+                        return te == cudaSuccess;
+                    });
+                if (k < 0) {
+                    std::fprintf(stderr, "ds4: table-input predecessor wait: %s - the expert tables are unknown\n",
+                                 cudaGetErrorString(te));
                     std::abort();
                 }
-                std::memcpy(rc_upd[di], u.data(), (size_t) n * 16);
-                tab_set(rc_upd[di], n, devs[di].st);
+                unsigned long long* in = rc_upd[di] + (size_t) k * 2 * kRcUpd;
+                std::memcpy(in, u.data() + done * 2, (size_t) n * 16);
+                tab_set(in, n, devs[di].st);
+                te = cudaEventRecord(ev[k], devs[di].st);
+                if (te != cudaSuccess) {
+                    std::fprintf(stderr, "ds4: table-input event: %s - the expert tables are unknown\n",
+                                 cudaGetErrorString(te));
+                    std::abort();
+                }
             }
-            cudaEventRecord(rc_go[di], devs[di].st);
+            if (has_job[di]) cudaEventRecord(rc_go[di], devs[di].st);
+        };
+        if (par && workers.size() == devs.size()) {
+            std::vector<size_t> active;
+            active.reserve(devs.size());
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (tick_upd[di].empty() && !has_job[di]) continue;
+                active.push_back(di);
+                workers[di]->submit([&, di] { flush_dev(di); });
+            }
+            for (size_t di : active) workers[di]->wait();
+        } else {
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (tick_upd[di].empty() && !has_job[di]) continue;
+                flush_dev(di);
+            }
         }
         if (!jobs.empty()) {
             {
@@ -21485,10 +21755,27 @@ struct Model::Impl {
         }
         for (int i = 0; i < p.T; ++i) out_tokens[i] = p.h_tok[i];
         st.tokens += p.T;
+        ++pipe_tick_ctr;
+        pipe_tick_toks += p.T;
         p.sv.clear();
         p.T = 0;
         if (pipe_live_n == 0) seq_unpark();
         return true;
+    }
+    bool pipe_tick_due() const {
+        if (recent_n <= 0 && (!o.expert_cache || cache_ths.empty())) return false;
+        static const int every = [] {
+            const char* v = s9b_env("DS4_PIPE_TICK_EVERY");
+            return v != nullptr ? std::max(1, std::atoi(v)) : 8;
+        }();
+        return pipe_tick_ctr >= every;
+    }
+    void pipe_tick() {
+        if (pipe_live_n != 0) return;
+        const int toks = std::max(1, pipe_tick_toks);
+        pipe_tick_ctr = 0;
+        pipe_tick_toks = 0;
+        cache_tick(toks);
     }
 
 
@@ -21607,6 +21894,780 @@ struct Model::Impl {
         p.T = 0;
         if (pipe_live_n == 0) seq_unpark();
         return true;
+    }
+
+    // Multi-conversation packed pipelined prompt-suffix prefill (DS4_BATCH_SUFFIX=1 / DS4_FEED_MULTI_FAST=1):
+    // packs n_segs distinct conversations' prompt segments (sum(lens) <= kWin) into one pipeline slot.
+    bool pipe_feed_multi_submit(int s, const int* sv, const int* const* tks, const int* lens,
+                                const bool* want_sample, int n_segs,
+                                const float* temps, const float* top_ps, const int* top_ks, const float* min_ps,
+                                const uint64_t* seeds, const uint64_t* counters, std::string& err) {
+        if (!pipe_ready()) { err = "DS4_PIPE not ready"; return false; }
+        if (!pipe_make(err)) return false;
+        if (s < 0 || s >= kPipeSlots || pslot[s].live) { err = "pipe_feed_multi_submit: bad or busy slot"; return false; }
+        if (n_segs < 1 || n_segs > kWin) { err = "pipe_feed_multi_submit: bad n_segs"; return false; }
+        int T = 0;
+        for (int i = 0; i < n_segs; ++i) {
+            if (lens[i] < 1) { err = "pipe_feed_multi_submit: bad seg len"; return false; }
+            T += lens[i];
+        }
+        if (T < 1 || T > kWin) { err = "pipe_feed_multi_submit: total rows out of range"; return false; }
+        for (int i = 0; i < n_segs; ++i) {
+            if (sv[i] < 0 || sv[i] >= (int) sqs.size()) { err = "pipe_feed_multi_submit: seq out of range"; return false; }
+            for (int u = 0; u < i; ++u)
+                if (sv[u] == sv[i]) { err = "pipe_feed_multi_submit: duplicate seq"; return false; }
+            if (seq_pos(sv[i]) + lens[i] > o.max_context) { err = "the context is full"; return false; }
+            for (int j = 0; j < lens[i]; ++j)
+                if (tks[i][j] < 0 || tks[i][j] >= g.vocab) { err = "pipe_feed_multi_submit: token out of range"; return false; }
+        }
+        if (pipe_live_n == 0) seq_park();
+        if (kv_pool_on) {
+            SeqMask amask;
+            for (int k = 0; k < kPipeSlots; ++k)
+                if (pslot[k].live)
+                    for (int sq : pslot[k].sv) amask.set(sq);
+            for (int i = 0; i < n_segs; ++i) amask.set(sv[i]);
+            for (int i = 0; i < n_segs; ++i)
+                if (!kv_ensure(sv[i], sqs[(size_t) sv[i]].pos + lens[i] + kWin, amask, /*parked=*/true, err)) {
+                    if (pipe_live_n == 0) seq_unpark();
+                    return false;
+                }
+        }
+        PipeSlot& p = pslot[s];
+        WinPlan& wp = p.wp;
+        wp.nrow = T;
+        p.sv.assign(sv, sv + n_segs);
+        int64_t pos0[kWin];
+        int r0[kWin];
+        int n_samp = 0;
+        for (int i = 0, r = 0; i < n_segs; ++i) {
+            SeqState& q = sqs[(size_t) sv[i]];
+            pos0[i] = q.pos;
+            r0[i] = r;
+            q.slot_held = false;
+            for (int j = 0; j < lens[i]; ++j) {
+                wp.rseq[r] = sv[i];
+                wp.rpos[r] = pos0[i] + j;
+                q.toks.push_back(tks[i][j]);
+                q.ctoks.push_back(tks[i][j] < pk.eg_vocab ? pk.eg_map[(size_t) tks[i][j]] : 0);
+                ++r;
+            }
+            q.pos = pos0[i] + lens[i];
+            if (want_sample[i]) ++n_samp;
+        }
+        p.T = n_samp;
+        pipe_point(s);
+        if (s != 0) std::swap(eg_win, p.eg_win);
+        for (int li = 0; li < pk.eg_layers; ++li) {
+            EgBatch& b = *eg_win[(size_t) li];
+            if (b.live) eg_finish(b);
+            eg_issue(0, T, li, nullptr, b, &wp);
+        }
+        const int D = g.dim;
+        for (int i = 0, r = 0; i < n_segs; ++i)
+            for (int j = 0; j < lens[i]; ++j, ++r)
+                std::memcpy(h_emb + (size_t) r * D, embed_pinned + (size_t) tks[i][j] * D, (size_t) D * 2);
+        plan_window(0, T, wp);
+        prof_window = false;
+        int r_first_samp = T;
+        for (int i = 0; i < n_segs; ++i)
+            if (want_sample[i]) { r_first_samp = r0[i] + lens[i] - 1; break; }
+        const int logits_t0 = n_samp == 0 ? T : r_first_samp;
+        n_logits = n_samp == 0 ? 0 : (T - logits_t0);
+        logits_all = false;
+        spec_win = false;
+        pipe_skip_tap = true;
+        bool ok = forward_par_wp(0, T, wp, err);
+        pipe_skip_tap = false;
+        for (auto& b : eg_win)
+            if (b->live) eg_finish(*b);
+        if (s != 0) std::swap(eg_win, p.eg_win);
+        if (ok) {
+            Dev& hd = devs[(size_t) head_dev];
+            cudaSetDevice(hd.id);
+            if (n_samp > 0) {
+                bool all_greedy_1to1 = (n_segs == T && n_samp == T && T > 1);
+                for (int i = 0; i < n_segs && all_greedy_1to1; ++i)
+                    if (temps[i] > 0.0f) all_greedy_1to1 = false;
+                if (all_greedy_1to1) {
+                    strata::dsv41k::SamplerParams sp;
+                    sp.greedy = true;
+                    sp.temperature = 0.0f;
+                    strata::dsv41k::sample_tokens(hd.logits, T, g.vocab, nullptr, 0, sp, hd.tok, hd.st);
+                } else {
+                    int out_k = 0;
+                    for (int i = 0; i < n_segs; ++i) {
+                        if (!want_sample[i]) continue;
+                        const int lrow = (r0[i] + lens[i] - 1) - logits_t0;
+                        strata::dsv41k::SamplerParams sp;
+                        sp.temperature = temps[i];
+                        sp.greedy = temps[i] <= 0.0f;
+                        sp.top_p = top_ps[i];
+                        sp.top_k = top_ks[i];
+                        sp.min_p = min_ps[i];
+                        sp.seed = seeds[i];
+                        sp.counter = counters[i];
+                        strata::dsv41k::sample_tokens(hd.logits + (size_t) lrow * g.vocab, 1, g.vocab, nullptr, 0, sp,
+                                                      hd.tok + out_k, hd.st);
+                        ++out_k;
+                    }
+                }
+                if (cudaMemcpyAsync(p.h_tok, hd.tok, (size_t) n_samp * sizeof(int), cudaMemcpyDeviceToHost, hd.st) != cudaSuccess) {
+                    err = "pipe_feed_multi_submit: sample D2H failed";
+                    ok = false;
+                }
+            }
+            if (ok && cudaEventRecord(p.ev_head, hd.st) != cudaSuccess) {
+                err = "pipe_feed_multi_submit: event record failed";
+                ok = false;
+            }
+        }
+        pipe_point(0);
+        if (!ok) {
+            for (int i = 0; i < n_segs; ++i) {
+                SeqState& q = sqs[(size_t) sv[i]];
+                q.pos = pos0[i];
+                if ((int64_t) q.toks.size() > pos0[i]) q.toks.resize((size_t) pos0[i]);
+                if ((int64_t) q.ctoks.size() > pos0[i]) q.ctoks.resize((size_t) pos0[i]);
+            }
+            p.sv.clear();
+            p.T = 0;
+            if (pipe_live_n == 0) seq_unpark();
+            return false;
+        }
+        p.live = true;
+        ++pipe_live_n;
+        return true;
+    }
+    bool pipe_feed_multi_complete(int s, int* out_tokens, int n_samp, std::string& err) {
+        if (s < 0 || s >= kPipeSlots) { err = "pipe_feed_multi_complete: bad slot"; return false; }
+        PipeSlot& p = pslot[s];
+        if (!p.live) return true;
+        p.live = false;
+        --pipe_live_n;
+        const cudaError_t ce = cudaEventSynchronize(p.ev_head);
+        if (ce != cudaSuccess) {
+            err = std::string("pipe_feed_multi_complete: ") + cudaGetErrorString(ce);
+            p.sv.clear();
+            p.T = 0;
+            if (pipe_live_n == 0) seq_unpark();
+            return false;
+        }
+        const int kcopy = std::min(n_samp, p.T);
+        if (out_tokens != nullptr)
+            for (int i = 0; i < kcopy; ++i) out_tokens[i] = p.h_tok[i];
+        p.sv.clear();
+        p.T = 0;
+        if (pipe_live_n == 0) seq_unpark();
+        return true;
+    }
+
+    // ---- Zero-extra-logits-VRAM multi-slot speculative decode pipeline (DS4_PIPE_SPEC=1 / MAYA_DS4_PIPE_SPEC=1)
+    static bool pipe_spec_setting() {
+        static const bool on = [] {
+            const char* v = s9b_env("DS4_PIPE_SPEC");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    int pipe_spec_slots() const {
+        static const int req = [] {
+            const char* v = s9b_env("DS4_PIPE_SPEC_SLOTS");
+            return v != nullptr ? std::clamp(std::atoi(v), 2, kSpecPipeMax) : 2;
+        }();
+        return std::min<int>(req, std::max(2, std::min<int>(kPipeSlots, (int) groups.size())));
+    }
+    bool pipe_spec_ready() const {
+        if (!pipe_spec_setting() || spipe_failed || !pipe_ready() || g.n_mtp <= 0) return false;
+        return pipe_spec_slots() >= 2;
+    }
+    bool spipe_make(std::string& err) {
+        if (spipe_made) return true;
+        if (spipe_failed) { err = "DS4_PIPE_SPEC disabled after prior OOM"; return false; }
+        if (!pipe_make(err)) return false;
+        spipe_n = pipe_spec_slots();
+        if (h_emb_draft == nullptr && !halloc(h_emb_draft, (size_t) kWin * g.dim, err)) {
+            spipe_failed = true;
+            return false;
+        }
+        int nmem = 0;
+        for (size_t i = 0; i < L.size(); ++i) nmem += L[i].nm;
+        const size_t tap_elems = (size_t) tap_cap * g.d_targets.size() * g.dim;
+        const size_t seed_elems = (size_t) kWin * g.d_targets.size() * g.dim;
+        SpecPipeSlot& s0 = spipe[0];
+        s0.h_taps = h_taps;
+        s0.h_seed_taps = h_seed_taps;
+        s0.ev_seed = ev_seed;
+        s0.ring_bak.assign((size_t) nmem, nullptr);
+        s0.c_snap.assign((size_t) nmem, nullptr);
+        s0.c_rows.assign((size_t) nmem, nullptr);
+        for (int il = 0; il < g.nl; ++il)
+            for (int mi = 0; mi < L[(size_t) il].nm; ++mi) {
+                Layer& l = member(L[(size_t) il], mi);
+                const size_t k = (size_t) sq_base[(size_t) il] + (size_t) mi;
+                s0.ring_bak[k] = l.ring_bak;
+                s0.c_snap[k] = l.c_snap;
+                s0.c_rows[k] = l.c_rows;
+            }
+        for (int s = 0; s < spipe_n; ++s) {
+            SpecPipeSlot& sp = spipe[s];
+            if (!halloc(sp.h_verdict, (size_t) kWin, err) ||
+                !halloc(sp.h_bonus, (size_t) kWin, err) ||
+                !halloc(sp.h_specq, (size_t) kWin, err) ||
+                !halloc(sp.h_drafts, (size_t) kWin, err)) {
+                spipe_failed = true;
+                return false;
+            }
+            std::memset(sp.h_specq, 0, (size_t) kWin * sizeof(strata::dsv41k::SpecList));
+            std::memset(sp.h_drafts, 0, (size_t) kWin * sizeof(int));
+        }
+        const size_t snap_n = (size_t) std::min(std::max(1, o.seqs), kSpecSnapMax);
+        size_t extra_vram = 0;
+        for (int s = 1; s < spipe_n; ++s) {
+            SpecPipeSlot& sp = spipe[s];
+            if (!halloc(sp.h_taps, tap_elems, err) || !halloc(sp.h_seed_taps, seed_elems, err)) {
+                spipe_failed = true;
+                return false;
+            }
+            cudaSetDevice(devs[(size_t) d_dev].id);
+            if (cudaEventCreateWithFlags(&sp.ev_seed, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventRecord(sp.ev_seed, devs[(size_t) d_dev].st) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "spipe_make: ev_seed create failed";
+                spipe_failed = true;
+                return false;
+            }
+            sp.ring_bak.assign((size_t) nmem, nullptr);
+            sp.c_snap.assign((size_t) nmem, nullptr);
+            sp.c_rows.assign((size_t) nmem, nullptr);
+            for (int il = 0; il < g.nl; ++il)
+                for (int mi = 0; mi < L[(size_t) il].nm; ++mi) {
+                    Layer& l = member(L[(size_t) il], mi);
+                    Dev& d = devs[(size_t) l.dev];
+                    const size_t k = (size_t) sq_base[(size_t) il] + (size_t) mi;
+                    if (l.ring_bak != nullptr) {
+                        const size_t rb = (size_t) kWin * win_rb();
+                        if (!dalloc(d, sp.ring_bak[k], rb, err)) { spipe_failed = true; return false; }
+                        extra_vram += rb;
+                    }
+                    if (l.c_snap != nullptr) {
+                        const size_t sb = (size_t) 2 * l.ratio * g.hd * snap_n;
+                        const size_t cb = (size_t) 2 * kWin * g.hd;
+                        if (!dalloc(d, sp.c_snap[k], sb, err) || !dalloc(d, sp.c_rows[k], cb, err)) {
+                            spipe_failed = true;
+                            return false;
+                        }
+                        extra_vram += (sb + cb) * sizeof(float);
+                    }
+                }
+        }
+        // Concurrent high-priority st_draft stream + dedicated draft head buffers ONLY on head_group (0 B on tight non-head GPUs).
+        // Lets draft_multi's lm_head + markov + confidence finish concurrently while another slot runs on head_dev.st!
+        size_t head_draft_vram = 0;
+        if (head_dev >= 0 && head_dev != d_dev && g.n_mtp > 0) {
+            std::string herr_hd;
+            bool hd_ok = halloc(spipe_draft_bounce, (size_t) kWin * g.dim, herr_hd);
+            if (hd_ok) {
+                cudaSetDevice(devs[(size_t) d_dev].id);
+                if (cudaEventCreateWithFlags(&spipe_ev_draft_x, cudaEventDisableTiming) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    hd_ok = false;
+                }
+            }
+            const std::vector<int>& hg = groups[(size_t) devs[(size_t) head_dev].grp].mem;
+            const int nm = (int) hg.size();
+            if (hd_ok && nm >= 1) {
+                spipe_hd.assign((size_t) nm, SpipeHead{});
+                for (int m = 0; m < nm && hd_ok; ++m) {
+                    Dev& e = devs[(size_t) hg[(size_t) m]];
+                    SpipeHead& sh = spipe_hd[(size_t) m];
+                    cudaSetDevice(e.id);
+                    int v0 = 0, vn = 0;
+                    head_cols(nm, m, v0, vn);
+                    int lo_p = 0, hi_p = 0;
+                    (void) cudaDeviceGetStreamPriorityRange(&lo_p, &hi_p);
+                    if (cudaStreamCreateWithPriority(&sh.st_draft, cudaStreamNonBlocking, hi_p) != cudaSuccess ||
+                        (!pk.gguf && !x3::prepare(sh.st_draft)) || (pk.gguf && !gg::prepare(sh.st_draft))) {
+                        (void) cudaGetLastError();
+                        hd_ok = false;
+                        break;
+                    }
+                    const int ld = (mk_split && e.mk_vn == vn) ? vn : (m == 0 ? g.vocab : vn);
+                    sh.draft_ld = ld;
+                    const size_t ao_n = (size_t) kWin * g.dim;
+                    const size_t lg_n = (size_t) std::min(kWin, kSpecDraftRows) * (size_t) ld;
+                    if (!dalloc(e, sh.draft_ao, ao_n, herr_hd) ||
+                        (m == 0 && !dalloc(e, sh.draft_x, ao_n, herr_hd)) ||
+                        !dalloc(e, sh.draft_logits, lg_n, herr_hd)) {
+                        hd_ok = false;
+                        break;
+                    }
+                    head_draft_vram += (ao_n + (m == 0 ? ao_n : 0u) + lg_n) * sizeof(float);
+                }
+            }
+            if (!hd_ok) {
+                for (size_t m = 0; m < spipe_hd.size() && m < hg.size(); ++m) {
+                    if (spipe_hd[m].st_draft != nullptr && cudaSetDevice(devs[(size_t) hg[m]].id) == cudaSuccess)
+                        (void) cudaStreamDestroy(spipe_hd[m].st_draft);
+                    spipe_hd[m].st_draft = nullptr;
+                }
+                spipe_hd.clear();
+                if (spipe_ev_draft_x != nullptr && cudaSetDevice(devs[(size_t) d_dev].id) == cudaSuccess) {
+                    (void) cudaEventDestroy(spipe_ev_draft_x);
+                    spipe_ev_draft_x = nullptr;
+                }
+            }
+        }
+        spipe_made = true;
+        std::fprintf(stderr, "ds4: %d-slot speculative pipeline (DS4_PIPE_SPEC=1, SLOTS=%d) enabled across %zu groups "
+                     "(%.2f MB rollback VRAM across %zu GPUs; head_st_draft=%d %.2f MB on head_group only)\n",
+                     spipe_n, spipe_n, groups.size(), (double) extra_vram / 1048576.0, devs.size(),
+                     spipe_hd.empty() ? 0 : 1, (double) head_draft_vram / 1048576.0);
+        return true;
+    }
+    void spipe_point(int s) {
+        pipe_point(s);
+        const SpecPipeSlot& sp = spipe[s];
+        h_taps = sp.h_taps;
+        h_seed_taps = sp.h_seed_taps;
+        ev_seed = sp.ev_seed;
+        for (int il = 0; il < g.nl; ++il)
+            for (int mi = 0; mi < L[(size_t) il].nm; ++mi) {
+                Layer& l = member(L[(size_t) il], mi);
+                const size_t k = (size_t) sq_base[(size_t) il] + (size_t) mi;
+                l.ring_bak = sp.ring_bak[k];
+                l.c_snap = sp.c_snap[k];
+                l.c_rows = sp.c_rows[k];
+            }
+    }
+    // Concurrent head_group st_draft version of draft_multi_ for DS4_PIPE_SPEC=1 when another slot is in flight
+    // on head_dev.st: avoids stalling behind in-flight trunk layers on head_group, while keeping L14996-16322 untouched.
+    bool spipe_draft_multi_(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
+                            std::vector<std::vector<float>>& conf, std::string& err) {
+        const int T = g.d_block, D = g.dim, H = g.hc, R = g.d_rank, NR = n * T;
+        if (NR > std::min(kWin, kSpecDraftRows) || n * (T + 1) > kWin || spipe_hd.empty() || !mk_split ||
+            h_mk_erows == nullptr || spipe_draft_bounce == nullptr || spipe_ev_draft_x == nullptr) {
+            return draft_multi_(sv, ys, n, out, conf, err);
+        }
+        for (int i = 0; i < g.n_mtp; ++i)
+            if (L[(size_t) (g.nl + i)].dev != d_dev) return draft_multi_(sv, ys, n, out, conf, err);
+        WinPlan dp;
+        dp.nrow = NR;
+        int tk[kWin];
+        for (int c = 0; c < n; ++c)
+            for (int t = 0; t < T; ++t) {
+                const int r = c * T + t;
+                tk[r] = t == 0 ? ys[c] : g.d_noise;
+                dp.rseq[r] = sv[c];
+                dp.rpos[r] = sqs[(size_t) sv[c]].pos + t;
+            }
+        Dev& d = devs[(size_t) d_dev];
+        for (int r = 0; r < NR; ++r) std::memcpy(h_emb + (size_t) r * D, embed_pinned + (size_t) tk[r] * D, (size_t) D * 2);
+        const int dnm = L[(size_t) g.nl].nm;
+        dp.par = dnm > 1;
+        dp.async = dnm > 1 || par || !sync_decode;
+        for (int i = 0; i < g.n_mtp && dp.async; ++i) {
+            const int il = g.nl + i;
+            dp.seq[il] = 0;
+            if (host_free_mtp(L[(size_t) il])) continue;
+            dp.seq[il] = ++seq_issued;
+            layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
+        }
+        if (dnm > 1 && workers.size() == devs.size()) {
+            std::vector<std::string> derrs((size_t) dnm);
+            for (int m = 0; m < dnm; ++m) {
+                const int mdi = member(L[(size_t) g.nl], m).dev;
+                workers[(size_t) mdi]->submit([this, m, mdi, NR, D, H, &dp, &derrs] {
+                    Dev& dm = devs[(size_t) mdi];
+                    cudaSetDevice(dm.id);
+                    std::string e;
+                    if (emb_upload(dm.emb_rows, h_emb, (size_t) NR * D * 2, dm.st) != cudaSuccess) {
+                        derrs[(size_t) m] = "spipe_draft emb_upload failed";
+                        return;
+                    }
+                    embed(dm.emb_rows, NR, dm.h, D, H, dm.st);
+                    init_pre(dm.pre, NR, dm.st);
+                    for (int i = 0; i < g.n_mtp; ++i) {
+                        if (!layer(L[(size_t) (g.nl + i)], m, 0, NR, dp, e)) {
+                            derrs[(size_t) m] = e.empty() ? "spipe_draft TP layer failed" : e;
+                            return;
+                        }
+                    }
+                });
+            }
+            for (int m = 0; m < dnm; ++m) workers[(size_t) member(L[(size_t) g.nl], m).dev]->wait();
+            for (const std::string& e : derrs)
+                if (!e.empty()) { err = e; return false; }
+        } else {
+            cudaSetDevice(d.id);
+            CK(emb_upload(d.emb_rows, h_emb, (size_t) NR * D * 2, d.st));
+            embed(d.emb_rows, NR, d.h, D, H, d.st);
+            init_pre(d.pre, NR, d.st);
+            for (int i = 0; i < g.n_mtp; ++i) {
+                if (!layer(L[(size_t) (g.nl + i)], 0, 0, NR, dp, err)) return false;
+            }
+        }
+        const size_t nx = (size_t) NR * D * 4;
+        cudaSetDevice(d.id);
+        hc_pre_norm(d.h, d.pre, nullptr, D, H, NR, g.eps, d.x, d.st);
+        CK(cudaMemcpyAsync(spipe_draft_bounce, d.x, nx, cudaMemcpyDeviceToHost, d.st));
+        CK(cudaEventRecord(spipe_ev_draft_x, d.st));
+
+        Dev& hd = devs[(size_t) head_dev];
+        const std::vector<int>& hg = groups[(size_t) hd.grp].mem;
+        const int nm = (int) hg.size();
+        const int W = T + 1;
+        for (int c = 0; c < n; ++c) h_idx[(size_t) c * W] = ys[c];
+        for (int c = 0; c < n; ++c)
+            std::memcpy(h_mk_erows + (size_t) c * R, h_mk_embed + (size_t) ys[c] * R, (size_t) R * 2);
+        const unsigned seq = ++mk_seq;
+        auto run_head_m = [&](int m, std::string& em) {
+            Dev& e = devs[(size_t) hg[(size_t) m]];
+            const SpipeHead& sh = spipe_hd[(size_t) m];
+            cudaStream_t es = sh.st_draft;
+            cudaSetDevice(e.id);
+            if (cudaStreamWaitEvent(es, spipe_ev_draft_x, 0) != cudaSuccess ||
+                cudaMemcpyAsync(sh.draft_ao, spipe_draft_bounce, nx, cudaMemcpyHostToDevice, es) != cudaSuccess) {
+                em = "spipe_draft head copy failed";
+                return;
+            }
+            if (m == 0 && cudaMemcpyAsync(sh.draft_x, sh.draft_ao, nx, cudaMemcpyDeviceToDevice, es) != cudaSuccess) {
+                em = "spipe_draft head x copy failed";
+                return;
+            }
+            Finish fn;
+            fn.w = e.d_norm;
+            fn.eps = g.eps;
+            finish(sh.draft_ao, NR, D, D, fn, es);
+            const char* head_per_env = std::getenv("DS4_HEAD_PER");
+            const bool q5k_head_wmma = (e.head.fmt == gg::kFmtGG && e.head.K == gg::iq::kQ5_K &&
+                                        gg::iq::q5k_wmma_enabled() && NR >= gg::iq::q5k_wmma_min_t());
+            const int per = e.head.fmt != 0 ? (head_per_env != nullptr ? std::atoi(head_per_env)
+                                                                       : (q5k_head_wmma ? kWin : strata::ds4::head_per_default(defaults_026())))
+                                            : std::max(1, x3::mv_cols(e.head));
+            const size_t ld = (size_t) sh.draft_ld;
+            for (int c = 0; c < NR; c += per) {
+                x3::MvJob mj = job(e.head, sh.draft_ao + (size_t) c * D, sh.draft_logits + (size_t) c * ld,
+                                   std::min(per, NR - c), D, ld);
+                if (!mv_any(&mj, 1, es)) {
+                    em = "spipe_draft head mv failed";
+                    return;
+                }
+            }
+            if (cudaMemcpyAsync(e.mk_ints, h_idx, (size_t) n * W * 4, cudaMemcpyHostToDevice, es) != cudaSuccess ||
+                cudaMemcpyAsync(e.mk_erow, h_mk_erows, (size_t) n * R * 2, cudaMemcpyHostToDevice, es) != cudaSuccess) {
+                em = "spipe_draft markov seed failed";
+                return;
+            }
+            for (int i = 0; i < T; ++i) {
+                markov_share_batch(sh.draft_logits, ld, e.mk_share, e.mk_erow, n, T, i, e.mk_vn, R, es);
+                argmax_share_batch(sh.draft_logits, ld, n, T, i, e.mk_vn, e.mk_v0, mk_slots, nm, m, seq, es);
+                markov_pick_batch(mk_slots, n, T, i, W, nm, seq, e.mk_ints, h_mk_embed, e.mk_erow, R, es);
+            }
+        };
+        if (nm > 1 && workers.size() == devs.size()) {
+            std::vector<std::string> herrs((size_t) nm);
+            for (int m = 0; m < nm; ++m)
+                workers[(size_t) hg[(size_t) m]]->submit([&, m] { run_head_m(m, herrs[(size_t) m]); });
+            for (int m = 0; m < nm; ++m) workers[(size_t) hg[(size_t) m]]->wait();
+            for (const std::string& em : herrs)
+                if (!em.empty()) { err = em; return false; }
+        } else {
+            for (int m = 0; m < nm; ++m) {
+                std::string em;
+                run_head_m(m, em);
+                if (!em.empty()) { err = em; return false; }
+            }
+        }
+        cudaSetDevice(hd.id);
+        cudaStream_t hd_st = spipe_hd[0].st_draft;
+        confidence_multi(spipe_hd[0].draft_x, d_mk_embed != nullptr ? d_mk_embed : h_mk_embed,
+                         d_ints, d_conf, n, T, W, D, R, d_confv, hd_st);
+        CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, hd_st));
+        CK(cudaMemcpyAsync(h_w, d_confv, (size_t) NR * 4, cudaMemcpyDeviceToHost, hd_st));
+        CK(cudaStreamSynchronize(hd_st));
+        for (int m = 1; m < nm; ++m) {
+            cudaSetDevice(devs[(size_t) hg[(size_t) m]].id);
+            CK(cudaStreamSynchronize(spipe_hd[(size_t) m].st_draft));
+        }
+        cudaSetDevice(hd.id);
+        out.assign((size_t) n, {});
+        conf.assign((size_t) n, {});
+        for (int c = 0; c < n; ++c)
+            for (int i = 0; i < T; ++i) {
+                out[(size_t) c].push_back(h_idx[(size_t) c * W + i + 1]);
+                conf[(size_t) c].push_back(h_w[(size_t) c * T + i]);
+            }
+        return true;
+    }
+    bool pipe_spec_draft(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
+                         std::vector<std::vector<float>>& conf, std::string& err) {
+        if (g.n_mtp <= 0 || n < 1 || n * g.d_block > kWin) return false;
+        if (!spipe_made && !spipe_make(err)) return false;
+        const bool was_parked = sq_parked;
+        if (!was_parked) seq_park();
+        uint16_t* saved_emb = h_emb;
+        h_emb = h_emb_draft;
+        const bool use_sep = (pipe_live_n > 0 && !spipe_hd.empty() && n * g.d_block <= std::min(kWin, kSpecDraftRows));
+        const bool ok = use_sep ? spipe_draft_multi_(sv, ys, n, out, conf, err)
+                                : draft_multi_(sv, ys, n, out, conf, err);
+        h_emb = saved_emb;
+        if (!was_parked) seq_unpark();
+        return ok;
+    }
+    bool pipe_spec_submit(int s, const int* sv, const int* const* toks, const int* lens, int n,
+                          const Model::VerifySpec* specs, std::string& err) {
+        if (!pipe_spec_ready()) { err = "DS4_PIPE_SPEC not ready"; return false; }
+        if (!spipe_make(err)) return false;
+        if (s < 0 || s >= spipe_n || spipe[s].live || pslot[s].live) { err = "pipe_spec_submit: bad or busy slot"; return false; }
+        if (specs == nullptr) { err = "pipe_spec_submit: null specs"; return false; }
+        int T = 0;
+        bool any_draft = false;
+        for (int i = 0; i < n; ++i) {
+            if (lens[i] < 1) { err = "pipe_spec_submit: bad lens"; return false; }
+            if (lens[i] > 1 && (specs[i].drafts == nullptr || (int) specs[i].drafts->size() < lens[i] - 1)) {
+                err = "pipe_spec_submit: missing drafts";
+                return false;
+            }
+            T += lens[i];
+            if (lens[i] > 1) any_draft = true;
+        }
+        static const bool nospec_fast = [] {
+            const char* e = s9b_env("DS4_SPIPE_NOSPEC_FAST");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        const bool nospec = nospec_fast && !any_draft && n >= 2;
+        if (n < 1 || T < 1 || T > kWin || (!nospec && n > kSpecSnapMax)) {
+            err = "pipe_spec_submit: bad n or T";
+            return false;
+        }
+        for (int i = 0; i < n; ++i) {
+            if (sv[i] < 0 || sv[i] >= (int) sqs.size()) { err = "pipe_spec_submit: seq out of range"; return false; }
+            for (int u = 0; u < i; ++u)
+                if (sv[u] == sv[i]) { err = "pipe_spec_submit: duplicate seq"; return false; }
+            if (seq_pos(sv[i]) + lens[i] > o.max_context) { err = "the context is full"; return false; }
+            for (int j = 0; j < lens[i]; ++j)
+                if (toks[i][j] < 0 || toks[i][j] >= g.vocab) { err = "pipe_spec_submit: token out of range"; return false; }
+        }
+        if (pipe_live_n == 0) seq_park();
+        if (kv_pool_on) {
+            SeqMask amask;
+            for (int k = 0; k < kPipeSlots; ++k)
+                if (pslot[k].live)
+                    for (int sq : pslot[k].sv) amask.set(sq);
+            for (int i = 0; i < n; ++i) amask.set(sv[i]);
+            for (int i = 0; i < n; ++i)
+                if (!kv_ensure(sv[i], sqs[(size_t) sv[i]].pos + lens[i] + kWin, amask, /*parked=*/true, err)) {
+                    if (pipe_live_n == 0) seq_unpark();
+                    return false;
+                }
+        }
+        PipeSlot& p = pslot[s];
+        SpecPipeSlot& sp = spipe[s];
+        WinPlan& wp = p.wp;
+        wp.nrow = T;
+        p.sv.assign(sv, sv + n);
+        p.T = T;
+        sp.nospec = nospec;
+        sp.runs.assign((size_t) n, SpecPipeRun{});
+        for (int i = 0, r = 0; i < n; ++i) {
+            SeqState& q = sqs[(size_t) sv[i]];
+            SpecPipeRun& sr = sp.runs[(size_t) i];
+            sr.seq = sv[i];
+            sr.r0 = r;
+            sr.n = lens[i];
+            sr.p0 = q.pos;
+            sr.temperature = specs[i].temperature;
+            if (specs[i].drafts != nullptr) sr.drafts = *specs[i].drafts;
+            q.slot_held = false;
+            for (int j = 0; j < lens[i]; ++j) {
+                wp.rseq[r] = sv[i];
+                wp.rpos[r] = sr.p0 + j;
+                q.toks.push_back(toks[i][j]);
+                q.ctoks.push_back(toks[i][j] < pk.eg_vocab ? pk.eg_map[(size_t) toks[i][j]] : 0);
+                ++r;
+            }
+            q.pos = sr.p0 + lens[i];
+        }
+        spipe_point(s);
+        if (s != 0) std::swap(eg_win, p.eg_win);
+        for (int li = 0; li < pk.eg_layers; ++li) {
+            EgBatch& b = *eg_win[(size_t) li];
+            if (b.live) eg_finish(b);
+            eg_issue(0, T, li, nullptr, b, &wp);
+        }
+        const int D = g.dim;
+        for (int i = 0, r = 0; i < n; ++i)
+            for (int j = 0; j < lens[i]; ++j, ++r)
+                std::memcpy(h_emb + (size_t) r * D, embed_pinned + (size_t) toks[i][j] * D, (size_t) D * 2);
+        plan_window(0, T, wp);
+        prof_window = false;
+        n_logits = T;
+        logits_all = false;
+        spec_win = !nospec;
+        pipe_skip_tap = nospec;
+        bool ok = forward_par_wp(0, T, wp, err);
+        pipe_skip_tap = false;
+        spec_win = false;
+        for (auto& b : eg_win)
+            if (b->live) eg_finish(*b);
+        if (s != 0) std::swap(eg_win, p.eg_win);
+        if (ok) {
+            Dev& hd = devs[(size_t) head_dev];
+            const int V = g.vocab;
+            cudaSetDevice(hd.id);
+            bool all_greedy = true;
+            for (int i = 0; i < n && all_greedy; ++i)
+                if (specs[i].temperature > 0.0f) all_greedy = false;
+            sp.all_greedy = all_greedy;
+            if (all_greedy) {
+                strata::dsv41k::SamplerParams gp;
+                gp.greedy = true;
+                gp.temperature = 0.0f;
+                strata::dsv41k::sample_tokens(hd.logits, T, V, nullptr, 0, gp, d_ints + kWin, hd.st);
+                if (cudaMemcpyAsync(sp.h_verdict, d_ints + kWin, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st) != cudaSuccess) {
+                    err = "pipe_spec_submit: greedy verdict D2H failed";
+                    ok = false;
+                }
+            } else {
+                bool any_specq = false;
+                for (int i = 0; i < n; ++i) {
+                    const SpecPipeRun& sr = sp.runs[(size_t) i];
+                    const int nd = sr.n - 1;
+                    if (specs[i].temperature > 0.0f && nd > 0) {
+                        for (int k = 0; k < nd; ++k) {
+                            sp.h_specq[sr.r0 + k].n = 1;
+                            sp.h_specq[sr.r0 + k].ids[0] = sr.drafts[(size_t) k];
+                            sp.h_specq[sr.r0 + k].p[0] = 1.0;
+                            sp.h_drafts[sr.r0 + k] = sr.drafts[(size_t) k];
+                        }
+                        any_specq = true;
+                    }
+                }
+                if (any_specq) {
+                    if (cudaMemcpyAsync(d_specq, sp.h_specq, (size_t) T * sizeof(strata::dsv41k::SpecList),
+                                        cudaMemcpyHostToDevice, hd.st) != cudaSuccess ||
+                        cudaMemcpyAsync(d_ints + 2 * kWin, sp.h_drafts, (size_t) T * 4,
+                                        cudaMemcpyHostToDevice, hd.st) != cudaSuccess) {
+                        err = "pipe_spec_submit: specq H2D failed";
+                        ok = false;
+                    }
+                }
+                for (int i = 0; i < n && ok; ++i) {
+                    const SpecPipeRun& sr = sp.runs[(size_t) i];
+                    const float* lg = hd.logits + (size_t) sr.r0 * V;
+                    const int nd = sr.n - 1;
+                    if (specs[i].temperature <= 0.0f) {
+                        strata::dsv41k::SamplerParams gp;
+                        gp.greedy = true;
+                        gp.temperature = 0.0f;
+                        strata::dsv41k::sample_tokens(lg, sr.n, V, nullptr, 0, gp, d_ints + kWin + sr.r0, hd.st);
+                    } else {
+                        strata::dsv41k::SamplerParams smp;
+                        smp.greedy = false;
+                        smp.temperature = specs[i].temperature;
+                        smp.top_p = specs[i].top_p;
+                        smp.top_k = specs[i].top_k;
+                        smp.min_p = specs[i].min_p;
+                        smp.seed = specs[i].seed;
+                        smp.counter = specs[i].counter;
+                        if (nd > 0)
+                            strata::dsv41k::sample_verify(lg, nd, V, smp, d_specq + sr.r0, d_ints + 2 * kWin + sr.r0,
+                                                          d_ints + kWin + sr.r0, hd.st, nullptr, 0);
+                        // Unconditionally sample the bonus token at row (r0 + nd) so hd.logits can be reused immediately!
+                        smp.counter = specs[i].counter + (uint64_t) nd;
+                        strata::dsv41k::sample_tokens(lg + (size_t) nd * V, 1, V, nullptr, 0, smp,
+                                                      d_ints + 3 * kWin + i, hd.st);
+                    }
+                }
+                if (ok && (cudaMemcpyAsync(sp.h_verdict, d_ints + kWin, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st) != cudaSuccess ||
+                           cudaMemcpyAsync(sp.h_bonus, d_ints + 3 * kWin, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st) != cudaSuccess)) {
+                    err = "pipe_spec_submit: sampled verdict D2H failed";
+                    ok = false;
+                }
+            }
+            if (ok && cudaEventRecord(p.ev_head, hd.st) != cudaSuccess) {
+                err = "pipe_spec_submit: event record failed";
+                ok = false;
+            }
+        }
+        spipe_point(0);
+        if (!ok) {
+            for (const SpecPipeRun& sr : sp.runs) {
+                SeqState& q = sqs[(size_t) sr.seq];
+                q.pos = sr.p0;
+                if ((int64_t) q.toks.size() > sr.p0) q.toks.resize((size_t) sr.p0);
+                if ((int64_t) q.ctoks.size() > sr.p0) q.ctoks.resize((size_t) sr.p0);
+            }
+            sp.runs.clear();
+            p.sv.clear();
+            p.T = 0;
+            if (pipe_live_n == 0) seq_unpark();
+            return false;
+        }
+        p.live = true;
+        sp.live = true;
+        ++pipe_live_n;
+        return true;
+    }
+    bool pipe_spec_complete(int s, int* accepted, int* next, std::string& err) {
+        if (s < 0 || s >= spipe_n) { err = "pipe_spec_complete: bad slot"; return false; }
+        PipeSlot& p = pslot[s];
+        SpecPipeSlot& sp = spipe[s];
+        if (!sp.live) return true;
+        sp.live = false;
+        p.live = false;
+        --pipe_live_n;
+        const cudaError_t ce = cudaEventSynchronize(p.ev_head);
+        if (ce != cudaSuccess) {
+            err = std::string("pipe_spec_complete: ") + cudaGetErrorString(ce);
+            sp.runs.clear();
+            p.sv.clear();
+            p.T = 0;
+            if (pipe_live_n == 0) seq_unpark();
+            return false;
+        }
+        const int n = (int) sp.runs.size();
+        spipe_point(s);
+        std::vector<MRun> tmp_runs((size_t) n);
+        int s_seqs[kWin], s_keeps[kWin], s_r0s[kWin];
+        int64_t s_p0s[kWin];
+        int kept_sum = 0;
+        for (int i = 0; i < n; ++i) {
+            const SpecPipeRun& sr = sp.runs[(size_t) i];
+            const int nd = sr.n - 1;
+            int m = 0;
+            while (m < nd && sp.h_verdict[sr.r0 + m] == sr.drafts[(size_t) m]) ++m;
+            accepted[i] = m;
+            if (sp.all_greedy || sr.temperature <= 0.0f || m < nd) next[i] = sp.h_verdict[sr.r0 + m];
+            else next[i] = sp.h_bonus[i];
+            tmp_runs[(size_t) i] = {sr.seq, sr.r0, sr.n, sr.p0, false};
+            rollback_run_vec(tmp_runs, i, m + 1);
+            s_seqs[i] = sr.seq;
+            s_p0s[i] = sr.p0;
+            s_keeps[i] = m + 1;
+            s_r0s[i] = sr.r0;
+            kept_sum += m + 1;
+            st.drafts_offered += nd;
+            st.drafts_accepted += m;
+            for (int k = 0; k < nd && k <= m && k < 8; ++k) {
+                ++st.draft_reached[k];
+                if (k < m) ++st.draft_kept[k];
+            }
+        }
+        bool ok = true;
+        if (!sp.nospec && g.n_mtp > 0) {
+            ok = seed_drafter_multi(s_seqs, s_p0s, s_keeps, s_r0s, n, err);
+        }
+        spipe_point(0);
+        st.tokens += kept_sum;
+        ++pipe_tick_ctr;
+        pipe_tick_toks += kept_sum;
+        sp.runs.clear();
+        p.sv.clear();
+        p.T = 0;
+        if (pipe_live_n == 0) seq_unpark();
+        return ok;
     }
 
     bool step_multi(const int* sv, const int* tk, int T, std::string& err) {
@@ -22173,8 +23234,9 @@ struct Model::Impl {
     }
 
     // rollback() for a multi step's verify window (parked: its conversation's state in sqs): its first `keep` rows kept
-    void rollback_run(int i, int keep) {
-        const MRun& r = mruns[(size_t) i];
+    void rollback_run(int i, int keep) { rollback_run_vec(mruns, i, keep); }
+    void rollback_run_vec(const std::vector<MRun>& runs, int i, int keep) {
+        const MRun& r = runs[(size_t) i];
         SeqState& q = sqs[(size_t) r.seq];
         if (keep < r.n) {
             std::vector<RingBatch> rb(devs.size());
@@ -22467,6 +23529,31 @@ bool Model::pipe_feed_submit(int slot, int seq, const int* tokens, int n, bool w
 }
 bool Model::pipe_feed_complete(int slot, int* out_token, std::string& err) {
     return p_->pipe_feed_complete(slot, out_token, err);
+}
+bool Model::pipe_feed_multi_submit(int slot, const int* seqs, const int* const* tokens, const int* lens,
+                                   const bool* want_sample, int n_segs,
+                                   const float* temps, const float* top_ps, const int* top_ks, const float* min_ps,
+                                   const uint64_t* seeds, const uint64_t* counters, std::string& err) {
+    return p_->pipe_feed_multi_submit(slot, seqs, tokens, lens, want_sample, n_segs,
+                                      temps, top_ps, top_ks, min_ps, seeds, counters, err);
+}
+bool Model::pipe_feed_multi_complete(int slot, int* out_tokens, int n_samp, std::string& err) {
+    return p_->pipe_feed_multi_complete(slot, out_tokens, n_samp, err);
+}
+bool Model::pipe_tick_due() const { return p_->pipe_tick_due(); }
+void Model::pipe_tick() { p_->pipe_tick(); }
+bool Model::pipe_spec_ready() const { return p_->pipe_spec_ready(); }
+int Model::pipe_spec_slots() const { return p_->pipe_spec_slots(); }
+bool Model::pipe_spec_draft(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& drafts,
+                            std::vector<std::vector<float>>& conf, std::string& err) {
+    return p_->pipe_spec_draft(seqs, ys, n, drafts, conf, err);
+}
+bool Model::pipe_spec_submit(int slot, const int* seqs, const int* const* toks, const int* lens, int n,
+                             const VerifySpec* specs, std::string& err) {
+    return p_->pipe_spec_submit(slot, seqs, toks, lens, n, specs, err);
+}
+bool Model::pipe_spec_complete(int slot, int* accepted, int* next, std::string& err) {
+    return p_->pipe_spec_complete(slot, accepted, next, err);
 }
 bool Model::step_multi(const int* seqs, const int* tokens, int n, std::string& err) {
     return p_->step_multi(seqs, tokens, n, err);
