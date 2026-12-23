@@ -207,6 +207,11 @@ public:
     int seq_bound() const;
     int64_t seq_pos(int s) const;
     const std::vector<int32_t>& seq_tokens(int s) const;
+    /// Longest prefix <= limit clonable on-device from conversation src_seq (0 if none).
+    int64_t seq_clonable_prefix(int src_seq, int64_t limit) const;
+    /// Clone prefix <= limit from conversation src_seq into the bound conversation (zero-copy CUDA VMM CoW on full
+    /// 2 MiB chunks when DS4_KV_POOL=1 and DS4_PREFIX_COW=1, private D2D copy for the partial tail / fallback).
+    int64_t seq_copy_prefix(int src_seq, int64_t limit, std::string& err);
     /// One token into each of n conversations (distinct, n <= 16, each at its own next position) through the model
     /// together: the dense weights and the experts the rows share read once for all of them, each row's attention on
     /// its own conversation's rings and KV.  Row i's logits stay for sample_multi(i, ...), with the penalties

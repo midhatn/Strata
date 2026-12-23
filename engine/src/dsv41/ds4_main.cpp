@@ -482,6 +482,7 @@ struct Req {
     int pen_n = 0;
     float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
     std::string file;   // GENI: the pictures
+    std::string cache_key;   // optional OpenAI prompt_cache_key affinity tie-breaker
     std::vector<int> ids;
 };
 
@@ -629,6 +630,7 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "penalty_freq") r.pen_freq = std::strtof(v.c_str(), nullptr);
         else if (k == "penalty_present") r.pen_present = std::strtof(v.c_str(), nullptr);
         else if (k == "rid") r.rid = std::atoll(v.c_str());
+        else if (k == "cache_key") r.cache_key = v;
     }
     return !r.ids.empty() && (!geni || !r.file.empty());
 }
@@ -1143,7 +1145,26 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     // reused - in place, a checkpoint, or a kept conversation), prompt_piece (the next tokens of the rest read: one
     // conversation reads it in one piece, --parallel with STRATA_DS4_READ_PIECES a piece at a time with the other
     // conversations' tokens between) and prompt_end (the state's checkpoints)
-    const auto prompt_begin = [&](Req& r, bool geni, const std::string& tag, Prompt& P) -> bool {
+    static const bool prefix_share_on = [] {
+        const char* e = std::getenv("DS4_PREFIX_SHARE");
+        if (e == nullptr) e = std::getenv("STRATA_DS4_PREFIX_SHARE");
+        if (e == nullptr) e = std::getenv("MAYA_DS4_PREFIX_SHARE");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    static const bool prefix_inflight_on = [] {
+        const char* e = std::getenv("DS4_PREFIX_INFLIGHT");
+        if (e == nullptr) e = std::getenv("STRATA_DS4_PREFIX_INFLIGHT");
+        if (e != nullptr) return std::atoi(e) != 0;
+        return prefix_share_on;
+    }();
+    static const size_t prefix_inflight_min = [] {
+        const char* e = std::getenv("DS4_PREFIX_INFLIGHT_MIN");
+        if (e == nullptr) e = std::getenv("STRATA_DS4_PREFIX_INFLIGHT_MIN");
+        const long long v = e != nullptr ? std::atoll(e) : 1024LL;
+        return (size_t) std::max<long long>(16LL, v);
+    }();
+    const auto prompt_begin = [&](Req& r, bool geni, const std::string& tag, Prompt& P,
+                                  const std::vector<std::vector<Pic>>* all_held = nullptr) -> bool {
         const double t0 = now_ms();
         P.t0 = t0;
         std::vector<Pic>& pics = P.pics;
@@ -1182,12 +1203,54 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             if ((size_t) q.start < c && !same(pics, q)) c = (size_t) q.start;
         size_t from = 0;
         bool took = false, continued = false;   // (continued: the conversation goes on - its anchor stays)
+        auto try_seq_clone = [&](size_t floor_reuse) -> int64_t {
+            if (!prefix_share_on || !reuse || !pics.empty() || m.seq_count() <= 1 || r.ids.size() <= 1) return 0;
+            int clone_src = -1;
+            int64_t clone_len = 0;
+            for (int s = 0; s < m.seq_count(); ++s) {
+                if (s == m.seq_bound()) continue;
+                if (all_held != nullptr && (size_t) s < all_held->size() && !(*all_held)[(size_t) s].empty()) continue;
+                const auto& ot = m.seq_tokens(s);
+                size_t k = 0;
+                while (k < ot.size() && k < r.ids.size() - 1 && ot[k] == r.ids[k]) ++k;
+                if (k <= floor_reuse || k < 16) continue;
+                const int64_t cl = m.seq_clonable_prefix(s, (int64_t) k);
+                if (cl > (int64_t) floor_reuse && cl > clone_len) {
+                    clone_src = s;
+                    clone_len = cl;
+                }
+            }
+            if (clone_src < 0) return 0;
+            if (n_state > 0 && held.empty()) slot_put("");
+            std::string clone_err;
+            const double tc0 = now_ms();
+            const int64_t cloned = m.seq_copy_prefix(clone_src, clone_len, clone_err);
+            if (cloned > 0) {
+                static int clone_logs = 0;
+                if (clone_logs < 16) {
+                    ++clone_logs;
+                    std::fprintf(stderr,
+                                 "ds4: prefix share (DS4_PREFIX_SHARE=1): cloned %lld tok from seq %d -> seq %d in %.2f ms\n",
+                                 (long long) cloned, clone_src, m.seq_bound(), now_ms() - tc0);
+                }
+            } else if (!clone_err.empty()) {
+                std::fprintf(stderr, "ds4: prefix share fallback (%s)\n", clone_err.c_str());
+            }
+            return cloned;
+        };
         // the conversation continues, reused in place - a conversation has to be in the model first: a fresh engine
         // (the start of a run, so every restart) holds 0 tokens, and every prompt "continues" that to token 0; taken
         // as a continuation, the take below would never run for the folder's conversations, the case they are for
         if ((n_state > 0 || slot_max <= 0) && c == n_state && n_state < r.ids.size()) {   // (slots off: as before)
-            from = n_state;
-            continued = true;
+            const int64_t cloned = try_seq_clone(n_state);
+            if (cloned > 0) {
+                from = (size_t) cloned;
+                took = true;
+                continued = false;
+            } else {
+                from = n_state;
+                continued = true;
+            }
         }
         else {
             // CONVERSATION SLOTS: this prompt does not continue the conversation in the model - that one is set aside
@@ -1201,8 +1264,14 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             //  when it covers more than either)
             const int pi = prefix_find(r.ids, pics, rs > 0 ? (size_t) rs : 0);
             const size_t plen = pi >= 0 ? prefixes[(size_t) pi].tokens.size() : 0;
-            const size_t back = pics.empty() ? slot_take(r.ids, std::max(rs > 0 ? (size_t) rs : 0, plen), whole) : 0;
-            if (back > 0) {
+            const size_t local_floor = std::max<size_t>(plen, rs > 0 ? (size_t) rs : 0);
+            const size_t back = pics.empty() ? slot_take(r.ids, local_floor, whole) : 0;
+            const int64_t cloned = back == 0 ? try_seq_clone(local_floor) : 0;
+            if (cloned > 0) {
+                from = (size_t) cloned;
+                took = true;
+                continued = false;
+            } else if (back > 0) {
                 from = back;
                 took = true;
                 continued = whole;
@@ -1641,10 +1710,19 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         const int nseq = m.seq_count();
         std::vector<long long> seq_rid((size_t) nseq, -1);   // the request in each conversation (-1: idle)
         std::vector<uint64_t> seq_used((size_t) nseq, 0);    // (the least recently used goes first)
+        std::vector<std::string> seq_cache_key((size_t) nseq);   // prompt_cache_key affinity tie-breaker
         std::vector<std::vector<Pic>> held_of((size_t) nseq);   // the pictures each one holds (`held`: the bound one's)
         uint64_t use_clock = 0;
         std::vector<std::unique_ptr<Act>> acts;
         std::deque<std::string> waiting;   // GEN lines no conversation is free for yet
+        struct PrefixWait {
+            std::string ln;
+            long long rid = -1;
+            size_t prompt_len = 0;
+            long long leader_rid = -1;
+            size_t target_pos = 0;
+        };
+        std::deque<PrefixWait> prefix_wait;   // single-flight in-flight prefix waiters (DS4_PREFIX_INFLIGHT=1)
         std::deque<Act*> read_line;        // the prompts being read, in turn: a piece each, then to the back
         struct PipeGroup {
             int slot = 0;
@@ -1823,9 +1901,15 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         std::fflush(stdout);
         size_t in_air = pipe_wait.size();
         for (const PipeGroup& pg : pipe_q) in_air += pg.acts.size();
+        static const int pipe_spec_off_at = [] {
+            const char* v = std::getenv("DS4_PIPE_SPEC_OFF_AT");
+            if (v == nullptr) v = std::getenv("STRATA_DS4_PIPE_SPEC_OFF_AT");
+            return v != nullptr ? std::max(0, std::atoi(v)) : 8;
+        }();
+        const bool spec_yields_to_pipe = pipe_spec_off_at > 0 && (need.size() + in_air >= (size_t) pipe_spec_off_at);
         bool all_pipe_ok = true;
         for (Act* a : need) {
-            const bool want_s = (a->r.spec < 0 ? spec : a->r.spec != 0) && m.draft_block() > 0;
+            const bool want_s = !spec_yields_to_pipe && (a->r.spec < 0 ? spec : a->r.spec != 0) && m.draft_block() > 0;
             const bool has_pen = a->r.pen_n != 0 && (a->r.pen_repeat != 1.0f || a->r.pen_freq != 0.0f || a->r.pen_present != 0.0f);
             if (want_s || has_pen) { all_pipe_ok = false; break; }
         }
@@ -2041,10 +2125,17 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 std::fflush(stdout);
                 return;
             }
+            if (in.stopped(r.rid)) {
+                std::printf("DONE %lld 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", r.rid, r.ids.size());
+                std::fflush(stdout);
+                in.forget(r.rid);
+                return;
+            }
             // the conversation: the idle one the prompt reuses the most of (its whole state continued, else a
-            // checkpoint it can go back to), else an empty one, else the least recently used
+            // checkpoint it can go back to), else matching cache_key, else an empty one, else the least recently used
             int best = -1;
             int64_t best_u = -1;
+            bool best_kmatch = false;
             for (int s = 0; s < nseq; ++s) {
                 if (seq_rid[(size_t) s] >= 0) continue;
                 bind(s);
@@ -2054,22 +2145,94 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 int64_t u = 0;
                 if (!st.empty() && c == st.size() && st.size() < r.ids.size()) u = (int64_t) st.size();
                 else if (c > 0) u = std::max<int64_t>(0, m.restorable((int64_t) std::min(c, r.ids.size() - 1)));
+                const bool kmatch = !r.cache_key.empty() && seq_cache_key[(size_t) s] == r.cache_key;
                 const bool better = best < 0 || u > best_u ||
-                                    (u == best_u && (st.empty() != m.seq_tokens(best).empty()
-                                                         ? st.empty()
-                                                         : seq_used[(size_t) s] < seq_used[(size_t) best]));
-                if (better) best = s, best_u = u;
+                                    (u == best_u && (kmatch != best_kmatch
+                                                         ? kmatch
+                                                         : (st.empty() != m.seq_tokens(best).empty()
+                                                                ? st.empty()
+                                                                : seq_used[(size_t) s] < seq_used[(size_t) best])));
+                if (better) best = s, best_u = u, best_kmatch = kmatch;
             }
             if (best < 0) {   // (the server gives each conversation one request: a request over that waits)
                 waiting.push_front(ln);
                 return;
             }
+            // Single-flight in-flight prefix gate (DS4_PREFIX_INFLIGHT=1): if an active reading leader is prefilling
+            // a shared prefix >= prefix_inflight_min that beats our best already-clonable reuse, park until the leader
+            // checkpoints/completes that shared prefix, then wake and CoW-clone in < 0.5 ms!
+            if (prefix_share_on && prefix_inflight_on && reuse && !geni && r.ids.size() > prefix_inflight_min) {
+                size_t ready_reuse = best_u > 0 ? (size_t) best_u : 0u;
+                for (int s = 0; s < nseq; ++s) {
+                    const auto& ot = m.seq_tokens(s);
+                    size_t k = 0;
+                    while (k < ot.size() && k < r.ids.size() - 1 && ot[k] == r.ids[k]) ++k;
+                    if (k > ready_reuse && k >= 16) {
+                        const int64_t cl = m.seq_clonable_prefix(s, (int64_t) k);
+                        if (cl > (int64_t) ready_reuse) ready_reuse = (size_t) cl;
+                    }
+                }
+                Act* best_leader = nullptr;
+                size_t best_target = 0;
+                for (auto& up : acts) {
+                    if (!up->reading || up->done || up->ended || !up->P.pics.empty()) continue;
+                    size_t lcp = 0;
+                    const size_t cap = std::min(up->r.ids.size(), r.ids.size());
+                    while (lcp + 1 < cap && up->r.ids[lcp] == r.ids[lcp]) ++lcp;
+                    if (lcp < prefix_inflight_min || lcp <= ready_reuse) continue;
+                    // Pick an existing planned cut on the leader <= lcp (or prompt end - 1, or inject a shared mark)
+                    size_t target = 0;
+                    if (lcp == up->r.ids.size() - 1 && up->P.done < lcp) {
+                        target = lcp;
+                    } else {
+                        for (size_t ci = up->P.next_cut; ci < up->P.cuts.size(); ++ci) {
+                            const size_t cp = (size_t) up->P.cuts[ci].pos;
+                            if (cp <= lcp && cp > up->P.done && cp > target) target = cp;
+                        }
+                        if (target < prefix_inflight_min && up->P.done < lcp && m.marks_cap() > 0 && lcp < up->r.ids.size() - 1) {
+                            target = lcp;
+                        }
+                    }
+                    if (target >= prefix_inflight_min && target > ready_reuse && target > best_target) {
+                        best_leader = up.get();
+                        best_target = target;
+                    }
+                }
+                if (best_leader != nullptr) {
+                    // Ensure the leader actually checkpoints best_target if it is an interior point
+                    if (best_target < best_leader->r.ids.size() - 1 && m.marks_cap() > 0) {
+                        bool found_cut = false;
+                        for (size_t ci = best_leader->P.next_cut; ci < best_leader->P.cuts.size(); ++ci) {
+                            if ((size_t) best_leader->P.cuts[ci].pos == best_target) {
+                                best_leader->P.cuts[ci].shared = true;
+                                found_cut = true;
+                                break;
+                            }
+                        }
+                        if (!found_cut) {
+                            auto it = best_leader->P.cuts.begin() + (long) best_leader->P.next_cut;
+                            while (it != best_leader->P.cuts.end() && (size_t) it->pos < best_target) ++it;
+                            best_leader->P.cuts.insert(it, strata::ds4::MarkAt{(int64_t) best_target, true});
+                        }
+                    }
+                    prefix_wait.push_back({ln, r.rid, r.ids.size(), best_leader->r.rid, best_target});
+                    static int inflight_logs = 0;
+                    if (inflight_logs < 16) {
+                        ++inflight_logs;
+                        std::fprintf(stderr,
+                                     "ds4: prefix inflight gate (DS4_PREFIX_INFLIGHT=1): rid=%lld waits on leader rid=%lld (target=%zu tok, ready=%zu)\n",
+                                     r.rid, best_leader->r.rid, best_target, ready_reuse);
+                    }
+                    return;
+                }
+            }
             pipe_drain();
             bind(best);
             seq_used[(size_t) best] = ++use_clock;
+            seq_cache_key[(size_t) best] = r.cache_key;
             if (acts.empty()) m.begin_request();   // (DISK_SKIP_AUTO: between requests only - none runs now)
             const long long rid = r.rid;
-            if (!prompt_begin(r, geni, " " + std::to_string(rid), a->P)) {
+            if (!prompt_begin(r, geni, " " + std::to_string(rid), a->P, &held_of)) {
                 in.forget(rid);
                 return;
             }
@@ -2077,7 +2240,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             a->reading = true;
             static const bool pipe_pf_admit = std::getenv("DS4_PIPE_PREFILL") == nullptr || std::atoi(std::getenv("DS4_PIPE_PREFILL")) != 0;
             const bool no_pen_admit = r.pen_n == 0 || (r.pen_repeat == 1.0f && r.pen_freq == 0.0f && r.pen_present == 0.0f);
-            const bool defer_pipe_pf = pipe_pf_admit && m.pipe_ready() && a->P.pics.empty() && a->P.cuts.empty() &&
+            const bool defer_pipe_pf = pipe_pf_admit && m.pipe_ready() && a->P.pics.empty() && a->P.next_cut >= a->P.cuts.size() &&
                                        no_pen_admit && r.ids.size() > a->P.done && (r.ids.size() - a->P.done <= 256);
             if ((!read_pieces && !defer_pipe_pf) || !a->P.pics.empty()) {   // (pictures: the prompt whole now)
                 read_turn(*a, r.ids.size(), false);
@@ -2112,6 +2275,39 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 admit(g);
             }
         };
+        const auto release_prefix_waiters = [&]() -> bool {
+            if (prefix_wait.empty()) return false;
+            bool woke = false;
+            std::deque<PrefixWait> stay;
+            std::vector<std::string> ready_lns;
+            while (!prefix_wait.empty()) {
+                PrefixWait w = std::move(prefix_wait.front());
+                prefix_wait.pop_front();
+                if (quit || in.stopped(w.rid)) {
+                    std::printf("DONE %lld 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", w.rid, w.prompt_len);
+                    std::fflush(stdout);
+                    in.forget(w.rid);
+                    continue;
+                }
+                const Act* ldr = nullptr;
+                for (const auto& up : acts) {
+                    if (up->r.rid == w.leader_rid) { ldr = up.get(); break; }
+                }
+                const bool leader_ready = (ldr == nullptr) || !ldr->reading || ldr->done || ldr->ended ||
+                                          ldr->P.done >= w.target_pos;
+                if (leader_ready) {
+                    ready_lns.push_back(std::move(w.ln));
+                    woke = true;
+                } else {
+                    stay.push_back(std::move(w));
+                }
+            }
+            prefix_wait = std::move(stay);
+            // Push woken waiters to the front of waiting in arrival order so they clone immediately
+            for (auto it = ready_lns.rbegin(); it != ready_lns.rend(); ++it)
+                waiting.push_front(std::move(*it));
+            return woke;
+        };
         // the next prompt in line reads a piece (its first token picked once it is all read), then goes to the back.
         // Alone - no other prompt read, no answer running - the rest of it in one run, the pipeline full throughout,
         // until a line comes (a request: the run ends at the next chunk all stages reach, and pieces again)
@@ -2126,7 +2322,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     Act* x = read_line.front();
                     read_line.pop_front();
                     const bool no_pen = x->r.pen_n == 0 || (x->r.pen_repeat == 1.0f && x->r.pen_freq == 0.0f && x->r.pen_present == 0.0f);
-                    const bool ok_e = !x->done && x->reading && x->P.pics.empty() && x->P.cuts.empty() && no_pen &&
+                    const bool ok_e = !x->done && x->reading && x->P.pics.empty() && x->P.next_cut >= x->P.cuts.size() && no_pen &&
                                       (x->r.ids.size() > x->P.done) && (x->r.ids.size() - x->P.done <= 256);
                     if (ok_e) elig.push_back(x);
                     else rest.push_back(x);
@@ -2248,16 +2444,18 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 else finish_act(*a);
                 freed = true;
             }
-            if (freed) admit_waiting();
+            const bool woke_prefix = release_prefix_waiters();
+            if (freed || woke_prefix) admit_waiting();
             if (!acts.empty()) {
                 queue_turn();
                 return;
             }
             if (quit) {
+                release_prefix_waiters();
                 eng.stop();
                 return;
             }
-            if (waiting.empty()) {
+            if (waiting.empty() && prefix_wait.empty()) {
                 m.save_profile();
                 settle_start();   // (nothing in flight: this is the idle)
             }
