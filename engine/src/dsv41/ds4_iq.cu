@@ -2279,7 +2279,7 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
             return mv(oth, no, s);
         }
     }
-    // the jobs by type, up to kMaxJobs a launch
+    // the jobs by type, up to kMaxJobs a launch; slice ncol > 16 into 16-col passes (kWin=64 safe)
     bool done[64] = {};
     if (n > 64) return false;
     for (int i = 0; i < n; ++i)
@@ -2289,19 +2289,36 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
             int nj = 0, max_n = 0, max_c = 1;
             for (int k = i; k < n && nj < kMaxJobs; ++k) {
                 if (done[k] || jobs[k].type != t) continue;
-                if (jobs[k].k % 256 != 0 || jobs[k].ncol < 1 || jobs[k].ncol > 16) return false;
+                if (jobs[k].k % 256 != 0 || jobs[k].ncol < 1) return false;
                 J.j[nj++] = jobs[k];
                 max_n = std::max(max_n, jobs[k].n);
                 max_c = std::max(max_c, jobs[k].ncol);
                 done[k] = true;
             }
-#define MV_(T) mv_nc<T>(J, nj, max_n, max_c, s)
-            switch (t) {   // the experts' types and the dense matrices' 5- and 6-bit ones
-                case kQ5_K: MV_(kQ5_K); break;
-                case kQ6_K: MV_(kQ6_K); break;
-                default: DS4_IQ_SWITCH(t, MV_)
-            }
+            for (int c0 = 0; c0 < max_c; c0 += 16) {
+                Jobs JS{};
+                int snj = 0, smax_n = 0, smax_c = 1;
+                for (int j = 0; j < nj; ++j) {
+                    if (J.j[j].ncol <= c0) continue;
+                    MvJob b = J.j[j];
+                    const int nc = std::min(16, b.ncol - c0);
+                    b.xq += (size_t) c0 * (size_t) b.k;
+                    b.xd += (size_t) c0 * (size_t) (b.k / 32);
+                    b.y += (size_t) c0 * b.ycs;
+                    b.ncol = nc;
+                    JS.j[snj++] = b;
+                    smax_n = std::max(smax_n, b.n);
+                    smax_c = std::max(smax_c, nc);
+                }
+                if (snj == 0) continue;
+#define MV_(T) mv_nc<T>(JS, snj, smax_n, smax_c, s)
+                switch (t) {   // the experts' types and the dense matrices' 5- and 6-bit ones
+                    case kQ5_K: MV_(kQ5_K); break;
+                    case kQ6_K: MV_(kQ6_K); break;
+                    default: DS4_IQ_SWITCH(t, MV_)
+                }
 #undef MV_
+            }
         }
     return true;
 }

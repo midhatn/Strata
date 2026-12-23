@@ -28,6 +28,6 @@ struct MoeWin {
     float limit = 0.0f;
     size_t down_off = 0;
 };
-constexpr int kMaxWinTokens = kMaxMvCols;   // the window's tokens moe_win_experts groups (16 x 8 entries)
+constexpr int kMaxWinTokens = 64;   // matches dsv41 kWin (64 x 8 = 512 entries)
 void moe_win_group(const MoeWin& w, cudaStream_t s);
 }  // namespace strata::dsv41k::glmf
