@@ -242,6 +242,18 @@ public:
                      std::vector<std::vector<float>>& conf, std::string& err);
     bool verify_multi(int i, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                       uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err);
+    struct VerifySpec {
+        const std::vector<int>* drafts = nullptr;
+        float temperature = 0.0f, top_p = 1.0f, min_p = 0.0f;
+        int top_k = 0;
+        uint64_t seed = 0, counter = 0;
+        int pen_n = 0;
+        float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
+    };
+    /// Batched 1-sync verdict + batched rollback + single-pass drafter seeding for all n open verify windows.
+    bool verify_multi_batch(const VerifySpec* specs, int n, int* accepted, int* next, std::string& err);
+    /// Clear any cached drafter proposal distribution (e.g. before verifying prompt-lookup drafts at temperature > 0).
+    void clear_draft_q();
     int verify_max() const;   // the rows a window or a multi step takes at most
 
     void reset();

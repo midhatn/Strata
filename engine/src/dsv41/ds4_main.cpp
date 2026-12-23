@@ -1905,23 +1905,29 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 dys.push_back(a.tok);
                 dix.push_back(i);
             }
-            // their drafts: in one drafter pass where they fit one (Model::draft_multi), else one after another (the
-            // drafter's argmax either way: verify_multi takes each draft as a point)
+            // Grouped batched drafting (<= grp_max convs per draft_multi pass so >win_max/d_block never collapses
+            // to serial per-conversation drafts).
             const int nd = (int) dsv.size();
-            if (nd > 1 && m.can_draft_multi(dsv.data(), nd)) {
-                std::vector<std::vector<int>> dd;
-                std::vector<std::vector<float>> cc;
-                failed = !m.draft_multi(dsv.data(), dys.data(), nd, dd, cc, err);
-                for (int j = 0; j < nd && !failed; ++j) {
-                    drafts[(size_t) dix[(size_t) j]] = std::move(dd[(size_t) j]);
-                    confs[(size_t) dix[(size_t) j]] = std::move(cc[(size_t) j]);
+            const int db = std::max(1, m.draft_block());
+            const int grp_max = std::max(1, vmax / db);
+            for (int g0 = 0; g0 < nd && !failed; g0 += grp_max) {
+                const int gn = std::min(grp_max, nd - g0);
+                if (gn > 1 && m.can_draft_multi(dsv.data() + g0, gn)) {
+                    std::vector<std::vector<int>> dd;
+                    std::vector<std::vector<float>> cc;
+                    failed = !m.draft_multi(dsv.data() + g0, dys.data() + g0, gn, dd, cc, err);
+                    for (int j = 0; j < gn && !failed; ++j) {
+                        drafts[(size_t) dix[(size_t) (g0 + j)]] = std::move(dd[(size_t) j]);
+                        confs[(size_t) dix[(size_t) (g0 + j)]] = std::move(cc[(size_t) j]);
+                    }
+                } else {
+                    for (int j = 0; j < gn && !failed; ++j) {
+                        bind(dsv[(size_t) (g0 + j)]);
+                        failed = !m.draft(dys[(size_t) (g0 + j)], drafts[(size_t) dix[(size_t) (g0 + j)]],
+                                          confs[(size_t) dix[(size_t) (g0 + j)]], err);
+                    }
                 }
-            } else
-                for (int j = 0; j < nd && !failed; ++j) {
-                    bind(dsv[(size_t) j]);
-                    failed = !m.draft(dys[(size_t) j], drafts[(size_t) dix[(size_t) j]], confs[(size_t) dix[(size_t) j]],
-                                      err);
-                }
+            }
             for (int i = 0; i < nn && !failed; ++i) {
                 if (!tried[(size_t) i]) continue;
                 Act& a = *need[(size_t) i];
@@ -1966,27 +1972,40 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     sv[(size_t) i] = need[(size_t) i]->seq;
                 }
                 if (!m.step_multi_spec(sv.data(), tp.data(), lens.data(), nn, err)) cancel_all();
-                else
+                else {
+                    std::vector<strata::ds4::Model::VerifySpec> vsp((size_t) nn);
+                    std::vector<int> vaccs((size_t) nn, 0), vnext((size_t) nn, -1);
                     for (int i = 0; i < nn; ++i) {
                         Act& a = *need[(size_t) i];
-                        const std::vector<int>& d = drafts[(size_t) i];
-                        penalties(a.r);
-                        int acc = 0, next = -1;
-                        if (!m.verify_multi(i, d, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed, a.counter,
-                                            acc, next, err)) {
-                            cancel_all();
-                            break;
-                        }
-                        a.counter += (unsigned long long) acc + 1;
-                        a.d_off += (long long) d.size();
-                        a.d_acc += acc;
-                        a.cool = tried[(size_t) i] && d.empty();
-                        a.got.assign(d.begin(), d.begin() + acc);
-                        a.got.push_back(next);
-                        std::reverse(a.got.begin(), a.got.end());
-                        a.tok = a.got.back();
-                        a.got.pop_back();
+                        vsp[(size_t) i].drafts = &drafts[(size_t) i];
+                        vsp[(size_t) i].temperature = a.r.temperature;
+                        vsp[(size_t) i].top_p = a.r.top_p;
+                        vsp[(size_t) i].top_k = a.r.top_k;
+                        vsp[(size_t) i].min_p = a.r.min_p;
+                        vsp[(size_t) i].seed = a.r.seed;
+                        vsp[(size_t) i].counter = a.counter;
+                        vsp[(size_t) i].pen_n = a.r.pen_n;
+                        vsp[(size_t) i].pen_repeat = a.r.pen_repeat;
+                        vsp[(size_t) i].pen_freq = a.r.pen_freq;
+                        vsp[(size_t) i].pen_present = a.r.pen_present;
                     }
+                    if (!m.verify_multi_batch(vsp.data(), nn, vaccs.data(), vnext.data(), err)) cancel_all();
+                    else
+                        for (int i = 0; i < nn; ++i) {
+                            Act& a = *need[(size_t) i];
+                            const std::vector<int>& d = drafts[(size_t) i];
+                            const int acc = vaccs[(size_t) i], next = vnext[(size_t) i];
+                            a.counter += (unsigned long long) acc + 1;
+                            a.d_off += (long long) d.size();
+                            a.d_acc += acc;
+                            a.cool = tried[(size_t) i] && d.empty();
+                            a.got.assign(d.begin(), d.begin() + acc);
+                            a.got.push_back(next);
+                            std::reverse(a.got.begin(), a.got.end());
+                            a.tok = a.got.back();
+                            a.got.pop_back();
+                        }
+                }
             }
             }   // end batch slice loop
         }

@@ -210,6 +210,7 @@ void ext_to_ring_runs(const RingRuns& r, const uint16_t* ext, int n, int d, cuda
 struct FinishRows {
     int pos[kWin] = {};
     int dst[kWin] = {};
+    const int* pos_ptr = nullptr;   // optional device [T] positions for CUDA-graph-dynamic multi-slot MTP
 };
 bool finish_rows(float* x, int n_vec, int len, long long stride, const Finish& f, const FinishRows& r, cudaStream_t s);
 struct IotaRows {
@@ -323,9 +324,19 @@ void markov_share(float* logits, const uint16_t* H, const uint16_t* erow, int vn
 void argmax_share(const float* row, int vn, int v0, unsigned* slot, unsigned seq, cudaStream_t s);
 void markov_pick(const unsigned* slots, int nm, unsigned seq, int* tok, const uint16_t* E, uint16_t* erow, int R,
                  cudaStream_t s);
+/// Batched multi-conversation Markov step: reads H ONCE across all n conversations at draft step `step` (0..T-1).
+void markov_share_batch(float* logits_base, size_t row_stride, const uint16_t* H, const uint16_t* erows,
+                        int n, int T, int step, int vn, int R, cudaStream_t s);
+void argmax_share_batch(const float* logits_base, size_t row_stride, int n, int T, int step, int vn, int v0,
+                        unsigned* slots_base, int nm, int m, unsigned seq, cudaStream_t s);
+void markov_pick_batch(const unsigned* slots_base, int n, int T, int step, int W, int nm, unsigned seq,
+                       int* toks_base, const uint16_t* E, uint16_t* erows_base, int R, cudaStream_t s);
 /// The DSpark confidence: out[t] = sigmoid(w . [x[t] | E[tok[t]]]) (x rows dim floats, w F32 [dim + R]).
 void confidence(const float* x, const uint16_t* E, const int* tok, const float* w, int T, int dim, int R, float* out,
                 cudaStream_t s);
+/// Batched multi-conversation confidence: n conversations x T rows in one launch (toks laid out stride W = T + 1).
+void confidence_multi(const float* x, const uint16_t* E, const int* toks, const float* w, int n, int T, int W,
+                      int dim, int R, float* out, cudaStream_t s);
 
 /// The pipeline's hand-offs and tensor parallelism, through host-mapped memory (these cards copy peer to peer only
 /// through the driver's staging).  xfer_put copies up to 4 segments (16-byte multiples, 16-byte aligned) device ->

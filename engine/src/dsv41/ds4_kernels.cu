@@ -263,7 +263,8 @@ template <bool kPack = false>
 __global__ void __launch_bounds__(kThreads) finish_rows_kernel(float* x, int len, long long stride, Finish f,
                                                                FinishRows fr) {
     const int v = (int) blockIdx.x, row = v / f.vpp;
-    finish_vec<kPack>(x + (long long) v * stride, len, f, fr.pos[row],
+    const int pos = fr.pos_ptr != nullptr ? fr.pos_ptr[row] : fr.pos[row];
+    finish_vec<kPack>(x + (long long) v * stride, len, f, pos,
                       f.dst != nullptr ? f.dst + ((long long) fr.dst[row] * f.vpp + v % f.vpp) * f.dst_stride : nullptr, v);
 }
 
@@ -2296,6 +2297,143 @@ __global__ void __launch_bounds__(1024) confidence_kernel(const float* __restric
     a = block_sum(a);
     if (threadIdx.x == 0) out[t] = 1.0f / (1.0f + expf(-a));
 }
+
+// Batched multi-conversation Markov share: reads H[v, :] ONCE for all n conversations in [c0, c0 + nc) at step `step`.
+template <int MAX_N>
+__global__ void __launch_bounds__(kThreads) markov_share_batch_kernel(
+    float* __restrict__ logits_base, size_t row_stride, const uint16_t* __restrict__ H,
+    const uint16_t* __restrict__ erows, int c0, int nc, int T, int step, int vn, int R) {
+    extern __shared__ float er[];   // [nc][R]
+    const int tot = nc * R;
+    const uint16_t* esrc = erows + (size_t) c0 * R;
+    for (int i = threadIdx.x; i < tot; i += blockDim.x) er[i] = bf16f(esrc[i]);
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    const int v = blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
+    if (v >= vn) return;
+    const uint16_t* hr = H + (size_t) v * R;
+    float a[MAX_N];
+#pragma unroll
+    for (int s = 0; s < MAX_N; ++s) a[s] = 0.0f;
+    for (int c = lane * 8; c < R; c += 32 * 8) {
+        const uint4 q = *(const uint4*) (hr + c);
+        const __half2* hp = (const __half2*) &q;
+        float2 fv[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) fv[i] = __half22float2(hp[i]);
+        for (int s = 0; s < nc; ++s) {
+            const float* es = er + (size_t) s * R + c;
+            float acc = a[s];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) acc += fv[i].x * es[2 * i] + fv[i].y * es[2 * i + 1];
+            a[s] = acc;
+        }
+    }
+    for (int s = 0; s < nc; ++s) {
+        const float sum = warp_sum(a[s]);
+        if (lane == 0) logits_base[(size_t) ((c0 + s) * T + step) * row_stride + v] += sum;
+    }
+}
+
+__global__ void __launch_bounds__(1024) argmax_share_batch_kernel(
+    const float* __restrict__ logits_base, size_t row_stride, int n, int T, int step,
+    int vn, int v0, unsigned* slots_base, int nm, int m, unsigned seq) {
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    const int c = (int) blockIdx.x;
+    if (c >= n) return;
+    const int r = c * T + step;
+    const float* row = logits_base + (size_t) r * row_stride;
+    unsigned* slot = slots_base + ((size_t) r * nm + m) * 4;
+
+    float bv = __int_as_float(0xff800000);
+    int bi = 0x7fffffff;
+    if ((((uintptr_t) row & 15u) == 0u) && (vn >= 4)) {
+        const int vn4 = vn >> 2;
+        const float4* r4 = (const float4*) row;
+        for (int q = threadIdx.x; q < vn4; q += blockDim.x) {
+            const float4 f = r4[q];
+            const int b = q << 2;
+            if (f.x > bv) bv = f.x, bi = b;
+            if (f.y > bv) bv = f.y, bi = b + 1;
+            if (f.z > bv) bv = f.z, bi = b + 2;
+            if (f.w > bv) bv = f.w, bi = b + 3;
+        }
+        for (int i = (vn4 << 2) + (int) threadIdx.x; i < vn; i += blockDim.x) {
+            const float x = row[i];
+            if (x > bv) bv = x, bi = i;
+        }
+    } else {
+        for (int i = threadIdx.x; i < vn; i += blockDim.x) {
+            const float x = row[i];
+            if (x > bv) bv = x, bi = i;
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
+    }
+    if ((threadIdx.x & 31) == 0) sv[threadIdx.x >> 5] = bv, si[threadIdx.x >> 5] = bi;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int w = 1; w < (int) (blockDim.x >> 5); ++w)
+            if (sv[w] > bv || (sv[w] == bv && si[w] < bi)) bv = sv[w], bi = si[w];
+        slot[0] = __float_as_uint(bv);
+        slot[1] = (unsigned) (v0 + (bi == 0x7fffffff ? 0 : bi));
+        __threadfence_system();
+        *(volatile unsigned*) (slot + 2) = seq;
+    }
+}
+
+__global__ void __launch_bounds__(256) markov_pick_batch_kernel(
+    const unsigned* slots_base, int n, int T, int step, int W, int nm, unsigned seq,
+    int* toks_base, const uint16_t* E, uint16_t* erows_base, int R) {
+    __shared__ int pick;
+    const int c = (int) blockIdx.x;
+    if (c >= n) return;
+    const int r = c * T + step;
+    const unsigned* slots = slots_base + (size_t) r * nm * 4;
+    if ((int) threadIdx.x < nm)
+        while ((int) (*(volatile const unsigned*) (slots + (size_t) threadIdx.x * 4 + 2) - seq) < 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            __nanosleep(32);
+#endif
+        }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float bv = __int_as_float(0xff800000);
+        int bi = 0x7fffffff;
+        for (int m = 0; m < nm; ++m) {
+            const float v = __uint_as_float(*(volatile const unsigned*) (slots + (size_t) m * 4));
+            const int i = (int) *(volatile const unsigned*) (slots + (size_t) m * 4 + 1);
+            if (v > bv || (v == bv && i < bi)) bv = v, bi = i;
+        }
+        pick = bi;
+        toks_base[(size_t) c * W + step + 1] = bi;
+    }
+    __syncthreads();
+    uint16_t* erow = erows_base + (size_t) c * R;
+#if defined(STRATA_USE_HIP)
+    for (int i = threadIdx.x; i < R; i += blockDim.x) erow[i] = E[(size_t) pick * R + i];
+#else
+    for (int i = threadIdx.x; i < R; i += blockDim.x) erow[i] = __ldcv(E + (size_t) pick * R + i);
+#endif
+}
+
+__global__ void __launch_bounds__(1024) confidence_multi_kernel(
+    const float* __restrict__ x, const uint16_t* __restrict__ E, const int* __restrict__ toks,
+    const float* __restrict__ w, int T, int W, int dim, int R, float* __restrict__ out) {
+    const int r = (int) blockIdx.x;
+    const int c = r / T, i = r % T;
+    const float* xt = x + (size_t) r * dim;
+    const uint16_t* er = E + (size_t) toks[(size_t) c * W + i] * R;
+    float a = 0.0f;
+    for (int k = threadIdx.x; k < dim + R; k += blockDim.x) a += w[k] * (k < dim ? xt[k] : bf16f(er[k - dim]));
+    a = block_sum(a);
+    if (threadIdx.x == 0) out[r] = 1.0f / (1.0f + expf(-a));
+}
+
 
 // ---------------------------------------------------------------- engram
 // ggml's IQ4_NL: a block of 32 values is 18 bytes, an fp16 d then 16 packed nibble bytes; the low nibble of qs[j] is
@@ -4334,6 +4472,35 @@ void markov_pick(const unsigned* slots, int nm, unsigned seq, int* tok, const ui
                  cudaStream_t s) {
     strata_ds4_launch(markov_pick_kernel, 1, 256, 0, s, slots, nm, seq, tok, E, erow, R);
 }
+void markov_share_batch(float* logits_base, size_t row_stride, const uint16_t* H, const uint16_t* erows,
+                        int n, int T, int step, int vn, int R, cudaStream_t s) {
+    const int grid = cdiv(vn, kThreads / 32);
+    for (int c0 = 0; c0 < n; c0 += 12) {
+        const int nc = std::min(12, n - c0);
+        const size_t smem = (size_t) nc * (size_t) R * sizeof(float);
+        if (nc <= 4)
+            strata_ds4_launch(markov_share_batch_kernel<4>, grid, kThreads, smem, s, logits_base, row_stride, H, erows,
+                              c0, nc, T, step, vn, R);
+        else if (nc <= 8)
+            strata_ds4_launch(markov_share_batch_kernel<8>, grid, kThreads, smem, s, logits_base, row_stride, H, erows,
+                              c0, nc, T, step, vn, R);
+        else
+            strata_ds4_launch(markov_share_batch_kernel<12>, grid, kThreads, smem, s, logits_base, row_stride, H, erows,
+                              c0, nc, T, step, vn, R);
+    }
+}
+void argmax_share_batch(const float* logits_base, size_t row_stride, int n, int T, int step, int vn, int v0,
+                        unsigned* slots_base, int nm, int m, unsigned seq, cudaStream_t s) {
+    if (n > 0)
+        strata_ds4_launch(argmax_share_batch_kernel, (unsigned) n, 1024, 0, s, logits_base, row_stride, n, T, step,
+                          vn, v0, slots_base, nm, m, seq);
+}
+void markov_pick_batch(const unsigned* slots_base, int n, int T, int step, int W, int nm, unsigned seq,
+                       int* toks_base, const uint16_t* E, uint16_t* erows_base, int R, cudaStream_t s) {
+    if (n > 0)
+        strata_ds4_launch(markov_pick_batch_kernel, (unsigned) n, 256, 0, s, slots_base, n, T, step, W, nm, seq,
+                          toks_base, E, erows_base, R);
+}
 void confidence(const float* x, const uint16_t* E, const int* tok, const float* w, int T, int dim, int R, float* out,
                 cudaStream_t s) {
 #if defined(STRATA_METAL)
@@ -4341,6 +4508,11 @@ void confidence(const float* x, const uint16_t* E, const int* tok, const float* 
     if (strata::dsv41::metal_host::confidence(x, E, tok, w, T, dim, R, out)) return;
 #endif
     strata_ds4_launch(confidence_kernel, T, 1024, 0, s, x, E, tok, w, dim, R, out);
+}
+void confidence_multi(const float* x, const uint16_t* E, const int* toks, const float* w, int n, int T, int W,
+                      int dim, int R, float* out, cudaStream_t s) {
+    if (n > 0 && T > 0)
+        strata_ds4_launch(confidence_multi_kernel, (unsigned) (n * T), 1024, 0, s, x, E, toks, w, T, W, dim, R, out);
 }
 
 void engram_dequant(const uint8_t* rows, const uint8_t* scales, int n, int hd, float* out, cudaStream_t s, int fmt,
