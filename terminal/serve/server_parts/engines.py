@@ -874,6 +874,15 @@ def parallel_args(cfg: dict, args: list[str], *, components=None, ram_gb: float 
         if isinstance(n, int) and not isinstance(n, bool) and n >= 1:
             args[args.index("--batch") + 1] = str(min(n, SPLIT_MAX_LANES))
         return []
+    if cfg.get("arch") in ("deepseek41", "deepseek4", "deepseek-v4.1-flash"):
+        # DeepSeek-V4.1-Flash-1214 supports native 1..128 continuous batching (`--parallel 1..128`).
+        if "--parallel" in args or "--batch" in args or "--slots" in args:
+            return []
+        n = cfg.get("parallel")
+        if isinstance(n, bool) or not isinstance(n, int) or n <= 1:
+            return []
+        from strata_control import dsv41_family as _dsv41_fam
+        return ["--parallel", str(min(n, _dsv41_fam.PARALLEL_MAX))]
     if cfg.get("arch") in ("inkling2_loop", "inkling2", "inkling2_loop_text", "muse-glimmer"):
         # Inkling-2-Mini and Muse-Glimmer support native 1..64 continuous batching (`--parallel 1..64`).
         if "--parallel" in args or "--batch" in args or "--slots" in args:

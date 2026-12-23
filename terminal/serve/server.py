@@ -1035,6 +1035,8 @@ class StrataEngine:
         self.nemochonk_engine = nemochonk_kind.is_nemochonk_exe(exe)   # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties; min_p is taken
         self.muse_engine = muse or muse_kind.is_muse_exe(exe)   # Muse Glimmer 30B (serve/muse_kind.py): the arch or program name says it
         self.dsv41_engine = dsv41_kind.is_dsv41_exe(exe)        # DeepSeek-V4.1-Flash-1214 (serve/dsv41_kind.py): direct GGUF + Engram + DSpark-3 + Vision
+        self.dsv41_multi = 0                                     # READY ... multi=N: engine concurrent conversations (GEN rid=<id>)
+        self.turn_id = dsv41_kind.fam.USER_TOKEN_ID if self.dsv41_engine else self.TURN_ID
         self._shape_muse = muse                               # restart() and the retries below build again from this instance
         self.stat = {}                   # the last request's STAT line (Ling / NemoChonk: lookahead hit rate, bytes per token, tok/s), see ling32_kind.parse_stat
         self.session_save_reclaim = '--session-save-reclaim' in args
@@ -1138,6 +1140,14 @@ class StrataEngine:
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
+                for tok in f[2:]:
+                    if tok.startswith("multi="):
+                        try:
+                            n = int(tok[6:])
+                        except ValueError:
+                            n = 0
+                        if self.dsv41_engine and n > 1:
+                            self.dsv41_multi = n
                 break
         loading.set()
         if self.max_context <= 0:
@@ -1247,6 +1257,8 @@ class StrataEngine:
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
         asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots", "--parallel") if k in args), 0)
         self.batch = int(self.info.get("batch_slots") or 0)
+        if self.dsv41_multi > 1:
+            self.batch = self.dsv41_multi
         if asked and self.batch != asked:
             print(f"[strata] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
                   "(its log says why)", flush=True)
@@ -1283,6 +1295,7 @@ class StrataEngine:
         self.slot_prompt: list[list[int]] = [[] for _ in range(self.batch)]
         self.slot_used = [0.0] * self.batch
         self.slot_live: list[dict | None] = [None] * self.batch   # /metrics: the request in each slot
+        self._dsv41_rids: dict[int, int] = {}            # --parallel: request id (rid) -> server slot, for _pump's routing
         # #1012: the admission state belongs to the server, not to one engine process.  restart() runs this again
         # while requests still wait on it (they hold these very objects), so it is made once and kept: new ones
         # would leave the waiters on a lock and a condition nobody notifies, with their counts missing from the
@@ -1309,10 +1322,41 @@ class StrataEngine:
             fields[k] = int(v) if v.lstrip("-").isdigit() else v
         self.info.update(fields)
 
+    def _route_dsv41_multi(self, line, slot_q, slot_busy, rids) -> bool:
+        """Route a `strata-dsv41 --parallel N` line to its request's slot queue.  Its lines carry the request id after the
+        keyword (`T <rid> <id>`, `PP <rid> ...`, `DONE <rid> ...`, `ERR <rid> ...`); an untagged ERR belongs to the
+        engine and goes to every running request, and STAT/NOTE are engine telemetry with no reader on the batch path."""
+        f = line.split()
+        if not f:
+            return False
+        k = f[0]
+        tagged = k in ("T", "PP", "DONE") or (k == "ERR" and len(f) >= 2 and f[1].lstrip("-").isdigit())
+        if tagged:
+            if len(f) < 2 or not f[1].lstrip("-").isdigit():
+                return True
+            rid = int(f[1])
+            b = rids.get(rid)
+            if b is None or not (0 <= b < len(slot_q)) or not slot_busy[b]:
+                self.stale_frames = getattr(self, "stale_frames", 0) + 1
+                btrace("stale frame dropped", line.strip()[:60])
+                return True
+            slot_q[b].put(line)
+            return True
+        if k == "ERR":
+            for b in range(len(slot_q)):
+                if slot_busy[b]:
+                    slot_q[b].put(line)
+            return True
+        if k in ("STAT", "NOTE"):
+            return True
+        return False
+
     def _pump(self):
         proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
         slot_q = self.slot_q
         slot_busy = self.slot_busy                      # this process's (a restart makes new ones)
+        dsv41_multi = getattr(self, "dsv41_multi", 0) > 1
+        dsv41_rids = getattr(self, "_dsv41_rids", {})
         log = getattr(self, "log", None)                # retain this process's log across a restart
         line = None
         for line in proc.stdout:
@@ -1348,6 +1392,8 @@ class StrataEngine:
                 sample = parse_stage_in_flight_sample(line)
                 if sample is not None and self.proc is proc:
                     self.terminal_stage_sample = {**sample, "observed_monotonic": time.monotonic()}
+                continue
+            if dsv41_multi and self._route_dsv41_multi(line, slot_q, slot_busy, dsv41_rids):
                 continue
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
@@ -1588,6 +1634,7 @@ class StrataEngine:
                     self.last[key] = int(value)
                 except ValueError:
                     pass
+        return self.last
 
     @contextlib.contextmanager
     def _exclusive_control(self):
@@ -1687,7 +1734,7 @@ class StrataEngine:
         return keys
 
     @staticmethod
-    def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, nemochonk: bool = False, muse: bool = False) -> str:
+    def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, nemochonk: bool = False, muse: bool = False, dsv41: bool = False) -> str:
         if muse:
             keys = ""
             t = sampling.get("temperature")
@@ -1845,6 +1892,18 @@ class StrataEngine:
             pn = prefix.get("tokens")
             if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
                 keys += f" pin={pn}"
+        if dsv41:
+            sh = sampling.get("strata_dsv41_shared")
+            if isinstance(sh, int) and not isinstance(sh, bool) and sh > 0:
+                keys += f" shared={sh}"
+            mks = sampling.get("strata_dsv41_marks")
+            if isinstance(mks, (list, tuple)) and mks:
+                valid_mks = [int(x) for x in mks if isinstance(x, int) and not isinstance(x, bool) and x > 0]
+                if valid_mks:
+                    keys += " marks=" + ",".join(str(x) for x in valid_mks)
+            ck = sampling.get("prompt_cache_key")
+            if isinstance(ck, str) and ck.strip():
+                keys += " cache_key=" + hashlib.sha256(ck.encode("utf-8")).hexdigest()[:24]
         # logprobs: the engine writes an `LP` line after each `T` line (an engine without them ignores
         # the key, so an older engine answers exactly as it did).  Absent = no LP lines at all.
         k = top_logprobs(sampling)
@@ -3109,10 +3168,11 @@ class StrataEngine:
             if n >= 1 and len(prompt) > n and prompt[:n] == ck[:n]:
                 return n
             return 0
-        if self.TURN_ID not in h:
+        turn_id = getattr(self, "turn_id", self.TURN_ID)
+        if turn_id not in h:
             return 0
         lo = self._slot_agree(b, prompt, agreed)
-        last = len(h) - 1 - h[::-1].index(self.TURN_ID)
+        last = len(h) - 1 - h[::-1].index(turn_id)
         if 0 < last < len(prompt) and last <= lo:
             return last
         # a branch: the same history with the last question replaced agrees with the held stream only up to an
@@ -3123,9 +3183,9 @@ class StrataEngine:
         if i < self.BRANCH_BOUNDARY_MIN:
             return 0
         window = h[self.BRANCH_BOUNDARY_MIN:i + 1]
-        if self.TURN_ID not in window:
+        if turn_id not in window:
             return 0
-        i -= window[::-1].index(self.TURN_ID)
+        i -= window[::-1].index(turn_id)
         # a boundary every other held conversation shares as well (the system prompt and tools of one client) says
         # nothing about whose it is: the old order (an empty slot, then the least recent one) keeps all chats
         if not any(self._slot_agree(c, prompt, agreed) < i for c in range(self.batch) if c != b and self.slot_held[c]):
@@ -3204,6 +3264,235 @@ class StrataEngine:
                          "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
         return view
 
+    def generate_dsv41_multi(self, ids, max_new, sampling, cancel, embeddings=None):
+        """DeepSeek-V4.1-Flash-1214 `--parallel N` (READY ... multi=N): up to 128 conversations run at once in the engine.
+        Every request carries `rid=<id>` in its GEN/GENI line; the engine tags lines with it (`T/PP/DONE/ERR <rid> ...`),
+        `_pump` routes them to the slot queue that owns `rid`, and `STOP <rid>` cancels only this request.  Each request
+        captures its own DONE dict on `cancel._strata_dsv41_last` so 128 concurrent threads never race on `self.last`."""
+        if not self.alive():
+            raise EngineDied("the engine is unavailable; this request was not sent")
+        bias_api.validate_request(sampling or {}, self, None)
+        refuse_for_split(self, sampling or {})
+        born = self.gen
+        slot = rid = q = rid_map = None
+        busy = claims = live_slots = used = held_slots = None
+        done = sent = False
+        setattr(cancel, "_strata_dsv41_last", None)
+        self.progress, self.progress_ms, self.reused, self.prefill_tok_s_mean = None, 0, 0, None
+        self.stat = {}
+        deadline = getattr(cancel, "_strata_queue_deadline", None)
+        beat = time.monotonic()
+        while slot is None:
+            if cancel.is_set():
+                return
+            if deadline is not None and time.monotonic() >= deadline:
+                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+            if not self.alive() and not getattr(self, "starting", False):
+                raise EngineDied("the engine stopped while this request waited; it was not sent")
+            with self.slot_cv:
+                for b in range(self.batch):
+                    if not self.slot_busy[b]:
+                        slot = b
+                        self.slot_busy[b] = True
+                        self.slot_claims.add(b)
+                        busy, claims, live_slots, used, held_slots = (self.slot_busy, self.slot_claims,
+                                                                      self.slot_live, self.slot_used,
+                                                                      self.slot_held)
+                        break
+                if slot is None:
+                    left = deadline - time.monotonic() if deadline is not None else 0.5
+                    self.slot_cv.wait(timeout=min(0.5, max(0.0, left)))
+            if slot is None:
+                if time.monotonic() - beat >= 10.0:
+                    beat = time.monotonic()
+                    yield None
+        try:
+            if self.gen != born:
+                raise EngineDied("the engine restarted while this request waited for it; it was not completed")
+            sq = self.slot_q[slot]
+            q = sq
+            while not sq.empty():
+                sq.get_nowait()
+            with self.wlock:
+                rid = self.__dict__.get("_dsv41_next_rid", 0) + 1
+                self._dsv41_next_rid = rid
+            rid_map = self._dsv41_rids
+            rid_map[rid] = slot
+            skeys = self.sampling_keys(
+                sampling or {},
+                hy4=getattr(self, "hy4_engine", False),
+                inkling=getattr(self, "inkling_engine", False),
+                ling32=getattr(self, "ling32_engine", False),
+                nemochonk=getattr(self, "nemochonk_engine", False),
+                muse=getattr(self, "muse_engine", False),
+                split=getattr(self, "split_engine", False),
+                dsv41=True,
+            )
+            line = f"{int(max_new)}{skeys} rid={rid}"
+            head = f"GENI {line} {embeddings}" if embeddings else f"GEN {line}"
+            now = time.time()
+            live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
+                    "state": "reading", "prompt_tokens": len(ids), "prompt_read": 0, "generated": 0,
+                    "started": now, "first_token": None}
+            with self.slot_cv:
+                if slot < len(live_slots):
+                    live_slots[slot] = live
+                if slot < len(held_slots):
+                    held_slots[slot] = []
+                used[slot] = now
+            self._send_for(born, f"{head} {','.join(str(int(t)) for t in ids)}")
+            sent = True
+            started = getattr(cancel, "_strata_queue_started", None)
+            if started is not None:
+                started()
+            silence = float(self.silence_s or 0)
+            allow = silence + min(len(ids), PP_CHUNK_MAX) / PP_FLOOR_TOK_S if silence > 0 else 0.0
+            picture_s = float(getattr(self, "picture_allow_s", 0.0) or 0.0)
+            if allow > 0 and picture_s > allow:
+                allow = picture_s
+            heard, beat, read_to = time.monotonic(), time.monotonic(), 0
+            stall_s = ENGINE_STALL_S or 0.0
+            stall_state: dict = {}
+            err_text = None
+            while True:
+                wait = 10.0
+                if allow > 0:
+                    wait = min(wait, allow - (time.monotonic() - heard))
+                    if wait <= 0:
+                        done = True
+                        raise self._silent(f"the engine said nothing for {time.monotonic() - heard:.0f} s during "
+                                           "the request")
+                try:
+                    line = q.get(timeout=min(wait, 0.5))
+                except queue.Empty:
+                    if cancel.is_set():
+                        return
+                    if stall_s > 0:
+                        try:
+                            self._stall_check(heard, stall_state, stall_s)
+                        except EngineSilent:
+                            done = True
+                            raise
+                    if allow > 0 and time.monotonic() - heard >= allow:
+                        continue
+                    if time.monotonic() - beat >= 10.0:
+                        beat = time.monotonic()
+                        yield None
+                    continue
+                if line is None:
+                    done = True
+                    raise self._engine_died(born)
+                heard = time.monotonic()
+                beat = heard
+                if stall_state:
+                    stall_state.clear()
+                if line.startswith("T "):
+                    f = line.split()
+                    if len(f) < 3:
+                        continue
+                    t = int(f[2])
+                    allow = silence
+                    if cancel.is_set():
+                        return
+                    if live["state"] != "decoding":
+                        live["state"] = "decoding"
+                        live["first_token"] = time.time()
+                    live["generated"] += 1
+                    yield t
+                elif line.startswith("PP "):
+                    f = line.split()
+                    if len(f) >= 5 and f[1] == str(rid):
+                        try:
+                            done_i, total = int(f[2]), int(f[3])
+                            self.progress, self.progress_ms = (done_i, total), float(f[4])
+                            if len(f) >= 6:
+                                self.prefill_tok_s_mean = float(f[5])
+                            if len(f) >= 7 and f[6].lstrip("-").isdigit():
+                                self.reused = int(f[6])
+                            live["prompt_read"] = max(live.get("prompt_read") or 0, done_i)
+                            rate = self.prefill_tok_s_mean or 0.0
+                            chunk = done_i - read_to
+                            read_to = done_i
+                            if silence > 0 and rate > 0 and chunk > 0:
+                                allow = max(silence, PP_SLACK * chunk / rate)
+                        except ValueError:
+                            pass
+                    if cancel.is_set():
+                        return
+                    yield None
+                elif line.startswith("DONE "):
+                    f = line.split()
+                    if len(f) >= 8 and f[1] == str(rid):
+                        done = True
+                        parsed = self._parse_done("DONE " + " ".join(f[2:]))
+                        setattr(cancel, "_strata_dsv41_last", dict(parsed))
+                        finish = parsed.get("finish")
+                        if err_text is not None:
+                            raise ValueError(err_text)
+                        if finish == "nonfinite":
+                            raise EngineNonFinite("the engine's logits became non-finite (#879)")
+                        self._raise_if_closed_under(finish, cancel)
+                        return
+                elif line.startswith("ERR "):
+                    f = line.split(maxsplit=2)
+                    if len(f) >= 2 and f[1] == str(rid):
+                        err_text = f[2].strip() if len(f) > 2 else ""
+                        continue
+                    self._raise_if_fatal_gpu(line)
+                    done = True
+                    raise ValueError(line[4:].strip())
+        finally:
+            if slot is not None:
+                if rid is not None and sent and not done:
+                    if self.gen == born and self.alive() and self.proc is not None and self.can_stop:
+                        try:
+                            self._send_for(born, f"STOP {rid}")
+                        except (EngineDied, EngineClosing):
+                            pass
+                    if q is not None:
+                        wait_s = self.DRAIN_TIMEOUT_S
+                        end = time.monotonic() + wait_s
+                        confirmed = False
+                        while self.gen == born:
+                            left = end - time.monotonic()
+                            if left <= 0:
+                                break
+                            try:
+                                line = q.get(timeout=min(1.0, left))
+                            except queue.Empty:
+                                if not self.alive() and not getattr(self, "starting", False):
+                                    break
+                                continue
+                            if line is None:
+                                break
+                            end = time.monotonic() + wait_s
+                            if line.startswith("DONE "):
+                                f = line.split()
+                                if len(f) >= 8 and f[1] == str(rid):
+                                    try:
+                                        parsed = self._parse_done("DONE " + " ".join(f[2:]))
+                                        setattr(cancel, "_strata_dsv41_last", dict(parsed))
+                                    except (IndexError, ValueError):
+                                        pass
+                                    confirmed = True
+                                    done = True
+                                    break
+                        if not confirmed and self.gen == born and self.alive():
+                            self._end_out_of_step(born, "the engine did not end a stopped --parallel request "
+                                                        "(STOP <rid>) in time")
+                if rid_map is not None and rid is not None:
+                    rid_map.pop(rid, None)
+                with self.slot_cv:
+                    if slot < len(live_slots):
+                        live_slots[slot] = None
+                    if slot < len(busy):
+                        busy[slot] = False
+                    claims.discard(slot)
+                    self.slot_releasing.discard(slot)
+                    if slot < len(used):
+                        used[slot] = time.time()
+                    self.slot_cv.notify_all()
+
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
@@ -3212,6 +3501,9 @@ class StrataEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
         bias_api.validate_request(sampling or {}, self, None)
         refuse_for_split(self, sampling or {})
+        if getattr(self, "dsv41_multi", 0) > 1:
+            yield from self.generate_dsv41_multi(ids, max_new, sampling, cancel, embeddings)
+            return
         if getattr(self, "batch", 0):
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
             return
@@ -3227,8 +3519,8 @@ class StrataEngine:
         self.lp_lines = LPLines(cancel)
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))}"
+        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False), dsv41=getattr(self, 'dsv41_engine', False))} {embeddings}" if embeddings else \
+            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False), dsv41=getattr(self, 'dsv41_engine', False))}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -5404,6 +5696,10 @@ class Service:
             self.parser_cls = dsml.DsmlOutputParser
             self._force_text = dsml.to_dsml_force
             self.stop_ids = set(self.stop_ids) | dsv41_kind.end_ids(self.tok)
+            u_tid = dsv41_kind.user_token_id(self.tok)
+            self.dsv41_user_token_id = u_tid
+            if u_tid is not None and self.engine is not None:
+                self.engine.turn_id = u_tid
         import serve.frontend as _frontend
         _frontend.use_family(family)
 
@@ -5696,7 +5992,7 @@ class Service:
         if not self.strict_model:
             if any(n.startswith(asked_l + "-") for n in loaded_l):
                 return None
-            if (self.hy4 and asked_l == "hy4-flash") or (self.inkling and asked_l == "inkling-2-mini") or (getattr(self, "ling32", False) and asked_l == "ling-3.2-air") or (getattr(self, "nemochonk", False) and asked_l in nemochonk_kind.MODEL_IDS) or (getattr(self, "muse", False) and asked_l == muse_kind.ARCH):
+            if (self.hy4 and asked_l == "hy4-flash") or (self.inkling and asked_l == "inkling-2-mini") or (getattr(self, "ling32", False) and asked_l == "ling-3.2-air") or (getattr(self, "nemochonk", False) and asked_l in nemochonk_kind.MODEL_IDS) or (getattr(self, "muse", False) and asked_l == muse_kind.ARCH) or (getattr(self, "dsv41", False) and asked_l in dsv41_kind.MODEL_IDS):
                 return None
         is_strata_id = self.is_strata_model_id(asked_l)
         if not self.strict_model and not is_strata_id:
@@ -6313,7 +6609,7 @@ class Service:
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
         self.shared = clean_shared_defaults(defaults, hy4=self.hy4, nemochonk=getattr(self, "nemochonk", False),
-                                            muse=getattr(self, "muse", False))
+                                            muse=getattr(self, "muse", False), dsv41=getattr(self, "dsv41", False))
         if self.shared_path:
             try:
                 if self.shared:
@@ -7128,6 +7424,19 @@ class Service:
                 n = req["strata_prefix"].get("tokens", 0)
                 n = (n // chunk) * chunk if chunk > 0 else 0
                 req["strata_prefix"] = {"tokens": n} if n > 0 else {}
+        if req is not None and (self.dsv41 or self.family == "deepseek41") and not (had_images or gguf_images):
+            explicit_shared = 0
+            sp = req.get("strata_prefix")
+            if isinstance(sp, dict) and isinstance(sp.get("tokens"), int) and sp["tokens"] > 0:
+                explicit_shared = sp["tokens"]
+            u_tid = getattr(self, "dsv41_user_token_id", None)
+            if u_tid is None:
+                u_tid = dsv41_kind.user_token_id(self.tok)
+            sh_pos, mk_list = dsv41_kind.prefix_marks(ids, u_tid, explicit_shared=explicit_shared)
+            if sh_pos > 0:
+                req["strata_dsv41_shared"] = sh_pos
+            if mk_list:
+                req["strata_dsv41_marks"] = mk_list
         if self.inkling:                       # the thinking level decides (a forced call skips the thinking)
             word, level = inkling_dialect.effort_of(kwargs)
             if isinstance(req, dict):
@@ -7858,9 +8167,14 @@ class Service:
                                 self._say_died(e)
                                 if not leaving and not cancel.is_set():
                                     raise
-                            segment_done = getattr(self.engine, "last", None)
-                            if segment_done is not None and segment_done is not segment_before:
-                                segments.append(dict(segment_done, pass_n=pass_n))   # #7430: which pass of this request it is
+                            segment_done = getattr(cancel, "_strata_dsv41_last", None)
+                            if segment_done is not None:
+                                setattr(cancel, "_strata_dsv41_last", None)
+                                segments.append(dict(segment_done, pass_n=pass_n))
+                            else:
+                                segment_done = getattr(self.engine, "last", None)
+                                if segment_done is not None and segment_done is not segment_before:
+                                    segments.append(dict(segment_done, pass_n=pass_n))   # #7430: which pass of this request it is
                         if nonfinite and not cancel.is_set():
                             # #879: the engine emitted none of the poisoned window's tokens and reads its next prompt
                             # from token 0.  Nothing sent yet: the same request once more, unseen by the client
@@ -11738,7 +12052,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         cfg["reasoning_effort"] = qwen4_kind.effort_default(cfg)
     if cfg.get("reasoning_effort") is not None:         # #1641: the thinking level of requests that name none
         try:
-            svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg), qwen4=qwen4_kind.is_qwen4(cfg), ling32=ling32_kind.is_ling32(cfg), nemochonk=nemochonk_kind.is_nemochonk(cfg), muse=svc.muse).get("reasoning_effort")
+            svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg), qwen4=qwen4_kind.is_qwen4(cfg), ling32=ling32_kind.is_ling32(cfg), nemochonk=nemochonk_kind.is_nemochonk(cfg), muse=svc.muse, dsv41=(svc.dsv41 or dsv41_kind.is_dsv41(cfg))).get("reasoning_effort")
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
     line = thinking_level_line(svc.config_effort, svc.inkling, level_source)
@@ -11905,7 +12219,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         svc.config_path = a.config                      # #564: the web page's Settings view
     if a.config:                                        # the Chat settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
-        svc.shared = load_shared_settings(svc.shared_path, hy4=svc.hy4, muse=svc.muse)   # #4933: one unknown key no longer clears the rest
+        svc.shared = load_shared_settings(svc.shared_path, hy4=svc.hy4, muse=svc.muse, dsv41=svc.dsv41)   # #4933: one unknown key no longer clears the rest
         if svc.shared:
             print("[strata] other apps use the Chat settings: " +
                   ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)

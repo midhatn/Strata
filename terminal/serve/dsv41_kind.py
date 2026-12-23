@@ -2,7 +2,8 @@
 
 Supports direct GGUF loading (`--model`), automatic 3-format Engram resolution (`--engram`: IQ4_NL GGUF default ->
 Q8_0 GGUF -> official 1214 MXFP8 safetensors model-00047/00048), DSpark-3 MoE drafter (`--dspark-gguf` / `--dspark`),
-and Vision (`--mmproj` + `--vision-mode cpu|gpu`, CPU default on < 22 GB discrete cards, GPU on >= 24 GB / UMA).
+Vision (`--mmproj` + `--vision-mode cpu|gpu`, CPU default on < 22 GB discrete cards, GPU on >= 24 GB / UMA),
+and `--parallel N` (1..128 conversations at once: READY ... multi=N, GEN rid=<id>).
 """
 from __future__ import annotations
 
@@ -116,6 +117,11 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if ds:
             args += ["--dspark-gguf", str(ds)]
 
+    # --parallel <n>: several requests at once (READY ... multi=<n>): up to 128 conversations
+    par = cfg.get("parallel")
+    if isinstance(par, int) and not isinstance(par, bool) and par > 1 and "--parallel" not in args:
+        args += ["--parallel", str(min(par, fam.PARALLEL_MAX))]
+
     # Vision: honor explicit off, else wire --mmproj + --vision-mode cpu|gpu
     if cfg.get("ui_vision_enabled") is False:
         args = _strip_flag_pair(args, "--mmproj", "--vision-mode", "--vision")
@@ -160,3 +166,51 @@ def end_ids(tokenizer) -> set[int]:
 def default_effort(cfg: dict | None) -> str:
     word = (cfg or {}).get("reasoning_effort")
     return fam.reasoning_level(word)
+
+
+def user_token_id(tokenizer) -> int | None:
+    """Resolve `<｜User｜>` turn delimiter token ID from the active tokenizer (128803 on official 1214)."""
+    if tokenizer is None:
+        return None
+    ids_map = getattr(tokenizer, "ids", None)
+    if isinstance(ids_map, dict) and fam.USER_TOKEN_STR in ids_map:
+        try:
+            return int(ids_map[fam.USER_TOKEN_STR])
+        except (TypeError, ValueError):
+            pass
+    enc = getattr(tokenizer, "encode", None)
+    if callable(enc):
+        try:
+            got = enc(fam.USER_TOKEN_STR, parse_special=True)
+            if isinstance(got, list) and len(got) == 1:
+                return int(got[0])
+        except Exception:
+            pass
+    toks = getattr(tokenizer, "tokens", None)
+    if toks is not None and len(toks) > fam.USER_TOKEN_ID:
+        return fam.USER_TOKEN_ID
+    return None
+
+
+def prefix_marks(ids: list[int], user_tok_id: int | None, *, explicit_shared: int = 0,
+                 shared_min: int = 256) -> tuple[int, list[int]]:
+    """Compute `(shared, marks)` token positions for `strata-dsv41` GEN lines directly from rendered prompt IDs.
+    - `shared`: end of the leading system+tools prefix (position of the first `<｜User｜>` token when >= shared_min),
+      or `explicit_shared` when caller resolved `strata_prefix`.
+    - `marks`: up to 2 recent `<｜User｜>` turn boundaries (excluding `shared` and the final token), enabling O(1)
+      restore/CoW checkpoints across multi-turn agentic loops without extra template renders."""
+    n = len(ids)
+    if n < 3:
+        return 0, []
+    shared = explicit_shared if (0 < explicit_shared < n - 1) else 0
+    if user_tok_id is None:
+        return shared, []
+    user_positions = [i for i, tid in enumerate(ids) if tid == user_tok_id and 0 < i < n - 1]
+    if not user_positions:
+        return shared, []
+    if shared == 0 and user_positions[0] >= shared_min:
+        shared = user_positions[0]
+    turn_marks = [p for p in user_positions if p != shared]
+    if len(turn_marks) > 2:
+        turn_marks = turn_marks[-2:]
+    return shared, turn_marks

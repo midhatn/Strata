@@ -1030,9 +1030,13 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
         if role == "tool":
             out["_call_id"] = m.get("tool_call_id")
         _rc = m.get("reasoning_content")
-        if not _rc:
-            _rc = m.get("reasoning") or m.get("thinking")
-        if _rc:
+        if not isinstance(_rc, str) or not _rc.strip():
+            _alt = m.get("reasoning")
+            if not isinstance(_alt, str) or not _alt.strip():
+                _alt = m.get("thinking")
+            if isinstance(_alt, str) and _alt:
+                _rc = _alt
+        if isinstance(_rc, str) and _rc:
             out["reasoning_content"] = _rc
         if m.get("tool_calls"):
             calls = []
