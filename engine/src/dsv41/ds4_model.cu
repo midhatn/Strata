@@ -842,6 +842,7 @@ struct Dev {
     // Host RAM backup of lent tail region so borrow_end() restores via fast PCIe DMA instead of slow disk reads
     uint8_t* tail_bak = nullptr;
     size_t tail_bak_cap = 0, tail_bak_b0 = 0, tail_bak_len = 0;
+    std::vector<uint8_t> tail_step_clean;
     // (--parallel) a multi step's new compressed rows of each row's conversation gathered for the other groups' readers:
     // kWin ckv rows, then kWin index-key rows
     uint8_t* mstage = nullptr;
@@ -880,6 +881,8 @@ struct Chunk {
     uint8_t* own = nullptr;
     uint8_t* ffn_borrow_base = nullptr;
     size_t ffn_borrow_bytes = 0;
+    uint8_t* attn_scratch = nullptr;
+    size_t attn_scratch_bytes = 0, x_bytes = 0;
     float *h = nullptr, *x = nullptr, *acc = nullptr, *qr = nullptr, *kvr = nullptr, *ckr = nullptr, *cgr = nullptr,
           *latent = nullptr, *ikr = nullptr, *q = nullptr, *o = nullptr, *oa = nullptr, *iq = nullptr, *iw = nullptr,
           *scores = nullptr, *bm = nullptr, *mix = nullptr, *a_pre = nullptr, *a_post = nullptr, *a_comb = nullptr,
@@ -1948,6 +1951,16 @@ struct Model::Impl {
     std::vector<RcJob> tick_jobs;
     // a run of chunks borrowing the lending devices' tails (borrow_begin / borrow_end): whether one does now, the
     // pinned staging that reads the experts back after it (rf_bytes each), what that read back in all
+    static constexpr int kMaxTailDirtyDevs = 16;
+    std::atomic<uint64_t> tail_dirty_steps[kMaxTailDirtyDevs]{};
+    std::atomic<uint64_t> tail_dirty_all{0};
+    void tail_bak_invalidate(int di, int tail_slot = -1) {
+        if (di < 0) return;
+        if (tail_slot >= 0 && tail_slot < 64 && di < kMaxTailDirtyDevs)
+            tail_dirty_steps[di].fetch_or(uint64_t{1} << tail_slot, std::memory_order_release);
+        else if (di < 64)
+            tail_dirty_all.fetch_or(uint64_t{1} << di, std::memory_order_release);
+    }
     bool lent = false;
     std::vector<uint8_t*> rf_stage;
     size_t rf_bytes = 0;
@@ -5700,6 +5713,39 @@ struct Model::Impl {
         if (o.verbose) std::fprintf(stderr, "ds4: loaded in %.1f s\n%s", (now_ms() - t0) / 1000.0, describe().c_str());
         if (chunk > 0) (void) pick_flow_min();   // (the startup line)
         reset();
+        // Pre-pin and pre-snapshot lent tail RAM backups at boot so the first cold prompt pays 0 ms pin/D2H tax.
+        pin_tail_bak_once();
+        {
+            std::vector<std::pair<size_t, int>> snap_devs;
+            for (size_t di = 0; di < devs.size(); ++di) {
+                Dev& d = devs[di];
+                if (d.tail != nullptr && d.tail_bak != nullptr && d.tail_bak_cap > 0 && d.tail_step > 0 && d.tail_k > 0) {
+                    const size_t base_b0 = d.tail_bytes - std::min(d.tail_bytes, d.tail_bak_cap);
+                    const int st_first = (int) ((base_b0 + d.tail_step - 1) / d.tail_step);
+                    if (st_first < d.tail_k) {
+                        const size_t roff = (size_t) st_first * d.tail_step;
+                        const size_t rlen = (size_t) (d.tail_k - st_first) * d.tail_step;
+                        cudaSetDevice(d.id);
+                        if (cudaMemcpyAsync(d.tail_bak + (roff - base_b0), d.tail + roff, rlen,
+                                            cudaMemcpyDeviceToHost, d.st) == cudaSuccess) {
+                            snap_devs.push_back({di, st_first});
+                        } else {
+                            (void) cudaGetLastError();
+                        }
+                    }
+                }
+            }
+            for (const auto& sd : snap_devs) {
+                Dev& d = devs[sd.first];
+                cudaSetDevice(d.id);
+                if (cudaStreamSynchronize(d.st) == cudaSuccess) {
+                    d.tail_step_clean.assign((size_t) d.tail_k, 0);
+                    for (int st = sd.second; st < d.tail_k; ++st) d.tail_step_clean[(size_t) st] = 1;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+        }
         start_warm();
         return true;
     }
@@ -5881,8 +5927,11 @@ struct Model::Impl {
         const bool alias_on = chunk_alias_on();
         if (part & 1) {
             if (!alias_on) {
+                const size_t attn_beg = off;
                 put(c.q, A * HQ), put(c.o, A * HQ), put(c.o16, A * HQ), put(c.oa, A * OG * g.o_lora);
-                put(c.oa16, A * OG * g.o_lora), put(c.iq, AI * g.ix_heads * g.ix_hd), put(c.scores, AI * ss);
+                put(c.oa16, A * OG * g.o_lora);
+                if (base != nullptr) { c.attn_scratch = base + attn_beg; c.attn_scratch_bytes = off - attn_beg; }
+                put(c.iq, AI * g.ix_heads * g.ix_hd), put(c.scores, AI * ss);
                 put(c.bm, AI * bm_stride()), put(c.bounds, 2048), put(c.w16, c.w16_elems);
                 if (c.has_eg) put(c.eg_x, ES * cols * ehd), put(c.eg_x16, ES * cols * ehd), put(c.eg_kv, ES * (H + 1) * D);
             } else {
@@ -5897,8 +5946,10 @@ struct Model::Impl {
                 put(c.iq, AI * g.ix_heads * g.ix_hd), put(c.scores, AI * ss), put(c.bm, AI * bm_stride());
                 p1_max = std::max(p1_max, off);
                 off = p1_u0;
+                const size_t attn_beg = off;
                 put(c.q, A * HQ), put(c.o, A * HQ), put(c.o16, A * HQ), put(c.oa, A * OG * g.o_lora);
                 put(c.oa16, A * OG * g.o_lora);
+                if (base != nullptr) { c.attn_scratch = base + attn_beg; c.attn_scratch_bytes = off - attn_beg; }
                 p1_max = std::max(p1_max, off);
                 off = p1_max;
             }
@@ -5906,6 +5957,7 @@ struct Model::Impl {
         if (part & 2) {
             if (!alias_on) {
                 put(c.h, Z * H * D), put(c.x, Z * D), put(c.acc, Z * D), put(c.x16, Z * D), put(c.qr, Z * g.q_lora);
+                if (base != nullptr) c.x_bytes = Z * D * sizeof(float);
                 put(c.qr16, Z * g.q_lora), put(c.kvr, Z * HD), put(c.ckr, Z * HD), put(c.cgr, Z * HD);
                 put(c.latent, (Z + 2) * HD), put(c.lat16, (Z + 2) * HD), put(c.ikr, (Z + 2) * g.ix_hd);
                 put(c.ext, ((size_t) g.win + Z) * HD), put(c.iw, Z * 64), put(c.topk, Z * topk_stride());
@@ -6349,6 +6401,37 @@ struct Model::Impl {
         }
         return true;
     }
+    static void dequant_mat_f16(const x3::Mat& m, uint16_t* dst, cudaStream_t s) {
+        if (m.fmt != 0) gg::rows(m, dst, false, s);
+        else x3::reconstruct_rows(m, dst, false, s);
+    }
+    bool gemm_f16_predecoded(Dev& d, Chunk& c, const uint16_t* w16, int n, int k, const uint16_t* x16, int ldx, int rows,
+                             float* y, int ldy, float beta, std::string& err) {
+        if (rows <= 0) return true;
+#if !defined(STRATA_USE_HIP)
+        if (gg::iq::use_wmma_dense_gemm() && rows >= 32 &&
+            gg::iq::gemm_f16_f32_wmma(w16, k, x16, ldx, y, ldy, rows, n, k, beta, d.st))
+            return true;
+#endif
+        const float one = 1.0f;
+        return gemm_f16_ex(c, n, rows, k, one, w16, k, x16, ldx, beta, y, ldy, err);
+    }
+    bool gemm_with_scratch(Dev& d, Chunk& c, const x3::Mat& m, const uint16_t* x16, int ldx, int rows, float* y, int ldy,
+                           float beta, uint8_t* scratch, size_t scratch_bytes, std::string& err) {
+        if (rows <= 0) return true;
+#if !defined(STRATA_METAL)
+        const size_t need = (size_t) m.n * (size_t) m.k * sizeof(uint16_t);
+        if (scratch != nullptr && need > 0 && need <= scratch_bytes && ((uintptr_t) scratch & 15u) == 0) {
+            uint16_t* w16 = reinterpret_cast<uint16_t*>(scratch);
+            dequant_mat_f16(m, w16, d.st);
+            return gemm_f16_predecoded(d, c, w16, m.n, m.k, x16, ldx, rows, y, ldy, beta, err);
+        }
+#else
+        (void) scratch;
+        (void) scratch_bytes;
+#endif
+        return gemm(d, c, m, x16, ldx, rows, y, ldy, beta, err);
+    }
     // ---- the busy experts (run_set): an expert of many rows as FP16 GEMMs.  The tiles decode its weights again for
     // every 64 of its rows (a prompt's chunk gives a popular expert hundreds); decoded once, to the FP16 values the tiles
     // multiply (iq::f16_rows), the library's GEMM takes them at its own speed.  DS4_FAT_ROWS=N (default: per-arch
@@ -6785,8 +6868,9 @@ struct Model::Impl {
                 const size_t ub = l.nm > 1 ? unit(lx) : l.blob;
                 if (dl.tail_bak != nullptr && dl.tail_bak_len > 0 && lx.xbase != nullptr && dl.tail != nullptr) {
                     const size_t t_off = (size_t) (lx.xbase - dl.tail) + (size_t) (l.slot[(size_t) e] - l.n_main) * dl.tail_step;
-                    if (t_off >= dl.tail_bak_b0 && t_off + ub <= dl.tail_bak_b0 + dl.tail_bak_len) {
-                        store_blob = dl.tail_bak + (t_off - dl.tail_bak_b0);
+                    const size_t base_b0 = dl.tail_bytes - std::min(dl.tail_bytes, dl.tail_bak_cap);
+                    if (t_off >= dl.tail_bak_b0 && t_off >= base_b0 && t_off + ub <= dl.tail_bak_b0 + dl.tail_bak_len) {
+                        store_blob = dl.tail_bak + (t_off - base_b0);
                         in_ram = true;
                         if (l.nm > 1) it.half_blob = true;
                         // If d.tail_bak is page-locked (DS4_TAIL_PIN=1), DMA directly without staging memcpy (TP=1 & TP=2)!
@@ -13540,6 +13624,7 @@ struct Model::Impl {
                 const Dev& d = devs[(size_t) l.dev];
                 cudaSetDevice(d.id);
                 cudaStream_t cs = B.st[(size_t) l.dev];
+                if (l.spare_vram >= l.n_main) tail_bak_invalidate(l.dev, l.spare_vram - l.n_main);
                 cudaMemcpyAsync(sat(l, l, l.spare_vram, l.blob), B.a, l.blob, cudaMemcpyHostToDevice, cs);
                 if (!file_experts)
                     cudaMemcpyAsync(B.b, sat(l, l, l.slot[(size_t) sw.out], l.blob), l.blob,
@@ -13551,6 +13636,7 @@ struct Model::Impl {
                     cudaSetDevice(devs[(size_t) x.dev].id);
                     cudaStream_t cs = B.st[(size_t) x.dev];
                     blob_to_half(l, B.a, m, B.h);
+                    if (l.spare_vram >= l.n_main) tail_bak_invalidate(x.dev, l.spare_vram - l.n_main);
                     cudaMemcpyAsync(sat(l, x, l.spare_vram, x.hblob), B.h, x.hblob, cudaMemcpyHostToDevice, cs);
                     cudaStreamSynchronize(cs);
                     if (file_experts) continue;
@@ -13619,6 +13705,7 @@ struct Model::Impl {
             cudaSetDevice(devs[(size_t) x.dev].id);
             cudaStream_t cs = copy_st[(size_t) x.dev];
             if (l.nm > 1) blob_to_half(l, sw_a, m, sw_h);
+            if (l.spare_vram >= l.n_main) tail_bak_invalidate(x.dev, l.spare_vram - l.n_main);
             ok = cudaMemcpyAsync(sat(l, x, l.spare_vram, unit(x)), l.nm > 1 ? sw_h : sw_a, unit(x),
                                  cudaMemcpyHostToDevice, cs) == cudaSuccess &&
                  cudaStreamSynchronize(cs) == cudaSuccess;
@@ -13952,6 +14039,7 @@ struct Model::Impl {
                     const int di = x.dev;
                     cudaSetDevice(devs[(size_t) di].id);
                     cudaStreamWaitEvent(rc_cs[(size_t) di], rc_go[(size_t) di], 0);   // (after the tick's tables)
+                    if (l.rc_base + j.slot >= l.n_main) tail_bak_invalidate(di, l.rc_base + j.slot - l.n_main);
                     if (!stream_expert(l, m, j.expert, sat(l, x, l.rc_base + j.slot, unit(x)), rc_cs[(size_t) di], err))
                         ok = false;
                     cudaEventRecord(l.rc_ev[(size_t) j.slot * l.nm + m], rc_cs[(size_t) di]);
@@ -14356,6 +14444,7 @@ struct Model::Impl {
                 ram_free.push_back(l.ram[(size_t) sw.in]);
                 l.ram[(size_t) sw.in] = -1;
             }
+            if (l.spare_vram >= l.n_main) for (int m = 0; m < l.nm; ++m) tail_bak_invalidate(member(l, m).dev, l.spare_vram - l.n_main);
             l.slot[(size_t) sw.in] = l.spare_vram;
             if (!l.zc.empty() && l.zc[(size_t) sw.in]) {   // (VRAM's now: not the store's to compute any more)
                 l.zc[(size_t) sw.in] = 0;
@@ -17685,7 +17774,7 @@ struct Model::Impl {
                         x.bytes[1] = (size_t) gng * ik_rb();
                         x.n = 2;
                     }
-                    xfer_put(x, sr.flag(slot), wp.win, d.xcnt, s);
+                    if (!xfer_put_dma(x, sr.flag(slot), wp.win, d.xcnt, s, err)) return false;
                 }
             }
             ckv = sr.ckv[(size_t) l.dev];
@@ -17694,9 +17783,49 @@ struct Model::Impl {
         prof_mark(d, 7);
         // the attention in slabs: q, the sparse attention, wo_a, wo_b (this member's share) into acc
         if (NHL == 0) CK(cudaMemsetAsync(c.acc, 0, (size_t) T * D * sizeof(*c.acc), s));   // (no heads)
+        uint16_t* wqb_w16 = nullptr;
+        uint16_t* woa_w16[64] = {};
+        bool defer_wob = false;
+        uint16_t* oa16_all = nullptr;
+#if !defined(STRATA_METAL)
+        if (NHL > 0 && c.ffn_borrow_base != nullptr) {
+            const size_t wq_bytes = align256((size_t) l.wq_b.n * (size_t) l.wq_b.k * sizeof(uint16_t));
+            if (wq_bytes > 0 && wq_bytes <= c.ffn_borrow_bytes &&
+                (T > c.A || (size_t) l.wq_b.n * (size_t) l.wq_b.k > c.w16_elems)) {
+                wqb_w16 = reinterpret_cast<uint16_t*>(c.ffn_borrow_base);
+                dequant_mat_f16(l.wq_b, wqb_w16, s);
+                if (T > c.A && OG > 0 && OG <= 64) {
+                    size_t off_woa = wq_bytes;
+                    bool fits_woa = true;
+                    for (int gi = 0; gi < OG; ++gi) {
+                        const size_t gb = align256((size_t) l.wo_a[gi].n * (size_t) l.wo_a[gi].k * sizeof(uint16_t));
+                        if (gb == 0 || off_woa + gb > c.ffn_borrow_bytes) { fits_woa = false; break; }
+                        off_woa += gb;
+                    }
+                    if (fits_woa) {
+                        size_t cur = wq_bytes;
+                        for (int gi = 0; gi < OG; ++gi) {
+                            woa_w16[gi] = reinterpret_cast<uint16_t*>(c.ffn_borrow_base + cur);
+                            dequant_mat_f16(l.wo_a[gi], woa_w16[gi], s);
+                            cur += align256((size_t) l.wo_a[gi].n * (size_t) l.wo_a[gi].k * sizeof(uint16_t));
+                        }
+                    }
+                }
+            }
+            const size_t oa16_bytes = (size_t) T * (size_t) OG * (size_t) g.o_lora * sizeof(uint16_t);
+            if (T > c.A && c.x != nullptr && oa16_bytes <= c.x_bytes) {
+                defer_wob = true;
+                oa16_all = reinterpret_cast<uint16_t*>(c.x);
+            }
+        }
+#endif
         for (int a0 = 0; a0 < T && NHL > 0; a0 += c.A) {
             const int na = std::min(c.A, T - a0);
-            if (!gemm(d, c, l.wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.q, HQ, 0.0f, err)) return false;
+            if (wqb_w16 != nullptr) {
+                if (!gemm_f16_predecoded(d, c, wqb_w16, l.wq_b.n, l.wq_b.k, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora,
+                                         na, c.q, HQ, 0.0f, err))
+                    return false;
+            } else if (!gemm(d, c, l.wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.q, HQ, 0.0f, err)) return false;
             Finish fr;
             fr.rd = g.rd;
             fr.pos = (int) (p0 + a0);
@@ -17729,13 +17858,34 @@ struct Model::Impl {
             if (a0 == 0 && na == T) dump_sub(d, "o_fin", l.il, p0, T, c.o, (size_t) T * HQ * 4);
             x3::rows_f16(c.o, HQ, nullptr, na, HQ, c.o16, s);
             const int per = HQ / OG;
-            for (int gi = 0; gi < OG; ++gi)
-                if (!gemm(d, c, l.wo_a[gi], c.o16 + (size_t) gi * per, HQ, na, c.oa + (size_t) gi * g.o_lora,
-                          OG * g.o_lora, 0.0f, err))
+            for (int gi = 0; gi < OG; ++gi) {
+                if (woa_w16[gi] != nullptr) {
+                    if (!gemm_f16_predecoded(d, c, woa_w16[gi], l.wo_a[gi].n, l.wo_a[gi].k,
+                                             c.o16 + (size_t) gi * per, HQ, na, c.oa + (size_t) gi * g.o_lora,
+                                             OG * g.o_lora, 0.0f, err))
+                        return false;
+                } else if (!gemm(d, c, l.wo_a[gi], c.o16 + (size_t) gi * per, HQ, na, c.oa + (size_t) gi * g.o_lora,
+                                 OG * g.o_lora, 0.0f, err))
                     return false;
-            x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora, c.oa16, s);
-            if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err)) return false;
-            if (a0 == 0 && na == T) dump_sub(d, "ao", l.il, p0, T, c.acc, (size_t) T * D * 4);
+            }
+            if (defer_wob) {
+                x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora,
+                             oa16_all + (size_t) a0 * OG * g.o_lora, s);
+            } else {
+                x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora, c.oa16, s);
+                if (a0 + c.A >= T && c.ffn_borrow_base != nullptr) {
+                    if (!gemm_with_scratch(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f,
+                                           c.ffn_borrow_base, c.ffn_borrow_bytes, err))
+                        return false;
+                } else if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err))
+                    return false;
+                if (a0 == 0 && na == T) dump_sub(d, "ao", l.il, p0, T, c.acc, (size_t) T * D * 4);
+            }
+        }
+        if (NHL > 0 && defer_wob) {
+            if (!gemm_with_scratch(d, c, l.wo_b, oa16_all, OG * g.o_lora, T, c.acc, D, 0.0f,
+                                   c.ffn_borrow_base, c.ffn_borrow_bytes, err))
+                return false;
         }
         if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
         dump_sub(d, "h_in", l.il, p0, T, c.h, (size_t) T * H * D * 4);
@@ -17812,11 +17962,13 @@ struct Model::Impl {
         prof_mark(d, 10);
         // the shared expert into acc while the host waits for the bounds
         const int SFF = l.s1.n;
-        if (!gemm(d, c, l.s1, c.x16, D, T, c.sg, SFF, 0.0f, err) || !gemm(d, c, l.s3, c.x16, D, T, c.su, SFF, 0.0f, err))
+        if (!gemm_with_scratch(d, c, l.s1, c.x16, D, T, c.sg, SFF, 0.0f, c.attn_scratch, c.attn_scratch_bytes, err) ||
+            !gemm_with_scratch(d, c, l.s3, c.x16, D, T, c.su, SFF, 0.0f, c.attn_scratch, c.attn_scratch_bytes, err))
             return false;
         swiglu(c.sg, c.su, T * SFF, g.lim, c.sg, s);
         x3::rows_f16(c.sg, SFF, nullptr, T, SFF, c.sh16, s);
-        if (!gemm(d, c, l.s2, c.sh16, SFF, T, c.acc, D, 0.0f, err)) return false;
+        if (!gemm_with_scratch(d, c, l.s2, c.sh16, SFF, T, c.acc, D, 0.0f, c.attn_scratch, c.attn_scratch_bytes, err))
+            return false;
         prof_mark(d, 2);
         // the expert stream's copies keep going while the device runs this layer's attention, routing and shared expert:
         // the next items (this layer's likely experts, queued when the layer before routed) go out as they are ready and
@@ -18028,20 +18180,47 @@ struct Model::Impl {
     }
 
     // a chunk's hand-off between groups: h | pre | topk | cand of a chunk of T rows
-    Xfer chunk_xfer(uint8_t* host, Chunk& c, int T, bool put) const {
+    // next_il >= 0: skip dead topk/cand when not yet produced or recomputed by next_il (saves ~268 MB/32K).
+    Xfer chunk_xfer(uint8_t* host, Chunk& c, int T, bool put, int next_il = -1) const {
         const size_t nh = (size_t) T * g.hc * g.dim * 4, np = (size_t) T * 8 * 4, nk = (size_t) T * topk_stride() * 4,
                      nc = (size_t) T * cand_stride() * 4;
+        const bool need_topk = next_il < 0 ||
+                               (next_il < (int) L.size() && !L[(size_t) next_il].ix_src && !g.ix_src.empty() &&
+                                g.ix_src.front() < next_il);
+        const bool need_cand = next_il < 0 || (g.cand_src >= 0 && g.cand_src < next_il);
         void* dv[4] = {c.h, c.pre, c.topk, c.cand};
         uint8_t* hv[4] = {host, host + nh, host + nh + np, host + nh + np + nk};
-        const size_t nb[4] = {nh, np, nk, nc};
+        const size_t nb[4] = {nh, np, need_topk ? nk : 0, need_cand ? nc : 0};
         Xfer x;
-        x.n = 4;
+        x.n = 0;
         for (int i = 0; i < 4; ++i) {
-            x.src[i] = put ? (const void*) dv[i] : (const void*) hv[i];
-            x.dst[i] = put ? (void*) hv[i] : dv[i];
-            x.bytes[i] = nb[i];
+            if (nb[i] == 0) continue;
+            x.src[x.n] = put ? (const void*) dv[i] : (const void*) hv[i];
+            x.dst[x.n] = put ? (void*) hv[i] : dv[i];
+            x.bytes[x.n] = nb[i];
+            ++x.n;
         }
         return x;
+    }
+    // DMA-backed D2H hand-off for large chunk/KV transfers on discrete CUDA (cudaMemcpyAsync instead of SM zero-copy).
+    static bool xfer_put_dma(const Xfer& x, unsigned* flag, unsigned seq, unsigned* cnt, cudaStream_t s,
+                             std::string& err) {
+#if !defined(STRATA_METAL) && !defined(STRATA_USE_HIP)
+        size_t total = 0;
+        for (int i = 0; i < x.n; ++i) total += x.bytes[i];
+        if (total >= (64u << 10)) {
+            for (int i = 0; i < x.n; ++i)
+                if (x.bytes[i] > 0)
+                    CK(cudaMemcpyAsync(x.dst[i], x.src[i], x.bytes[i], cudaMemcpyDeviceToHost, s));
+            if (flag != nullptr) set_flag(flag, seq, s);
+            win_submit(s);
+            return true;
+        }
+#else
+        (void) err;
+#endif
+        xfer_put(x, flag, seq, cnt, s);
+        return true;
     }
 
     // a run of chunks (start positions p0[k], sizes T[k], seqs seq[k]) on device di: its layers chunk after chunk, the
@@ -18434,7 +18613,7 @@ struct Model::Impl {
                         Chunk& a = *chunks[(size_t) prev.dev];
                         const int hidx = prev.pass * 2 + slot;
                         host_wait_at_least(a.hand_flag[(size_t) hidx], wp.win);
-                        xfer_get(chunk_xfer(a.hand[(size_t) hidx], c, T, false), a.hand_flag[(size_t) hidx], wp.win, s);
+                        xfer_get(chunk_xfer(a.hand[(size_t) hidx], c, T, false, il), a.hand_flag[(size_t) hidx], wp.win, s);
                         set_flag(a.hand_ack + ((size_t) hidx * 8 + mi) * 32, wp.win, s);
                     }
                 }
@@ -18488,7 +18667,7 @@ struct Model::Impl {
                             host_wait_at_least(c.hand_ack + ((size_t) hidx * 8 + m) * 32, prev_win);
                         wait_flags(c.hand_ack + (size_t) hidx * 8 * 32, nnext, 32, prev_win, s);
                     }
-                    xfer_put(chunk_xfer(c.hand[(size_t) hidx], c, T, true), c.hand_flag[(size_t) hidx], wp.win, d.xcnt, s);
+                    if (!xfer_put_dma(chunk_xfer(c.hand[(size_t) hidx], c, T, true, il + 1), c.hand_flag[(size_t) hidx], wp.win, d.xcnt, s, err)) return false;
                 }
             }
             // Multi-GPU YOCO: drain deferred post-YOCO remote KV/IK non-blockingly during pre-cut chunks
@@ -18901,6 +19080,19 @@ struct Model::Impl {
         cache_drain();
         if (ln_one || ln_land || rc_in_tail()) rc_drain();   // (none of them: v1.1.27's path, no wait)
         pin_tail_bak_once();
+        const uint64_t all_dirty = tail_dirty_all.exchange(0, std::memory_order_acq_rel);
+        for (size_t di = 0; di < devs.size(); ++di) {
+            Dev& d = devs[di];
+            const uint64_t sdirty = (di < (size_t) kMaxTailDirtyDevs)
+                                        ? tail_dirty_steps[di].exchange(0, std::memory_order_acq_rel)
+                                        : ~uint64_t{0};
+            if (di >= 64 || (all_dirty & (uint64_t{1} << di)) != 0 || (int) d.tail_step_clean.size() != d.tail_k) {
+                d.tail_step_clean.assign((size_t) std::max(0, d.tail_k), 0);
+            } else if (sdirty != 0) {
+                for (int st = 0; st < d.tail_k && st < 64; ++st)
+                    if ((sdirty & (uint64_t{1} << st)) != 0) d.tail_step_clean[(size_t) st] = 0;
+            }
+        }
         for (Layer& l : L) if (!l.mtp) l.pv_n = l.n_slots;
         std::vector<size_t> sync_devs;
         for (size_t di = 0; di < chunks.size(); ++di) {
@@ -18918,12 +19110,36 @@ struct Model::Impl {
             borrow_bind(c, C, d.tail + b0);
             c.C = C;
             cudaSetDevice(d.id);
-            // Save the lent tail region into pre-faulted host RAM backup in parallel across GPUs
+            // Coalesced per-step D2H backup into pre-faulted host RAM (0 ms on clean steps across repeat prompts!)
             d.tail_bak_len = 0;
-            if (d.tail_bak != nullptr && d.tail_bak_cap >= lend_len && lend_len > 0) {
-                if (cudaMemcpyAsync(d.tail_bak, d.tail + b0, lend_len, cudaMemcpyDeviceToHost, d.st) == cudaSuccess) {
+            const size_t bak_b0 = (d.tail_step > 0) ? (b0 / d.tail_step) * d.tail_step : b0;
+            const size_t bak_need = d.tail_bytes - bak_b0;
+            if (d.tail_bak != nullptr && d.tail_bak_cap >= bak_need && lend_len > 0 && d.tail_step > 0 && d.tail_k > 0) {
+                const size_t base_b0 = d.tail_bytes - std::min(d.tail_bytes, d.tail_bak_cap);
+                const int st0 = (int) (bak_b0 / d.tail_step);
+                bool ok = true;
+                int st = st0;
+                while (st < d.tail_k) {
+                    if (d.tail_step_clean[(size_t) st]) { ++st; continue; }
+                    int st1 = st + 1;
+                    while (st1 < d.tail_k && !d.tail_step_clean[(size_t) st1]) ++st1;
+                    const size_t roff = (size_t) st * d.tail_step;
+                    const size_t rlen = (size_t) (st1 - st) * d.tail_step;
+                    if (cudaMemcpyAsync(d.tail_bak + (roff - base_b0), d.tail + roff, rlen, cudaMemcpyDeviceToHost,
+                                        d.st) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        ok = false;
+                        break;
+                    }
+                    for (int s2 = st; s2 < st1; ++s2) d.tail_step_clean[(size_t) s2] = 1;
+                    st = st1;
+                }
+                if (ok) {
                     d.tail_bak_b0 = b0;
                     d.tail_bak_len = lend_len;
+                } else {
+                    d.tail_step_clean.assign((size_t) d.tail_k, 0);
+                    d.tail_bak_len = 0;
                 }
             }
             CK(cudaMemsetAsync(d.tail + b0, 0, lend_len, d.st));
@@ -18973,6 +19189,8 @@ struct Model::Impl {
             while (l.n_main + keep < l.n_slots && off + (size_t) keep * d.tail_step + u <= b0) ++keep;
             l.pv_n = l.n_main + keep;
         }
+        tail_bak_invalidate(0);
+        d.tail_step_clean.assign((size_t) std::max(0, d.tail_k), 0);
         lent = true;
         base = d.tail + b0;
         if (o.verbose) std::fprintf(stderr, "ds4: the picture tower takes %.0f MiB of device 0's expert slots for this picture turn\n", bytes / 1048576.0);
@@ -19010,7 +19228,8 @@ struct Model::Impl {
             Dev& d = devs[di];
             if (d.tail_bak != nullptr && d.tail_bak_len > 0) {
                 cudaSetDevice(d.id);
-                if (cudaMemcpyAsync(d.tail + d.tail_bak_b0, d.tail_bak, d.tail_bak_len, cudaMemcpyHostToDevice, d.st) == cudaSuccess) {
+                const size_t base_b0 = d.tail_bytes - std::min(d.tail_bytes, d.tail_bak_cap);
+                if (cudaMemcpyAsync(d.tail + d.tail_bak_b0, d.tail_bak + (d.tail_bak_b0 - base_b0), d.tail_bak_len, cudaMemcpyHostToDevice, d.st) == cudaSuccess) {
                     restore_devs.push_back(di);
                     total_bak_bytes += d.tail_bak_len;
                 }
@@ -19382,7 +19601,7 @@ struct Model::Impl {
                     progress(run.p0[reported - 1] + run.T[reported - 1] - run.p0[0]);
             }
             if (all) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            std::this_thread::sleep_for(std::chrono::milliseconds(progress ? 10 : 1));
         }
         for (const std::string& e : errs)   // (a device's failure first: a Stop's early end is not one)
             if (!e.empty() && e != kHalted) {
@@ -21794,7 +22013,7 @@ struct Model::Impl {
         return true;
     }
     bool pipe_tick_due() const {
-        if (recent_n <= 0 && (!o.expert_cache || cache_ths.empty())) return false;
+        if (recent_n <= 0) return false;
         static const int every = [] {
             const char* v = s9b_env("DS4_PIPE_TICK_EVERY");
             return v != nullptr ? std::max(1, std::atoi(v)) : 8;
@@ -22230,6 +22449,7 @@ struct Model::Impl {
                     if (!dalloc(e, sh.draft_ao, ao_n, herr_hd) ||
                         (m == 0 && !dalloc(e, sh.draft_x, ao_n, herr_hd)) ||
                         !dalloc(e, sh.draft_logits, lg_n, herr_hd)) {
+                        (void) cudaGetLastError();
                         hd_ok = false;
                         break;
                     }
@@ -22238,8 +22458,13 @@ struct Model::Impl {
             }
             if (!hd_ok) {
                 for (size_t m = 0; m < spipe_hd.size() && m < hg.size(); ++m) {
-                    if (spipe_hd[m].st_draft != nullptr && cudaSetDevice(devs[(size_t) hg[m]].id) == cudaSuccess)
-                        (void) cudaStreamDestroy(spipe_hd[m].st_draft);
+                    if (cudaSetDevice(devs[(size_t) hg[m]].id) == cudaSuccess) {
+                        if (spipe_hd[m].st_draft != nullptr) (void) cudaStreamDestroy(spipe_hd[m].st_draft);
+                        if (spipe_hd[m].draft_ao != nullptr) (void) cudaFree(spipe_hd[m].draft_ao);
+                        if (spipe_hd[m].draft_x != nullptr) (void) cudaFree(spipe_hd[m].draft_x);
+                        if (spipe_hd[m].draft_logits != nullptr) (void) cudaFree(spipe_hd[m].draft_logits);
+                        (void) cudaGetLastError();
+                    }
                     spipe_hd[m].st_draft = nullptr;
                 }
                 spipe_hd.clear();
@@ -22834,7 +23059,7 @@ struct Model::Impl {
         for (int t = 0; t < T; ++t)
             std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tk[t] * D, (size_t) D * 2);
         plan_window(0, T, wp);
-        prof_window = false;
+        prof_window = prof_on && std::getenv("DS4_PROF_MULTI") != nullptr;
         n_logits = T;
         logits_all = false;
         const double tl = now_ms();

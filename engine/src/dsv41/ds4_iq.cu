@@ -678,12 +678,12 @@ constexpr int kGuRW = 1, kDnRW = 2;   // rows a warp: gate / up (n_embd 5120: 10
 
 // grid (n_ff / (8 RW), groups): RW rows of the gate and of the up a warp, NE of the group's entries a pass (each
 // sub-block decoded once for them) -> h = the clamped swiglu
-template <int T, int NE, int RW = kGuRW>
+template <int T, int NE, int RW = kGuRW, bool F = true>
 __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int groups) {
     constexpr int LPR = 32 / RW;
     constexpr int kBPS = kSB<T>, kStep = LPR / kBPS;   // sub-blocks a block; blocks a lane steps
     static_assert(LPR % kBPS == 0, "a lane keeps one sub-block position");
-    __shared__ __align__(16) uint32_t tab[kTabWords<T>];
+    __shared__ __align__(16) uint32_t tab[kTabWords<T, F>];
     __shared__ int es[NE], xr[NE];
     bool loaded = false;   // (the codebook once a block, when its first live item comes: a block of empty groups leaves at once)
     const int lane32 = threadIdx.x & 31;
@@ -695,7 +695,7 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
     const uint8_t* blob;
     int m0, m1;
     if (!group(a, grp, blob, m0, m1)) continue;   // (uniform)
-    if (!loaded) { load_tab_fast<T>(tab); loaded = true; }
+    if (!loaded) { load_tab_fast<T, F>(tab); loaded = true; }
     for (int mm = m0; mm < m1; mm += NE) {
         const int ne = min(NE, m1 - mm);
         __syncthreads();
@@ -717,8 +717,8 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
             for (int blk = blk0; blk < nblk; blk += kStep) {
                 const int kb = blk * kBPS + ib0;
                 Sub sg, su;
-                decode_fast_b<T>(g + (size_t) blk * Ty<T>::B, ib0, tab, sg);
-                decode_fast_b<T>(u + (size_t) blk * Ty<T>::B, ib0, tab, su);
+                decode_fast_b<T, F>(g + (size_t) blk * Ty<T>::B, ib0, tab, sg);
+                decode_fast_b<T, F>(u + (size_t) blk * Ty<T>::B, ib0, tab, su);
 #pragma unroll
                 for (int i = 0; i < NE; ++i)
                     if (i < ne) {
@@ -741,12 +741,12 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
 }
 
 // grid (n_embd / (8 RW), groups): RW rows of the down a warp for NE entries a pass, against their int8 h -> part
-template <int T, int NE, int RW = kDnRW>
+template <int T, int NE, int RW = kDnRW, bool F = true>
 __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups) {
     constexpr int LPR = 32 / RW;
     constexpr int kBPS = kSB<T>, kStep = LPR / kBPS;   // sub-blocks a block; blocks a lane steps
     static_assert(LPR % kBPS == 0, "a lane keeps one sub-block position");
-    __shared__ __align__(16) uint32_t tab[kTabWords<T>];
+    __shared__ __align__(16) uint32_t tab[kTabWords<T, F>];
     __shared__ int es[NE];
     bool loaded = false;
     const int lane32 = threadIdx.x & 31;
@@ -757,7 +757,7 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
     const uint8_t* blob;
     int m0, m1;
     if (!group(a, grp, blob, m0, m1)) continue;
-    if (!loaded) { load_tab_fast<T>(tab); loaded = true; }
+    if (!loaded) { load_tab_fast<T, F>(tab); loaded = true; }
     for (int mm = m0; mm < m1; mm += NE) {
         const int ne = min(NE, m1 - mm);
         __syncthreads();
@@ -773,7 +773,7 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
             for (int blk = blk0; blk < nblk; blk += kStep) {
                 const int kb = blk * kBPS + ib0;
                 Sub sd;
-                decode_fast_b<T>(d + (size_t) blk * Ty<T>::B, ib0, tab, sd);
+                decode_fast_b<T, F>(d + (size_t) blk * Ty<T>::B, ib0, tab, sd);
 #pragma unroll
                 for (int i = 0; i < NE; ++i)
                     if (i < ne) {
@@ -796,16 +796,16 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
 // Volta 2-rows-per-subwarp down_kernel (8 rows/warp = 4 x 8-lane sub-warps x 2 rows, LPR=8, kStep=1):
 // eliminates half-warp tail waste on odd nblk (TP=2 member 0 n_ff=1280 => nblk=5), cuts codebook loads 4x,
 // and reuses hq/hd across 2 output rows. Bit-exact (0 ULP) with down_kernel<T, NE, 4> across all NE!
-template <int T, int NE>
+template <int T, int NE, bool F = true>
 __global__ void __launch_bounds__(kThreads) down_pair_kernel(const Args a, int groups) {
     static_assert(kSB<T> == 8, "down_pair_kernel requires 256-value block types (kSB == 8)");
-    __shared__ __align__(16) uint32_t tab[kTabWords<T>];
+    __shared__ __align__(16) uint32_t tab[kTabWords<T, F>];
     __shared__ int es[NE];
     const int grp = (int) blockIdx.y, tile = (int) blockIdx.x;
     const uint8_t* blob;
     int m0, m1;
     if (!group(a, grp, blob, m0, m1)) return;
-    load_tab_fast<T>(tab);
+    load_tab_fast<T, F>(tab);
     const int lane32 = threadIdx.x & 31;
     const int subw = lane32 >> 3;   // 0..3
     const int ib0 = lane32 & 7;     // 0..7
@@ -829,14 +829,14 @@ __global__ void __launch_bounds__(kThreads) down_pair_kernel(const Args a, int g
                 const int4 ha = hp[0], hb = hp[1];
                 const float hdv = a.hd[(size_t) es[0] * nsb + kb];
                 Sub sd;
-                decode_fast_b<T>(d0 + (size_t) blk * Ty<T>::B, ib0, tab, sd);
+                decode_fast_b<T, F>(d0 + (size_t) blk * Ty<T>::B, ib0, tab, sd);
                 ad0[0] = fmaf(hdv, sub_dot<T>(sd, ha, hb), ad0[0]);
-                decode_fast_b<T>(d1 + (size_t) blk * Ty<T>::B, ib0, tab, sd);
+                decode_fast_b<T, F>(d1 + (size_t) blk * Ty<T>::B, ib0, tab, sd);
                 ad1[0] = fmaf(hdv, sub_dot<T>(sd, ha, hb), ad1[0]);
             } else {
                 Sub sd0, sd1;
-                decode_fast_b<T>(d0 + (size_t) blk * Ty<T>::B, ib0, tab, sd0);
-                decode_fast_b<T>(d1 + (size_t) blk * Ty<T>::B, ib0, tab, sd1);
+                decode_fast_b<T, F>(d0 + (size_t) blk * Ty<T>::B, ib0, tab, sd0);
+                decode_fast_b<T, F>(d1 + (size_t) blk * Ty<T>::B, ib0, tab, sd1);
 #pragma unroll
                 for (int i = 0; i < NE; ++i)
                     if (i < ne) {
@@ -955,33 +955,48 @@ __global__ void __launch_bounds__(kThreads) set_kernel(const SetArgs a) {
 #if !defined(STRATA_USE_HIP)
 // the same on the tensor cores (sm_70+): 8 warps each 16 rows x 32 outputs, the tiles F16 in shared memory
 constexpr int kLdT = 40;
+__device__ __forceinline__ void store_w8_half(__half* dst, const float* w8) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 530
+    const __half2 h0 = __float22half2_rn(make_float2(w8[0], w8[1]));
+    const __half2 h1 = __float22half2_rn(make_float2(w8[2], w8[3]));
+    const __half2 h2 = __float22half2_rn(make_float2(w8[4], w8[5]));
+    const __half2 h3 = __float22half2_rn(make_float2(w8[6], w8[7]));
+    uint4 v;
+    v.x = *reinterpret_cast<const unsigned*>(&h0);
+    v.y = *reinterpret_cast<const unsigned*>(&h1);
+    v.z = *reinterpret_cast<const unsigned*>(&h2);
+    v.w = *reinterpret_cast<const unsigned*>(&h3);
+    *reinterpret_cast<uint4*>(dst) = v;
+#else
+#pragma unroll
+    for (int j = 0; j < 8; ++j) dst[j] = __float2half_rn(w8[j]);
+#endif
+}
+
 template <int T, bool GATE_UP>
 __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
     namespace wm = nvcuda::wmma;
+    constexpr int BM = 64, BN = 64;
     struct Tiles {
         __half x[BM][kLdT], wg[BN][kLdT], wu[GATE_UP ? BN : 1][kLdT];
     };
-    struct Out {
-        float g[BM][BN + 4], u[GATE_UP ? BM : 1][BN + 4];
-    };
-    __shared__ __align__(32) unsigned char smem[sizeof(Tiles) > sizeof(Out) ? sizeof(Tiles) : sizeof(Out)];
+    static_assert(sizeof(Tiles) >= (size_t) (kThreads / 32) * 16 * 16 * sizeof(float), "the warps' output tiles");
+    __shared__ __align__(32) unsigned char smem[sizeof(Tiles)];
     __shared__ uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
     __shared__ int src[BM];
     Tiles& Tl = *reinterpret_cast<Tiles*>(smem);
-    Out& O = *reinterpret_cast<Out*>(smem);
     const int e = blockIdx.z;
     const int lo = a.bounds[e] - a.row0, hi = a.bounds[e + 1] - a.row0;
     const int r0 = lo + blockIdx.x * BM;
-    if (r0 >= hi || hi - lo <= a.skip_le) return;   // (uniform; skip_le: the light kernels' experts)
-    if (a.skip_ge > 0 && hi - lo >= a.skip_ge) return;   // (the caller's FP16 GEMMs')
-    load_tab<T>(tab);
-    const int nr = min(BM, hi - r0);
-    const int c0 = blockIdx.y * BN;
-    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    if (r0 >= hi) return;
+    if (hi - lo <= a.skip_le || (a.skip_ge > 0 && hi - lo >= a.skip_ge)) return;
+    const int nr = min(BM, hi - r0), c0 = blockIdx.y * BN;
     const int K = GATE_UP ? a.n_embd : a.n_ff;
+    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
     const size_t rb = row_bytes_t<T>(K);
-    const int tid = (int) threadIdx.x, warp = tid >> 5;
+    const int tid = threadIdx.x, warp = tid >> 5;
+    if (Ty<T>::TAB > 0) load_tab<T>(tab);
     if (tid < BM) src[tid] = tid < nr ? (GATE_UP ? a.idx[r0 + tid] : r0 + tid) : -1;
     __syncthreads();
     const int wm_ = warp >> 1, wn = (warp & 1) * 2;
@@ -990,28 +1005,50 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
         wm::fill_fragment(fg[j], 0.0f);
         wm::fill_fragment(fu[j], 0.0f);
     }
+    const uint16_t* x16_src = GATE_UP ? a.xf16 : a.xh;
+    const bool x16_vec = x16_src != nullptr && (((uintptr_t) x16_src & 15u) == 0u) && ((a.ldx & 7) == 0);
+    const bool xf_vec = GATE_UP && a.xf16 == nullptr && (((uintptr_t) a.xf & 15u) == 0u) && ((a.ldx & 7) == 0);
     const int tr = tid >> 2, tq = tid & 3;
     for (int kb = 0; kb < K / 32; ++kb) {
         for (int m = 0; m < (GATE_UP ? 2 : 1); ++m) {
             float w8[8];
             deq8<T>(blob + a.tr[GATE_UP ? m : 2] + (size_t) (c0 + tr) * rb, kb, tq, tab, w8);
             __half* dst = m == 0 ? &Tl.wg[tr][tq * 8] : &Tl.wu[tr][tq * 8];
-#pragma unroll
-            for (int j = 0; j < 8; ++j) dst[j] = __float2half_rn(w8[j]);
+            store_w8_half(dst, w8);
         }
         const int sr = src[tr];
-        if (sr >= 0) {
-            const size_t at = (size_t) sr * a.ldx + (size_t) kb * 32 + tq * 8;
-            if (GATE_UP && a.xf16 != nullptr) {
-                *(uint4*) &Tl.x[tr][tq * 8] = *(const uint4*) (a.xf16 + at);
-            } else if (!GATE_UP) {
-                *(uint4*) &Tl.x[tr][tq * 8] = *(const uint4*) (a.xh + at);
+        if (x16_vec) {
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (sr >= 0) v = *reinterpret_cast<const uint4*>(x16_src + (size_t) sr * a.ldx + (size_t) kb * 32 + tq * 8);
+            *reinterpret_cast<uint4*>(&Tl.x[tr][tq * 8]) = v;
+        } else if (xf_vec) {
+            if (sr >= 0) {
+                const float* p = a.xf + (size_t) sr * a.ldx + (size_t) kb * 32 + tq * 8;
+                const float4 f0 = *reinterpret_cast<const float4*>(p);
+                const float4 f1 = *reinterpret_cast<const float4*>(p + 4);
+                const float x8[8] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w};
+                store_w8_half(&Tl.x[tr][tq * 8], x8);
+            } else {
+                *reinterpret_cast<uint4*>(&Tl.x[tr][tq * 8]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        } else if (sr >= 0) {
+            const size_t base = (size_t) sr * a.ldx + (size_t) kb * 32 + tq * 8;
+            if constexpr (GATE_UP) {
+                if (a.xf16 != nullptr) {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) Tl.x[tr][tq * 8 + j] = __ushort_as_half(a.xf16[base + j]);
+                } else {
+                    float x8[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) x8[j] = a.xf[base + j];
+                    store_w8_half(&Tl.x[tr][tq * 8], x8);
+                }
             } else {
 #pragma unroll
-                for (int j = 0; j < 8; ++j) Tl.x[tr][tq * 8 + j] = __float2half_rn(a.xf[at + j]);
+                for (int j = 0; j < 8; ++j) Tl.x[tr][tq * 8 + j] = __ushort_as_half(a.xh[base + j]);
             }
         } else {
-            *(uint4*) &Tl.x[tr][tq * 8] = make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&Tl.x[tr][tq * 8]) = make_uint4(0u, 0u, 0u, 0u);
         }
         __syncthreads();
 #pragma unroll
@@ -1023,7 +1060,7 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
                 wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> fb;
                 wm::load_matrix_sync(fb, &Tl.wg[(wn + j) * 16][kk], kLdT);
                 wm::mma_sync(fg[j], fa, fb, fg[j]);
-                if (GATE_UP) {
+                if constexpr (GATE_UP) {
                     wm::load_matrix_sync(fb, &Tl.wu[(wn + j) * 16][kk], kLdT);
                     wm::mma_sync(fu[j], fa, fb, fu[j]);
                 }
@@ -1031,17 +1068,25 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
         }
         __syncthreads();
     }
+    float* ow = reinterpret_cast<float*>(smem) + (size_t) warp * 16 * 16;
+    const int lane = tid & 31;
+#pragma unroll
     for (int j = 0; j < 2; ++j) {
-        wm::store_matrix_sync(&O.g[wm_ * 16][(wn + j) * 16], fg[j], BN + 4, wm::mem_row_major);
-        if (GATE_UP) wm::store_matrix_sync(&O.u[wm_ * 16][(wn + j) * 16], fu[j], BN + 4, wm::mem_row_major);
-    }
-    __syncthreads();
-    for (int i = tid; i < BM * BN; i += kThreads) {
-        const int r = i / BN, c = i % BN;
-        if (r >= nr) continue;
-        const size_t lr = (size_t) (r0 + r);
-        if (GATE_UP) a.h[lr * a.ldo + c0 + c] = __half_as_ushort(__float2half_rn(swiglu(O.g[r][c], O.u[r][c], a.limit)));
-        else a.y[lr * a.ldo + c0 + c] = O.g[r][c];
+        if constexpr (GATE_UP) {
+#pragma unroll
+            for (int i = 0; i < (int) fg[j].num_elements; ++i)
+                fg[j].x[i] = swiglu(fg[j].x[i], fu[j].x[i], a.limit);
+        }
+        wm::store_matrix_sync(ow, fg[j], 16, wm::mem_row_major);
+        __syncwarp();
+        for (int i = lane; i < 16 * 16; i += 32) {
+            const int r = wm_ * 16 + i / 16, c = c0 + (wn + j) * 16 + i % 16;
+            if (r >= nr) continue;
+            const size_t lr = (size_t) (r0 + r);
+            if constexpr (GATE_UP) a.h[lr * a.ldo + c] = __half_as_ushort(__float2half_rn(ow[i]));
+            else a.y[lr * a.ldo + c] = ow[i];
+        }
+        __syncwarp();
     }
 #else
     (void) a;
@@ -1837,11 +1882,11 @@ const IqArchTune& iq_arch_tune() {
             t.light_max_rows = 16;
         } else if (sm == 70 || sm == 72) {
             // Volta (Tesla V100): FP16 WMMA Tensor Cores, 96 KB SMEM, 80 SMs.
-            // Busy experts (fat_rows=64) route high-row experts via FP16 cuBLAS TC (+23.6% 32K prefill: 684 -> 845 tok/s).
+            // Default DS4_V100_MOE=2 handles all 4 IQ types >16 rows faster than cuBLAS fat-row dequant.
             t.use_tc = allow_tc;
             t.wmma_dense = false;
             t.fp32_dense = false;
-            t.fat_rows_def = 64;
+            t.fat_rows_def = 0;
             t.cta_per_sm_cap = 0;
             t.light_max_rows = 16;
         } else if (sm == 60 || sm == 61 || sm == 62) {
@@ -1922,13 +1967,28 @@ int resident_ctas() {   // (a static a kernel: the occupancy differs by the code
 // they share all the blocks, and a block loads its codebook once.  HIP: a block an item (the full grid).
 template <int T>
 inline int items_grid(int items, int resident) { return std::max(1, std::min(items, resident)); }
-template <int T, int NE>
-void launch_gu(const Args& a, int groups, cudaStream_t s) {
+static bool sm70_no_fast_iq1m() {
+    static const bool on = [] {
+        const char* e = std::getenv("DS4_IQ1M_FAST");
+        if (e != nullptr && *e) return std::atoi(e) == 0;
+        return iq_arch_tune().sm == 70;
+    }();
+    return on;
+}
+template <int T, int NE, bool F>
+void launch_gu_f(const Args& a, int groups, cudaStream_t s) {
     const int tiles = a.n_ff / (kWarps * kGuRW);
     if constexpr (kPersist<T>)
-        strata_ds4_launch(gate_up_kernel<T, NE>, items_grid<T>(groups * tiles, resident_ctas<gate_up_kernel<T, NE, kGuRW>>()), kThreads, 0, s, a, groups);
+        strata_ds4_launch(gate_up_kernel<T, NE, kGuRW, F>, items_grid<T>(groups * tiles, resident_ctas<gate_up_kernel<T, NE, kGuRW, F>>()), kThreads, 0, s, a, groups);
     else
-        strata_ds4_launch(gate_up_kernel<T, NE>, dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
+        strata_ds4_launch(gate_up_kernel<T, NE, kGuRW, F>, dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
+}
+template <int T, int NE>
+void launch_gu(const Args& a, int groups, cudaStream_t s) {
+    if constexpr (T == kIQ1_M) {
+        if (sm70_no_fast_iq1m()) { launch_gu_f<T, NE, false>(a, groups, s); return; }
+    }
+    launch_gu_f<T, NE, true>(a, groups, s);
 }
 static bool dn_pair_enabled() {
     static const bool on = [] {
@@ -1937,21 +1997,21 @@ static bool dn_pair_enabled() {
     }();
     return on;
 }
-template <int T, int NE>
-void launch_dn(const Args& a, int groups, cudaStream_t s) {
+template <int T, int NE, bool F>
+void launch_dn_f(const Args& a, int groups, cudaStream_t s) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     if constexpr (kSB<T> == 8 && !kPersist<T>) {
         if (dn_pair_enabled()) {
             if constexpr (NE <= 4) {
                 if (a.n_embd % (kWarps * 8) == 0) {
                     const int tiles = a.n_embd / (kWarps * 8);
-                    strata_ds4_launch(down_pair_kernel<T, NE>, dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
+                    strata_ds4_launch(down_pair_kernel<T, NE, F>, dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
                     return;
                 }
             }
             if (a.n_embd % (kWarps * 4) == 0) {
                 const int tiles = a.n_embd / (kWarps * 4);
-                strata_ds4_launch(down_kernel<T, NE, 4>, dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
+                strata_ds4_launch(down_kernel<T, NE, 4, F>, dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
                 return;
             }
         }
@@ -1959,21 +2019,44 @@ void launch_dn(const Args& a, int groups, cudaStream_t s) {
 #endif
     const int tiles = a.n_embd / (kWarps * kDnRW);
     if constexpr (kPersist<T>)
-        strata_ds4_launch(down_kernel<T, NE>, items_grid<T>(groups * tiles, resident_ctas<down_kernel<T, NE, kDnRW>>()), kThreads, 0, s, a, groups);
+        strata_ds4_launch(down_kernel<T, NE, kDnRW, F>, items_grid<T>(groups * tiles, resident_ctas<down_kernel<T, NE, kDnRW, F>>()), kThreads, 0, s, a, groups);
     else
-        strata_ds4_launch(down_kernel<T, NE>, dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
+        strata_ds4_launch(down_kernel<T, NE, kDnRW, F>, dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
+}
+template <int T, int NE>
+void launch_dn(const Args& a, int groups, cudaStream_t s) {
+    if constexpr (T == kIQ1_M) {
+        if (sm70_no_fast_iq1m()) { launch_dn_f<T, NE, false>(a, groups, s); return; }
+    }
+    launch_dn_f<T, NE, true>(a, groups, s);
+}
+static int iq_max_ne_for(int groups) {
+    static const int env = [] {
+        const char* e = std::getenv("DS4_IQ_MAX_NE");
+        return (e != nullptr && *e) ? std::atoi(e) : -1;
+    }();
+    if (env > 0) return env;
+    if (env == 0) return 16;
+    if (iq_arch_tune().sm == 70 && groups >= 16) return 4;
+    return 16;
 }
 template <int T>
 void gu_ne(const Args& a, int groups, int ne, cudaStream_t s) {
+    if (ne > 1) ne = std::min(ne, iq_max_ne_for(groups));
     if (ne <= 1) launch_gu<T, 1>(a, groups, s);
+    else if (ne <= 2) launch_gu<T, 2>(a, groups, s);
     else if (ne <= 4) launch_gu<T, 4>(a, groups, s);
+    else if (ne <= 6) launch_gu<T, 6>(a, groups, s);
     else if (ne <= 8) launch_gu<T, 8>(a, groups, s);
     else launch_gu<T, 16>(a, groups, s);
 }
 template <int T>
 void dn_ne(const Args& a, int groups, int ne, cudaStream_t s) {
+    if (ne > 1) ne = std::min(ne, iq_max_ne_for(groups));
     if (ne <= 1) launch_dn<T, 1>(a, groups, s);
+    else if (ne <= 2) launch_dn<T, 2>(a, groups, s);
     else if (ne <= 4) launch_dn<T, 4>(a, groups, s);
+    else if (ne <= 6) launch_dn<T, 6>(a, groups, s);
     else if (ne <= 8) launch_dn<T, 8>(a, groups, s);
     else launch_dn<T, 16>(a, groups, s);
 }
@@ -3121,7 +3204,8 @@ __global__ void __launch_bounds__(kThreads, OCC) set_v100_kernel(const SetArgs a
 static int mode() {
     static const int m = [] {
         const char* e = std::getenv("DS4_V100_MOE");
-        return (e != nullptr && *e) ? std::atoi(e) : 0;
+        if (e != nullptr && *e) return std::atoi(e);
+        return (iq_arch_tune().sm == 70) ? 2 : 0;
     }();
     return m;
 }

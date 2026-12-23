@@ -259,6 +259,58 @@ __global__ void __launch_bounds__(kThreads) finish_kernel(float* x, int len, lon
                       f.dst != nullptr ? f.dst + (long long) v * f.dst_stride : nullptr, v);
 }
 
+// Fast bit-exact in-place RoPE-only path (f.w == nullptr && f.quant == 0 && f.dst == nullptr && f.pdst == nullptr):
+// touches only the rotated tail [len - f.rd, len) instead of reading/writing all `len` values (8x less traffic on d=512, rd=64).
+__global__ void __launch_bounds__(kThreads) finish_rope_only_kernel(float* __restrict__ x, int n_vec, int len,
+                                                                    long long stride, Finish f) {
+    const int pairs = f.rd >> 1;
+    const long long idx = (long long) blockIdx.x * kThreads + threadIdx.x;
+    const long long vec = idx / pairs;
+    if (vec >= n_vec) return;
+    const int i = (int) (idx - vec * pairs);
+    const int pos = f.pos + (int) (vec / f.vpp) * f.pos_step;
+    const float ang = (float) pos * f.freqs[i];
+    const float c = cosf(ang);
+    const float sn = f.inverse ? -sinf(ang) : sinf(ang);
+    float2* p = (float2*) (x + vec * stride + (len - f.rd) + 2 * i);
+    const float2 v = *p;
+    *p = make_float2(v.x * c - v.y * sn, v.x * sn + v.y * c);
+}
+
+// Fast bit-exact in-place len == 512 path for optional RoPE + FP8 (quant == 1), zero stack frame/spills.
+__global__ void __launch_bounds__(kThreads) finish_512_q1_kernel(float* __restrict__ x, long long stride, Finish f) {
+    float* v = x + (long long) blockIdx.x * stride;
+    float r[2];
+    r[0] = v[threadIdx.x];
+    r[1] = v[threadIdx.x + kThreads];
+    if (f.rd > 0) {
+        const int r0 = 512 - f.rd;
+        const int pos = f.pos + (int) (blockIdx.x / f.vpp) * f.pos_step;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int e = threadIdx.x + j * kThreads;
+            const float other = __shfl_xor_sync(0xffffffffu, r[j], 1);
+            if (e >= r0) {
+                const int i = (e - r0) >> 1;
+                const float ang = (float) pos * f.freqs[i];
+                const float c = cosf(ang);
+                const float sn = f.inverse ? -sinf(ang) : sinf(ang);
+                if (((e - r0) & 1) == 0) r[j] = r[j] * c - other * sn;
+                else r[j] = other * sn + r[j] * c;
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const float a = warp_max(fabsf(r[j]));
+        const float s = pow2_ceil(fmaxf(a, 1e-4f) * (1.0f / 448.0f));
+        r[j] = fp8_rt(fminf(fmaxf(r[j] / s, -448.0f), 448.0f)) * s;
+    }
+    v[threadIdx.x] = r[0];
+    v[threadIdx.x + kThreads] = r[1];
+}
+
+
 template <bool kPack = false>
 __global__ void __launch_bounds__(kThreads) finish_rows_kernel(float* x, int len, long long stride, Finish f,
                                                                FinishRows fr) {
@@ -3169,7 +3221,7 @@ namespace {
 
 // ---- the split-KV attention's scratch: pre-allocated via init_attn_split() before place_experts() to avoid runtime
 // cudaMalloc deadlocks under DS4_AR_P2P=1 / CUDA Graphs (18 * 40 = 720 rows covers 128 win + 16 + 512 topk = 656)
-constexpr int kSplitG = 4, kSplitR = 40, kSplitCap = 18, kSplitMaxT = 8;
+constexpr int kSplitG = 4, kSplitR = 40, kSplitR1 = 32, kSplitCap = 18, kSplitMaxT = 8;
 bool split_enabled() {
     static const bool on = [] {
         const char* e = std::getenv("DS4_ATTN_SPLIT");
@@ -3402,6 +3454,18 @@ void finish(float* x, int n_vec, int len, long long stride, const Finish& f, cud
         const auto& mf = *reinterpret_cast<const strata::dsv41::metal_host::FinishIn*>(&f);
         if (strata::dsv41::metal_host::finish(x, n_vec, len, stride, mf)) return;   // the ported MSL kernel
 #endif
+        if (f.w == nullptr && f.dst == nullptr && f.pos_ptr == nullptr) {
+            if (f.quant == 0 && f.rd > 0 && (f.rd & 1) == 0 && f.rd <= len && ((len - f.rd) & 1) == 0 && (stride & 1) == 0) {
+                const long long total_pairs = (long long) n_vec * (f.rd >> 1);
+                const int blocks = (int) ((total_pairs + kThreads - 1) / kThreads);
+                strata_ds4_launch(finish_rope_only_kernel, blocks, kThreads, 0, s, x, n_vec, len, stride, f);
+                return;
+            }
+            if (f.quant == 1 && len == 512 && (f.rd == 0 || (f.rd > 0 && (f.rd & 1) == 0 && f.rd <= 512))) {
+                strata_ds4_launch(finish_512_q1_kernel, n_vec, kThreads, 0, s, x, stride, f);
+                return;
+            }
+        }
         strata_ds4_launch(finish_kernel<false>, n_vec, kThreads, 0, s, x, len, stride, f);
     }
 }
@@ -4761,6 +4825,7 @@ bool init_attn_split(cudaStream_t s, int heads, size_t* bytes_out) {
 #if !defined(STRATA_USE_HIP)
     // Prefer 96 KiB shared memory carveout on Volta+ so two 42.3 KiB attn_part<4, 40> blocks co-reside per SM.
     (void) cudaFuncSetAttribute(attnsplit::attn_part<kSplitG, kSplitR>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void) cudaFuncSetAttribute(attnsplit::attn_part<kSplitG, kSplitR1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
 #endif
     std::lock_guard<std::mutex> lk(g_split_mu);
     auto it = g_split_map.find({dev, s});
@@ -5491,8 +5556,12 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
         if (total_max > 0 && total_max <= kSplitCap * kSplitR) {
             const attnsplit::AttnSplitScratch sc = split_scratch(s, heads);
             if (sc.part != nullptr && sc.max_heads >= heads) {
-                attnsplit::sparse_attn_split<kSplitG, kSplitR>(q, win, (const uint8_t*) ckv, kv_row_bytes(kKvFp4, d), sel,
-                                                               sel_stride, a, sink, heads, T, scale, out, sc, total_max, s, cp, ckv_pfx_n);
+                if (T == 1 && total_max <= kSplitCap * kSplitR1)
+                    attnsplit::sparse_attn_split<kSplitG, kSplitR1>(q, win, (const uint8_t*) ckv, kv_row_bytes(kKvFp4, d), sel,
+                                                                    sel_stride, a, sink, heads, T, scale, out, sc, total_max, s, cp, ckv_pfx_n);
+                else
+                    attnsplit::sparse_attn_split<kSplitG, kSplitR>(q, win, (const uint8_t*) ckv, kv_row_bytes(kKvFp4, d), sel,
+                                                                   sel_stride, a, sink, heads, T, scale, out, sc, total_max, s, cp, ckv_pfx_n);
                 return;
             }
         }
