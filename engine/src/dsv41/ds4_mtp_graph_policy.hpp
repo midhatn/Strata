@@ -127,9 +127,39 @@ class MtpGraphCache {
         return nullptr;
     }
 
+    // Pre-evict LRU slot before CUDA graph capture/instantiation so tight-VRAM GPUs never spike to (max_live + 1) graphs.
+    template <class DestroyFn>
+    void evict_for(const MtpGraphKey& key, DestroyFn&& destroy, size_t max_live = 4) {
+        if (key.slot < 0 || max_live == 0) return;
+        const bool replacing_live = (size_t) key.slot < slots_.size() &&
+                                    slots_[(size_t) key.slot].valid && slots_[(size_t) key.slot].exec != nullptr;
+        if (replacing_live) {
+            Slot& dst = slots_[(size_t) key.slot];
+            destroy(dst.exec);
+            dst.exec = nullptr;
+            dst.valid = false;
+            if (live_count_ > 0) --live_count_;
+        }
+        while (live_count_ >= max_live) {
+            size_t victim = slots_.size();
+            uint64_t oldest = ~uint64_t{0};
+            for (size_t i = 0; i < slots_.size(); ++i) {
+                if (slots_[i].valid && slots_[i].exec != nullptr && slots_[i].stamp < oldest) {
+                    oldest = slots_[i].stamp;
+                    victim = i;
+                }
+            }
+            if (victim >= slots_.size()) break;
+            destroy(slots_[victim].exec);
+            slots_[victim].exec = nullptr;
+            slots_[victim].valid = false;
+            if (live_count_ > 0) --live_count_;
+        }
+    }
+
     template <class DestroyFn>
     void store(const MtpGraphKey& key, GraphExec exec, DestroyFn&& destroy, unsigned ar_count = 0,
-               size_t max_live = 16) {
+               size_t max_live = 4) {
         if (key.slot < 0) {
             if (exec != nullptr) destroy(exec);
             return;
@@ -214,6 +244,7 @@ template <class GraphExec>
 class MultiMtpGraphCache {
   public:
     static constexpr size_t kMaxEntries = 8;
+    static constexpr size_t kDefaultCap = 2;
     struct Entry {
         MultiMtpGraphKey key{};
         GraphExec exec = nullptr;
@@ -221,6 +252,11 @@ class MultiMtpGraphCache {
         uint64_t stamp = 0;
         bool valid = false;
     };
+
+    static size_t clamp_cap(size_t max_live) {
+        if (max_live < 1) return 1;
+        return max_live > kMaxEntries ? kMaxEntries : max_live;
+    }
 
     GraphExec lookup(const MultiMtpGraphKey& key, unsigned* ar_count_out = nullptr) {
         for (Entry& e : entries_) {
@@ -233,30 +269,76 @@ class MultiMtpGraphCache {
         return nullptr;
     }
 
+    // Pre-evict LRU entries before CUDA graph capture/instantiation so live graphs stay strictly < cap during capture.
     template <class DestroyFn>
-    void store(const MultiMtpGraphKey& key, GraphExec exec, DestroyFn&& destroy, unsigned ar_count = 0) {
+    void evict_for(const MultiMtpGraphKey& key, DestroyFn&& destroy, size_t max_live = kDefaultCap) {
+        const size_t cap = clamp_cap(max_live);
+        for (size_t i = 0; i < kMaxEntries; ++i) {
+            if (entries_[i].valid && entries_[i].exec != nullptr && entries_[i].key == key) {
+                destroy(entries_[i].exec);
+                entries_[i].exec = nullptr;
+                entries_[i].valid = false;
+                if (live_count_ > 0) --live_count_;
+            }
+        }
+        while (live_count_ >= cap) {
+            size_t victim = kMaxEntries;
+            uint64_t oldest = ~uint64_t{0};
+            for (size_t i = 0; i < kMaxEntries; ++i) {
+                if (entries_[i].valid && entries_[i].exec != nullptr && entries_[i].stamp < oldest) {
+                    oldest = entries_[i].stamp;
+                    victim = i;
+                }
+            }
+            if (victim >= kMaxEntries) break;
+            destroy(entries_[victim].exec);
+            entries_[victim].exec = nullptr;
+            entries_[victim].valid = false;
+            if (live_count_ > 0) --live_count_;
+        }
+    }
+
+    template <class DestroyFn>
+    void store(const MultiMtpGraphKey& key, GraphExec exec, DestroyFn&& destroy, unsigned ar_count = 0,
+               size_t max_live = kDefaultCap) {
         if (exec == nullptr) return;
+        const size_t cap = clamp_cap(max_live);
         size_t slot = kMaxEntries;
         for (size_t i = 0; i < kMaxEntries; ++i) {
             if (entries_[i].valid && entries_[i].key == key) { slot = i; break; }
             if (!entries_[i].valid && slot == kMaxEntries) slot = i;
         }
-        if (slot == kMaxEntries) {
+        const bool replacing_live = (slot < kMaxEntries && entries_[slot].valid && entries_[slot].exec != nullptr);
+        while (!replacing_live && live_count_ >= cap) {
+            size_t victim = kMaxEntries;
             uint64_t oldest = ~uint64_t{0};
             for (size_t i = 0; i < kMaxEntries; ++i) {
-                if (entries_[i].stamp < oldest) {
+                if (entries_[i].valid && entries_[i].exec != nullptr && entries_[i].stamp < oldest) {
                     oldest = entries_[i].stamp;
-                    slot = i;
+                    victim = i;
                 }
+            }
+            if (victim >= kMaxEntries) break;
+            destroy(entries_[victim].exec);
+            entries_[victim].exec = nullptr;
+            entries_[victim].valid = false;
+            if (live_count_ > 0) --live_count_;
+            if (slot == kMaxEntries || (entries_[slot].valid && entries_[slot].exec != nullptr)) slot = victim;
+        }
+        if (slot == kMaxEntries) {
+            for (size_t i = 0; i < kMaxEntries; ++i) {
+                if (!entries_[i].valid) { slot = i; break; }
             }
         }
         Entry& e = entries_[slot];
+        const bool slot_was_live = e.valid && e.exec != nullptr;
         if (e.exec != nullptr && e.exec != exec) destroy(e.exec);
         e.key = key;
         e.exec = exec;
         e.ar_count = ar_count;
         e.stamp = ++tick_;
         e.valid = true;
+        if (!slot_was_live) ++live_count_;
     }
 
     template <class DestroyFn>
@@ -268,10 +350,14 @@ class MultiMtpGraphCache {
             }
             e.valid = false;
         }
+        live_count_ = 0;
     }
+
+    size_t live_count() const { return live_count_; }
 
   private:
     std::array<Entry, kMaxEntries> entries_{};
+    size_t live_count_ = 0;
     uint64_t tick_ = 0;
 };
 

@@ -14242,19 +14242,32 @@ struct Model::Impl {
                     for (int i = 0; i < g.n_mtp; ++i) dp_cap.seq[g.nl + i] = 0;
                     const int pfx_save = mtp_chain_prefix;
                     mtp_chain_prefix = chain_pfx;
+                    static const size_t max_mtp_slots = [] {
+                        const char* e = std::getenv("DS4_MTP_GRAPH_SLOTS");
+                        return (size_t) (e != nullptr ? std::max(1, std::atoi(e)) : 4);
+                    }();
+                    cudaError_t cap_err = cudaSuccess;
                     for (int m = 0; m < dnm && cap_ok; ++m) {
                         if (execs[m] != nullptr) continue;
                         Dev& dm = devs[(size_t) member(L[(size_t) g.nl], m).dev];
                         cudaSetDevice(dm.id);
+                        dm.mtp_graphs.evict_for(
+                            gkeys[m], [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); }, max_mtp_slots);
                         unsigned* mh = dm.mtp_meta_h + (size_t) ((dm.mtp_meta_slot++ & 15) * 2);
                         mh[0] = (unsigned) p0;
                         mh[1] = dm.ar_seq;
-                        if (cudaMemcpyAsync(dm.mtp_meta_d, mh, 8, cudaMemcpyHostToDevice, dm.st) != cudaSuccess) {
+                        const cudaError_t me = cudaMemcpyAsync(dm.mtp_meta_d, mh, 8, cudaMemcpyHostToDevice, dm.st);
+                        if (me != cudaSuccess) {
+                            cap_err = me;
+                            (void) cudaGetLastError();
                             cap_ok = false;
                             break;
                         }
                         cudaGraph_t gr = nullptr;
-                        if (cudaStreamBeginCapture(dm.st, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                        const cudaError_t be = cudaStreamBeginCapture(dm.st, cudaStreamCaptureModeThreadLocal);
+                        if (be != cudaSuccess) {
+                            cap_err = be;
+                            (void) cudaGetLastError();
                             cap_ok = false;
                             break;
                         }
@@ -14280,21 +14293,22 @@ struct Model::Impl {
                             const cudaError_t ie = cudaGraphInstantiate(&execs[m], gr, nullptr, nullptr, 0);
                             cudaGraphDestroy(gr);
                             if (ie == cudaSuccess && execs[m] != nullptr) {
-                                static const size_t max_mtp_slots = [] {
-                                    const char* e = std::getenv("DS4_MTP_GRAPH_SLOTS");
-                                    return (size_t) (e != nullptr ? std::max(2, std::atoi(e)) : 16);
-                                }();
                                 dm.mtp_graphs.store(
                                     gkeys[m], execs[m], [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); },
                                     cap_ar, max_mtp_slots);
                                 ar_counts[m] = cap_ar;
                                 captured_now[m] = true;
                             } else {
+                                if (execs[m] != nullptr) cudaGraphExecDestroy(execs[m]);
                                 execs[m] = nullptr;
+                                cap_err = ie;
+                                (void) cudaGetLastError();
                                 cap_ok = false;
                             }
                         } else {
                             if (gr != nullptr) cudaGraphDestroy(gr);
+                            cap_err = (ee != cudaSuccess) ? ee : cudaGetLastError();
+                            (void) cudaGetLastError();
                             cap_ok = false;
                         }
                     }
@@ -14310,7 +14324,11 @@ struct Model::Impl {
                             dm.ar_seq = ar_save[m];
                             cudaSetDevice(dm.id);
                             dm.mtp_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+                            dm.mtp_multi_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+                            (void) cudaGetLastError();
                         }
+                        std::fprintf(stderr, "ds4: DS4_MTP_GRAPH: single-seq capture fallback to eager (cuda err=%d)\n",
+                                     (int) cap_err);
                     }
                 }
                 if (cap_ok && dnm == 2 && ar_counts[0] != ar_counts[1]) {
@@ -14324,6 +14342,7 @@ struct Model::Impl {
                         dm.ar_seq = ar_save[m];
                         cudaSetDevice(dm.id);
                         dm.mtp_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+                        (void) cudaGetLastError();
                     }
                 }
                 if (cap_ok && execs[0] != nullptr && (dnm == 1 || execs[1] != nullptr)) {
@@ -14825,22 +14844,38 @@ struct Model::Impl {
                     ar_save[m] = dm.ar_seq;
                 }
                 if ((dnm == 1 && execs[0] == nullptr) || (dnm == 2 && (execs[0] == nullptr || execs[1] == nullptr))) {
+                    static const size_t max_multi_cap = [] {
+                        const char* e = std::getenv("DS4_MTP_GRAPH_CAP");
+                        const int v = e != nullptr ? std::atoi(e) : (int) strata::ds4::MultiMtpGraphCache<cudaGraphExec_t>::kDefaultCap;
+                        return strata::ds4::MultiMtpGraphCache<cudaGraphExec_t>::clamp_cap((size_t) std::max(1, v));
+                    }();
+                    cudaError_t cap_err = cudaSuccess;
                     for (int m = 0; m < dnm && cap_ok; ++m) {
                         if (execs[m] != nullptr) continue;
                         Dev& dm = devs[(size_t) member(L[(size_t) g.nl], m).dev];
                         cudaSetDevice(dm.id);
+                        dm.mtp_multi_graphs.evict_for(
+                            gkeys[m], [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); }, max_multi_cap);
                         unsigned* mh = dm.mtp_meta_h + (size_t) ((dm.mtp_meta_slot++ & 15) * 2);
                         mh[0] = 0u;
                         mh[1] = dm.ar_seq;
                         int* ph = dm.mtp_multi_pos_h + (size_t) ((dm.mtp_multi_pos_slot++ & 15) * kWin);
                         for (int r = 0; r < NR; ++r) ph[r] = (int) dp.rpos[r];
-                        if (cudaMemcpyAsync(dm.mtp_meta_d, mh, 8, cudaMemcpyHostToDevice, dm.st) != cudaSuccess ||
-                            cudaMemcpyAsync(dm.mtp_multi_pos_d, ph, (size_t) NR * 4, cudaMemcpyHostToDevice, dm.st) != cudaSuccess) {
+                        const cudaError_t me1 = cudaMemcpyAsync(dm.mtp_meta_d, mh, 8, cudaMemcpyHostToDevice, dm.st);
+                        const cudaError_t me2 = (me1 == cudaSuccess)
+                            ? cudaMemcpyAsync(dm.mtp_multi_pos_d, ph, (size_t) NR * 4, cudaMemcpyHostToDevice, dm.st)
+                            : me1;
+                        if (me2 != cudaSuccess) {
+                            cap_err = me2;
+                            (void) cudaGetLastError();
                             cap_ok = false;
                             break;
                         }
                         cudaGraph_t gr = nullptr;
-                        if (cudaStreamBeginCapture(dm.st, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                        const cudaError_t be = cudaStreamBeginCapture(dm.st, cudaStreamCaptureModeThreadLocal);
+                        if (be != cudaSuccess) {
+                            cap_err = be;
+                            (void) cudaGetLastError();
                             cap_ok = false;
                             break;
                         }
@@ -14866,15 +14901,20 @@ struct Model::Impl {
                             if (ie == cudaSuccess && execs[m] != nullptr) {
                                 dm.mtp_multi_graphs.store(
                                     gkeys[m], execs[m], [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); },
-                                    cap_ar);
+                                    cap_ar, max_multi_cap);
                                 ar_counts[m] = cap_ar;
                                 captured_now[m] = true;
                             } else {
+                                if (execs[m] != nullptr) cudaGraphExecDestroy(execs[m]);
                                 execs[m] = nullptr;
+                                cap_err = ie;
+                                (void) cudaGetLastError();
                                 cap_ok = false;
                             }
                         } else {
                             if (gr != nullptr) cudaGraphDestroy(gr);
+                            cap_err = (ee != cudaSuccess) ? ee : cudaGetLastError();
+                            (void) cudaGetLastError();
                             cap_ok = false;
                         }
                     }
@@ -14889,7 +14929,11 @@ struct Model::Impl {
                             dm.ar_seq = ar_save[m];
                             cudaSetDevice(dm.id);
                             dm.mtp_multi_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+                            dm.mtp_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+                            (void) cudaGetLastError();
                         }
+                        std::fprintf(stderr, "ds4: DS4_MTP_GRAPH: multi-slot capture fallback to eager (cuda err=%d)\n",
+                                     (int) cap_err);
                     }
                 }
                 if (cap_ok && dnm == 2 && ar_counts[0] != ar_counts[1]) {
@@ -14903,6 +14947,7 @@ struct Model::Impl {
                         dm.ar_seq = ar_save[m];
                         cudaSetDevice(dm.id);
                         dm.mtp_multi_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+                        (void) cudaGetLastError();
                     }
                 }
                 if (cap_ok && execs[0] != nullptr && (dnm == 1 || execs[1] != nullptr)) {
