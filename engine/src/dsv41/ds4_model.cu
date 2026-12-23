@@ -6411,15 +6411,37 @@ struct Model::Impl {
             } else {
                 const Layer& x = member(l, m);
                 const int ff0 = x.ff0, ffh = x.ffn;
-                const size_t gr = gg::type_row_bytes(gg::expert_type(l.lay, 0), g.dim),
-                             dr = gg::type_row_bytes(gg::expert_type(l.lay, 2), g.ff),
+                const size_t dr = gg::type_row_bytes(gg::expert_type(l.lay, 2), g.ff),
                              d0 = gg::type_row_bytes(gg::expert_type(l.lay, 2), ff0),
                              dh = gg::type_row_bytes(gg::expert_type(l.lay, 2), ffh);
-                for (int r = 0; r < 2; ++r)
-                    ok = ok && cudaMemcpyAsync(dst + x.hlay.trellis[r], mat_r(r) + (size_t) ff0 * gr,
-                                               (size_t) ffh * gr, cudaMemcpyHostToDevice, cs) == cudaSuccess;
-                ok = ok && cudaMemcpy2DAsync(dst + x.hlay.trellis[2], dh, mat_r(2) + d0, dr, dh,
-                                             (size_t) g.dim, cudaMemcpyHostToDevice, cs) == cudaSuccess;
+                if (src == nullptr && NH > 1 && copy_mode && !l.ram.empty() && l.ram[(size_t) e] >= 0) {
+                    // BUG-31 fix: copy_mode with NH > 1 splits every matrix across NH NUMA row parts (mx_part_ptr).
+                    // Slice member m's [ff0, ff0+ffh) gate/up rows across overlapping NUMA parts and issue NH 2D down stripes.
+                    const int ff_part = g.ff / NH, d_part = g.dim / NH;
+                    for (int r = 0; r < 2; ++r) {
+                        const size_t gr = gg::type_row_bytes(gg::expert_type(l.lay, r), g.dim);
+                        for (int X = 0; X < NH; ++X) {
+                            const int p0 = X * ff_part, p1 = p0 + ff_part;
+                            const int lo = std::max(ff0, p0), hi = std::min(ff0 + ffh, p1);
+                            if (lo < hi)
+                                ok = ok && cudaMemcpyAsync(dst + x.hlay.trellis[r] + (size_t) (lo - ff0) * gr,
+                                                           mx_part_ptr(l, e, r, X) + (size_t) (lo - p0) * gr,
+                                                           (size_t) (hi - lo) * gr, cudaMemcpyHostToDevice, cs) == cudaSuccess;
+                        }
+                    }
+                    for (int X = 0; X < NH; ++X)
+                        ok = ok && cudaMemcpy2DAsync(dst + x.hlay.trellis[2] + (size_t) X * (size_t) d_part * dh, dh,
+                                                     mx_part_ptr(l, e, 2, X) + d0, dr, dh, (size_t) d_part,
+                                                     cudaMemcpyHostToDevice, cs) == cudaSuccess;
+                } else {
+                    for (int r = 0; r < 2; ++r) {
+                        const size_t gr = gg::type_row_bytes(gg::expert_type(l.lay, r), g.dim);
+                        ok = ok && cudaMemcpyAsync(dst + x.hlay.trellis[r], mat_r(r) + (size_t) ff0 * gr,
+                                                   (size_t) ffh * gr, cudaMemcpyHostToDevice, cs) == cudaSuccess;
+                    }
+                    ok = ok && cudaMemcpy2DAsync(dst + x.hlay.trellis[2], dh, mat_r(2) + d0, dr, dh,
+                                                 (size_t) g.dim, cudaMemcpyHostToDevice, cs) == cudaSuccess;
+                }
             }
             if (!ok) err = "streaming layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed";
             return ok;
@@ -6705,8 +6727,8 @@ struct Model::Impl {
                 }
             }
         }
-        if (in_ram && (ram_pinned || (copy_mode && flow_copy_dma_on() && NH == 1)) && store_blob == nullptr &&
-            !(down_part_on() && l.nm > 1)) {   // (DMA'd directly from RAM when pinned/requested and no down compaction needed)
+        if (in_ram && ((ram_pinned && !(copy_mode && NH > 1)) || (copy_mode && flow_copy_dma_on() && NH == 1)) &&
+            store_blob == nullptr && !(down_part_on() && l.nm > 1)) {   // (DMA directly only when contiguous in RAM)
             const uint8_t* p = copy_mode ? ram_part[(size_t) l.ram[(size_t) e]][0]
                                          : ram_slots[(size_t) l.ram[(size_t) e]];
             for (int r = 0; r < 3; ++r)
@@ -13757,12 +13779,21 @@ struct Model::Impl {
                 if (l.slot[(size_t) e] >= 0) continue;
                 rc_adopt(l, e, i, now);
                 ++rc_fills_done;
-                if (check_swaps && l.lay.fmt == gg::kFmtMXFP4 && nm == 1) {   // DS4_CHECK_SWAPS: the slot against the model file
-                    std::vector<uint8_t> want(l.blob, 0), dev(l.blob);
+                if (check_swaps && l.lay.fmt == gg::kFmtMXFP4) {   // DS4_CHECK_SWAPS: the slot against the model file (TP=1 & TP>1)
+                    std::vector<uint8_t> want(l.blob, 0), dev(l.blob, 0);
                     read_mx_file(l, e, want.data());
-                    cudaSetDevice(devs[(size_t) l.dev].id);
-                    cudaStreamSynchronize(rc_cs[(size_t) l.dev]);
-                    cudaMemcpy(dev.data(), sat(l, l, l.rc_base + i, l.blob), l.blob, cudaMemcpyDeviceToHost);
+                    for (int m = 0; m < nm; ++m) {
+                        const Layer& xm = member(l, m);
+                        cudaSetDevice(devs[(size_t) xm.dev].id);
+                        cudaStreamSynchronize(rc_cs[(size_t) xm.dev]);
+                        if (nm == 1) {
+                            cudaMemcpy(dev.data(), sat(l, l, l.rc_base + i, l.blob), l.blob, cudaMemcpyDeviceToHost);
+                        } else {
+                            std::vector<uint8_t> h(unit(xm));
+                            cudaMemcpy(h.data(), sat(l, xm, l.rc_base + i, unit(xm)), unit(xm), cudaMemcpyDeviceToHost);
+                            mx_half_to_blob(l, h.data(), m, dev.data());
+                        }
+                    }
                     bool ok = true;
                     for (int r = 0; r < 3 && ok; ++r)
                         ok = std::memcmp(dev.data() + l.lay.trellis[r], want.data() + l.lay.trellis[r], mx_part_bytes(l, r)) == 0;
