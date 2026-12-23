@@ -132,6 +132,12 @@ private:
     std::condition_variable cv_;
 };
 
+/// (DS4_FLOW_DOWN_PART) rows [0, rows) of a matrix `pitch` bytes a row: each row's bytes [off, off + len) moved to the
+/// front of the same buffer, side by side (row r to r * len). Safe in place because len <= pitch.
+inline void compact_rows(uint8_t* base, size_t rows, size_t pitch, size_t off, size_t len) {
+    for (size_t r = 0; r < rows; ++r) std::memmove(base + r * len, base + r * pitch + off, len);
+}
+
 /// File reads on threads of their own, in the order they were pushed, the pusher never waiting: the prompt path's
 /// streamed experts (each part of an expert a job), unbuffered where the job has a direct descriptor and its range is
 /// not all in the page cache already (the disk straight into dst, the cache neither used nor disturbed), buffered
@@ -148,6 +154,8 @@ public:
         const uint8_t* mem = nullptr;   // non-null: a copy of len bytes from memory to dst instead of a read
         const void* map = nullptr;      // the range in the file's mapping: all in the page cache, it is read buffered
         uint8_t* keep = nullptr;        // non-null (a read): the len bytes read copied here as well
+        // nonzero (DS4_FLOW_DOWN_PART): once read/copied, compact crows rows cpitch apart -> [coff, coff+clen) contiguous
+        size_t crows = 0, cpitch = 0, coff = 0, clen = 0;
         bool exact = false;             // the len bytes land exactly at dst (a ring slot: no staging slack around them)
         std::atomic<bool>* cancel = nullptr;   // set before the job starts: it is dropped unread (bad is set, left counted down)
         std::chrono::steady_clock::time_point pushed{};   // (DS4_IO_STATS: when it was queued)
@@ -245,6 +253,7 @@ private:
             }
             const auto t_rd = std::chrono::steady_clock::now();
             if (ok && j.keep != nullptr && j.mem == nullptr) std::memmove(j.keep, j.exact ? j.dst : j.dst + lead, (size_t) j.len);   // (keep may overlap dst: the store reads in place and moves up)
+            if (ok && j.crows > 0) compact_rows((j.mem != nullptr || j.exact) ? j.dst : j.dst + lead, j.crows, j.cpitch, j.coff, j.clen);
             {
                 static const bool stats = std::getenv("DS4_IO_STATS") != nullptr;
                 if (stats && j.mem == nullptr && j.cancel == nullptr) {   // (demand reads only)
