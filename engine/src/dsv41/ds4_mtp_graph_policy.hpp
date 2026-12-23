@@ -157,7 +157,6 @@ class MtpGraphCache {
         }
         if (dst.exec != nullptr && dst.exec != exec) {
             destroy(dst.exec);
-            if (dst.valid && live_count_ > 0) --live_count_;
         }
         dst.key = key;
         dst.exec = exec;
@@ -165,6 +164,7 @@ class MtpGraphCache {
         dst.stamp = ++tick_;
         dst.valid = (exec != nullptr);
         if (dst.valid && !replacing_live) ++live_count_;
+        else if (!dst.valid && replacing_live && live_count_ > 0) --live_count_;
     }
 
     template <class DestroyFn>

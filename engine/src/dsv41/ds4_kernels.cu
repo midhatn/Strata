@@ -3618,7 +3618,7 @@ __global__ void __launch_bounds__(256, 4) hist12_kernel(
     const int t = (int) blockIdx.y;
     int n, k;
     rows_at(r, t, n, k);
-    if (n <= 0 || k >= n) return;
+    if (n <= 0 || k <= 0 || k >= n) return;
 
     for (int i = tid; i < kBins; i += blockDim.x) sh[i] = 0u;
     __syncthreads();
@@ -3678,7 +3678,7 @@ __global__ void __launch_bounds__(1024, 1) pivot12_kernel(
     }
     int n, k;
     rows_at(r, t, n, k);
-    if (n <= 0) {
+    if (n <= 0 || k <= 0) {
         if (tid == 0) meta[t] = {0u, 0, 0, 0, 0u, 0u, 2};
         return;
     }
@@ -3736,7 +3736,7 @@ __global__ void __launch_bounds__(256, 4) collect12_kernel(
     const int t = (int) blockIdx.y;
     int n, k;
     rows_at(r, t, n, k);
-    if (n <= 0) return;
+    if (n <= 0 || k <= 0) return;
 
     Meta& mt = meta[t];
     const int fb = mt.fallback;
@@ -3809,7 +3809,7 @@ __global__ void __launch_bounds__(1024, 1) finish12_kernel(
     const unsigned below = (1u << lane) - 1u;
     int n, k;
     rows_at(r, t, n, k);
-    if (n <= 0 || k >= n) return;
+    if (n <= 0 || k <= 0 || k >= n) return;
 
     const Meta mt = meta[t];
     if (mt.fallback == 2 || mt.fallback == 3) return;
@@ -4475,8 +4475,9 @@ void markov_pick(const unsigned* slots, int nm, unsigned seq, int* tok, const ui
 void markov_share_batch(float* logits_base, size_t row_stride, const uint16_t* H, const uint16_t* erows,
                         int n, int T, int step, int vn, int R, cudaStream_t s) {
     const int grid = cdiv(vn, kThreads / 32);
-    for (int c0 = 0; c0 < n; c0 += 12) {
-        const int nc = std::min(12, n - c0);
+    const int max_nc = std::max(1, std::min(12, (int) (49152u / std::max<size_t>(1u, (size_t) R * sizeof(float)))));
+    for (int c0 = 0; c0 < n; c0 += max_nc) {
+        const int nc = std::min(max_nc, n - c0);
         const size_t smem = (size_t) nc * (size_t) R * sizeof(float);
         if (nc <= 4)
             strata_ds4_launch(markov_share_batch_kernel<4>, grid, kThreads, smem, s, logits_base, row_stride, H, erows,

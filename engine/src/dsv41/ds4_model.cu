@@ -13650,7 +13650,7 @@ struct Model::Impl {
             const ArGroup& dag = groups[(size_t) L[(size_t) g.nl].grp].ar;
             const bool ar_p2p_ok = (dag.nm == 2 && dag.p2p_mode > 0 && dag.p2p_data[0] != nullptr && dag.p2p_data[1] != nullptr);
             const bool has_w = (workers.size() == devs.size());
-            bool all_elig = mtp_graph_on_m && !mtp_graph_failed && multi_attn && (dnm == 1 || (dnm == 2 && ar_p2p_ok && has_w)) &&
+            bool all_elig = mtp_graph_on_m && !mtp_graph_failed && dp.async && multi_attn && (dnm == 1 || (dnm == 2 && ar_p2p_ok && has_w)) &&
                             n >= 2 && n <= strata::ds4::kMaxMultiMtpSeqs && g.n_mtp > 0 &&
                             g.n_mtp <= strata::ds4::kMaxMtpGraphLayers && dump_d == nullptr && dump_l == nullptr &&
                             !prof_on && !prof_window;
@@ -18955,8 +18955,8 @@ struct Model::Impl {
         if (any_pen || !contig || total_rows > kWin) {
             for (int i = 0; i < n; ++i) {
                 const Model::VerifySpec& sp = specs[i];
-                const bool on = sp.pen_n > 0 && (sp.pen_repeat != 1.0f || sp.pen_freq != 0.0f || sp.pen_present != 0.0f);
-                pen_n = on ? sp.pen_n : 0;
+                const bool on = sp.pen_n != 0 && (sp.pen_repeat != 1.0f || sp.pen_freq != 0.0f || sp.pen_present != 0.0f);
+                pen_n = on ? (sp.pen_n < 0 ? INT_MAX : sp.pen_n) : 0;
                 pen_repeat = sp.pen_repeat;
                 pen_freq = sp.pen_freq;
                 pen_present = sp.pen_present;

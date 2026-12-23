@@ -1960,7 +1960,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         vsp[(size_t) i].min_p = a.r.min_p;
                         vsp[(size_t) i].seed = a.r.seed;
                         vsp[(size_t) i].counter = a.counter;
-                        vsp[(size_t) i].pen_n = a.r.pen_n;
+                        vsp[(size_t) i].pen_n = a.r.pen_n < 0 ? INT_MAX : a.r.pen_n;
                         vsp[(size_t) i].pen_repeat = a.r.pen_repeat;
                         vsp[(size_t) i].pen_freq = a.r.pen_freq;
                         vsp[(size_t) i].pen_present = a.r.pen_present;
