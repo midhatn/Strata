@@ -12821,8 +12821,12 @@ struct Model::Impl {
     }
     static bool mv_any(const x3::MvJob* j, int n, cudaStream_t s) {
         int max_c = 0;
-        for (int i = 0; i < n; ++i) max_c = std::max(max_c, j[i].ncol);
-        if (max_c <= x3::kMaxMvCols) return mv_any_one(j, n, s);
+        bool all_gg = true;
+        for (int i = 0; i < n; ++i) {
+            max_c = std::max(max_c, j[i].ncol);
+            if (j[i].m->fmt == 0) all_gg = false;
+        }
+        if (max_c <= x3::kMaxMvCols || all_gg) return mv_any_one(j, n, s);
         for (int c0 = 0; c0 < max_c; c0 += x3::kMaxMvCols) {
             x3::MvJob sub[x3::kMaxMvJobs];
             int ns = 0;
@@ -16039,11 +16043,14 @@ struct Model::Impl {
         // for a whole one, each pass reading the whole share; a GGUF's: 8, so that every window the engine can build (rows
         // <= kWin = 8) walks the head once instead of twice - measured on the drafter's fixed T=5: 4.55 -> 2.83 ms, its
         // round 14.49 -> 13.46; the verify window's head 3.48 -> 2.68 ms, the same logits.  DS4_HEAD_PER overrides.)
-        const int per = d.head.fmt != 0 ? (std::getenv("DS4_HEAD_PER") ? std::atoi(std::getenv("DS4_HEAD_PER")) :
+        const char* head_per_env = std::getenv("DS4_HEAD_PER");
+        const bool q5k_head_wmma = (d.head.fmt == gg::kFmtGG && d.head.K == gg::iq::kQ5_K &&
+                                    gg::iq::q5k_wmma_enabled() && rows >= 16);
+        const int per = d.head.fmt != 0 ? (head_per_env != nullptr ? std::atoi(head_per_env) :
 #if defined(STRATA_METAL)
                                                                                    4   // (8 columns a pass on Metal moved the KL by +0.002: the mvn8 kernel sums in another order)
 #else
-                                                                                   strata::ds4::head_per_default(defaults_026())
+                                                                                   (q5k_head_wmma ? kWin : strata::ds4::head_per_default(defaults_026()))
 #endif
                                                                                    )
                                         : std::max(1, x3::mv_cols(d.head));
@@ -17985,16 +17992,26 @@ struct Model::Impl {
         if (ok) {
             Dev& hd = devs[(size_t) head_dev];
             cudaSetDevice(hd.id);
-            for (int r = 0; r < n; ++r) {
+            bool all_greedy = (n > 1);
+            for (int r = 0; r < n && all_greedy; ++r)
+                if (temps[r] > 0.0f) all_greedy = false;
+            if (all_greedy) {
                 strata::dsv41k::SamplerParams sp;
-                sp.temperature = temps[r];
-                sp.greedy = temps[r] <= 0.0f;
-                sp.top_p = top_ps[r];
-                sp.top_k = top_ks[r];
-                sp.min_p = min_ps[r];
-                sp.seed = seeds[r];
-                sp.counter = counters[r];
-                strata::dsv41k::sample_tokens(hd.logits + (size_t) r * g.vocab, 1, g.vocab, nullptr, 0, sp, hd.tok + r, hd.st);
+                sp.greedy = true;
+                sp.temperature = 0.0f;
+                strata::dsv41k::sample_tokens(hd.logits, n, g.vocab, nullptr, 0, sp, hd.tok, hd.st);
+            } else {
+                for (int r = 0; r < n; ++r) {
+                    strata::dsv41k::SamplerParams sp;
+                    sp.temperature = temps[r];
+                    sp.greedy = temps[r] <= 0.0f;
+                    sp.top_p = top_ps[r];
+                    sp.top_k = top_ks[r];
+                    sp.min_p = min_ps[r];
+                    sp.seed = seeds[r];
+                    sp.counter = counters[r];
+                    strata::dsv41k::sample_tokens(hd.logits + (size_t) r * g.vocab, 1, g.vocab, nullptr, 0, sp, hd.tok + r, hd.st);
+                }
             }
             if (cudaMemcpyAsync(p.h_tok, hd.tok, (size_t) n * sizeof(int), cudaMemcpyDeviceToHost, hd.st) != cudaSuccess ||
                 cudaEventRecord(p.ev_head, hd.st) != cudaSuccess) {

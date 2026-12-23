@@ -3461,6 +3461,7 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
                     const int nc = std::min(16, b.ncol - c0);
                     b.xq += (size_t) c0 * (size_t) b.k;
                     b.xd += (size_t) c0 * (size_t) (b.k / 32);
+                    if (b.xds != nullptr) b.xds += (size_t) c0 * (size_t) (b.k / 32);
                     b.y += (size_t) c0 * b.ycs;
                     b.ncol = nc;
                     JS.j[snj++] = b;
@@ -3516,13 +3517,333 @@ bool mv_q5k_swiglu(const uint8_t* w1, size_t ld1, const uint8_t* w3, size_t ld3,
     return true;
 }
 
+
+// ---------------------------------------------------------------- Single-Read Volta sm_70+ FP16 WMMA Q5_K GEMM (DS4_Q5K_WMMA=1)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+namespace q5k_wmma {
+
+__global__ void __launch_bounds__(kThreads) f32_strided_to_f16_kernel(
+    const float* __restrict__ xf, size_t xf_cs, int ncol, int k, __half* __restrict__ xh) {
+    const size_t total = (size_t) ncol * (size_t) k;
+    const bool vec4_ok = ((k & 3) == 0) && ((xf_cs & 3) == 0) && (((uintptr_t) xf & 15u) == 0);
+    if (vec4_ok) {
+        const size_t n4 = total >> 2;
+        const size_t k4 = (size_t) k >> 2;
+        for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (size_t) gridDim.x * blockDim.x) {
+            const size_t c = i / k4;
+            const size_t o = (i - c * k4) << 2;
+            const float4 f = *reinterpret_cast<const float4*>(xf + c * xf_cs + o);
+            const __half2 a = __floats2half2_rn(f.x, f.y);
+            const __half2 b = __floats2half2_rn(f.z, f.w);
+            *reinterpret_cast<uint2*>(xh + (i << 2)) =
+                make_uint2(*reinterpret_cast<const unsigned*>(&a), *reinterpret_cast<const unsigned*>(&b));
+        }
+    } else {
+        for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t) gridDim.x * blockDim.x) {
+            const size_t c = i / (size_t) k;
+            const size_t o = i - c * (size_t) k;
+            xh[i] = __float2half_rn(xf[c * xf_cs + o]);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) zero_strided_kernel(float* __restrict__ y, size_t ycs, int n, int ncol) {
+    const size_t total = (size_t) ncol * (size_t) n;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t) gridDim.x * blockDim.x) {
+        const size_t c = i / (size_t) n;
+        const size_t r = i - c * (size_t) n;
+        y[c * ycs + r] = 0.0f;
+    }
+}
+
+// Decode 1 full 32-weight Q5_K sub-block ib -> 4x uint4 (32 FP16) using exact 0x5000 (32.0 + q) FP16x2 trick.
+__device__ __forceinline__ void deq32_q5k_to_h2(const uint8_t* __restrict__ bp, int ib, __half* __restrict__ dst) {
+    int sc, m;
+    q4k_scale(bp + 4, ib, sc, m);
+    const float d_sc_f = __fmul_rn(h2f(bp), (float) sc);
+    const float m_val_f = __fmul_rn(h2f(bp + 2), (float) m);
+    const __half2 d_sc = __float2half2_rn(d_sc_f);
+    const __half2 neg_m = __float2half2_rn(-m_val_f);
+    const __half2 c32 = __float2half2_rn(32.0f);
+    const uint8_t* qs = bp + 48 + 32 * (ib >> 1);
+    const uint8_t* qh = bp + 16;
+    const int sh = 4 * (ib & 1);
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const uint32_t qs0 = ld4(qs + g * 8);
+        const uint32_t qh0 = ld4(qh + g * 8);
+        const uint32_t qs1 = ld4(qs + g * 8 + 4);
+        const uint32_t qh1 = ld4(qh + g * 8 + 4);
+        const uint32_t q4_0 = ((qs0 >> sh) & 0x0f0f0f0fu) | (((qh0 >> ib) & 0x01010101u) << 4);
+        const uint32_t q4_1 = ((qs1 >> sh) & 0x0f0f0f0fu) | (((qh1 >> ib) & 0x01010101u) << 4);
+        // 0x5000 = FP16 32.0 (exp=20, bit5=1.0) => 0x5000 | (q << 5) == 32.0 + q exactly for all q in [0, 31]
+        const uint32_t u0 = (__byte_perm(q4_0, 0, 0x4140) << 5) | 0x50005000u;
+        const uint32_t u1 = (__byte_perm(q4_0, 0, 0x4342) << 5) | 0x50005000u;
+        const uint32_t u2 = (__byte_perm(q4_1, 0, 0x4140) << 5) | 0x50005000u;
+        const uint32_t u3 = (__byte_perm(q4_1, 0, 0x4342) << 5) | 0x50005000u;
+        const __half2 h0 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u0), c32), d_sc, neg_m);
+        const __half2 h1 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u1), c32), d_sc, neg_m);
+        const __half2 h2 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u2), c32), d_sc, neg_m);
+        const __half2 h3 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u3), c32), d_sc, neg_m);
+        *reinterpret_cast<uint4*>(dst + g * 8) = make_uint4(
+            *reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
+            *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
+    }
+}
+
+static constexpr size_t smem_bytes(int bm) {
+    return (size_t) ((bm + 64) * 136 * 2 + 64 * 176);
+}
+
+// BK=128, BN=64, 1 sub-block/thread (at NW=8), single q5_0 + register prefetch pf[PF_N], 0 spills, 2 CTAs/SM.
+template <int BM, int NW, bool SPLIT_K>
+__global__ void __launch_bounds__(NW * 32, 2) gemm_q5k_bk128_kernel(
+    const uint8_t* __restrict__ w, size_t ld, int k, int n, int T, int sk,
+    const __half* __restrict__ xh, float* __restrict__ y, size_t ycs,
+    const float* __restrict__ bias, float alpha) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    namespace wm = nvcuda::wmma;
+    constexpr int BN = 64, BK = 128, LD = 136;
+    constexpr int NT = NW * 32;
+    constexpr int WM = (BM == 16) ? 1 : (BM == 32 ? 2 : 4);
+    constexpr int WN = NW / WM;
+    constexpr int N_FRAGS = (BN / 16) / WN;
+    static_assert(WM * 16 == BM && WN * N_FRAGS * 16 == BN);
+
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    __half* sx = reinterpret_cast<__half*>(smem_raw);
+    __half* sw = sx + BM * LD;
+    uint4* q5_0 = reinterpret_cast<uint4*>(sw + BN * LD);
+
+    const int tid = (int) threadIdx.x;
+    const int wp = tid >> 5;
+    const int wm_id = wp / WN, wn_id = wp % WN;
+    const int n0 = (int) blockIdx.x * BN;
+    const int m0 = (int) blockIdx.y * BM;
+    if (n0 >= n || m0 >= T) return;
+
+    const int nblk = k / 256;
+    const int b_start = SPLIT_K ? ((nblk * (int) blockIdx.z) / sk) : 0;
+    const int b_end = SPLIT_K ? ((nblk * ((int) blockIdx.z + 1)) / sk) : nblk;
+    if (b_start >= b_end) return;
+
+    wm::fragment<wm::accumulator, 16, 16, 16, float> acc[N_FRAGS];
+#pragma unroll
+    for (int f = 0; f < N_FRAGS; ++f) wm::fill_fragment(acc[f], 0.0f);
+
+    constexpr int TOT_U4 = BN * 11;
+    constexpr int PF_N = (TOT_U4 + NT - 1) / NT;
+
+    auto issue_q5 = [&](int blk, uint4 pf[PF_N]) {
+#pragma unroll
+        for (int p = 0; p < PF_N; ++p) {
+            const int idx = tid + p * NT;
+            if (idx < TOT_U4) {
+                const int r = idx / 11;
+                const int u = idx - r * 11;
+                const int nr = n0 + r;
+                pf[p] = (nr < n) ? ld_cs_u4((const uint4*) (w + (size_t) nr * ld + (size_t) blk * 176) + u)
+                                 : make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    };
+    auto commit_q5 = [&](const uint4 pf[PF_N]) {
+#pragma unroll
+        for (int p = 0; p < PF_N; ++p) {
+            const int idx = tid + p * NT;
+            if (idx < TOT_U4) q5_0[idx] = pf[p];
+        }
+    };
+
+    uint4 pf[PF_N];
+    issue_q5(b_start, pf);
+    commit_q5(pf);
+    __syncthreads();
+
+    for (int blk = b_start; blk < b_end; ++blk) {
+        if (blk + 1 < b_end) issue_q5(blk + 1, pf);
+#pragma unroll
+        for (int hb = 0; hb < 2; ++hb) {
+            const int k0 = blk * 256 + hb * 128;
+            constexpr int X_U4 = BM * 16;
+            for (int idx = tid; idx < X_U4; idx += NT) {
+                const int r = idx >> 4, c8 = idx & 15, mr = m0 + r;
+                *reinterpret_cast<uint4*>(sx + r * LD + c8 * 8) =
+                    (mr < T) ? *reinterpret_cast<const uint4*>(xh + (size_t) mr * k + k0 + c8 * 8)
+                             : make_uint4(0u, 0u, 0u, 0u);
+            }
+            for (int idx = tid; idx < 256; idx += NT) {
+                const int r = idx >> 2, sb4 = idx & 3, nr = n0 + r;
+                if (nr < n) {
+                    const uint8_t* bp = reinterpret_cast<const uint8_t*>(q5_0 + r * 11);
+                    deq32_q5k_to_h2(bp, hb * 4 + sb4, sw + r * LD + sb4 * 32);
+                } else {
+#pragma unroll
+                    for (int g = 0; g < 4; ++g)
+                        *reinterpret_cast<uint4*>(sw + r * LD + sb4 * 32 + g * 8) = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            __syncthreads();
+            if (hb == 1 && blk + 1 < b_end) commit_q5(pf);
+
+#pragma unroll
+            for (int kk = 0; kk < BK; kk += 16) {
+                wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> fa;
+                wm::load_matrix_sync(fa, sx + wm_id * 16 * LD + kk, LD);
+#pragma unroll
+                for (int f = 0; f < N_FRAGS; ++f) {
+                    wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> fb;
+                    wm::load_matrix_sync(fb, sw + (wn_id * N_FRAGS + f) * 16 * LD + kk, LD);
+                    wm::mma_sync(acc[f], fa, fb, acc[f]);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    float* wbuf = reinterpret_cast<float*>(smem_raw) + wp * 256;
+    const int lane = tid & 31;
+    const bool add_bias = (!SPLIT_K || blockIdx.z == 0) && (bias != nullptr);
+#pragma unroll
+    for (int f = 0; f < N_FRAGS; ++f) {
+        wm::store_matrix_sync(wbuf, acc[f], 16, wm::mem_row_major);
+        __syncwarp();
+        const int r0_w = m0 + wm_id * 16;
+        const int c0_w = n0 + (wn_id * N_FRAGS + f) * 16;
+#pragma unroll
+        for (int i = lane; i < 256; i += 32) {
+            const int mr = r0_w + (i >> 4);
+            const int nc = c0_w + (i & 15);
+            if (mr < T && nc < n) {
+                float val = alpha * wbuf[i];
+                if (add_bias) val += bias[nc];
+                if constexpr (SPLIT_K) atomicAdd(&y[(size_t) mr * ycs + nc], val);
+                else y[(size_t) mr * ycs + nc] = val;
+            }
+        }
+        __syncwarp();
+    }
+#else
+    (void) w; (void) ld; (void) k; (void) n; (void) T; (void) sk;
+    (void) xh; (void) y; (void) ycs; (void) bias; (void) alpha;
+#endif
+}
+
+static std::atomic<uint64_t> g_checked{0}, g_ready{0};
+
+static bool dev_ready(int dev) {
+    if (dev < 0 || dev >= 64) return false;
+    const uint64_t bit = 1ull << dev;
+    if ((g_checked.load(std::memory_order_acquire) & bit) != 0)
+        return (g_ready.load(std::memory_order_acquire) & bit) != 0;
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
+        bool ok = (p.major >= 7);
+        auto cfg = [&](auto kfn, int bm) -> bool {
+            if (cudaFuncSetAttribute(kfn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_bytes(bm)) != cudaSuccess)
+                return false;
+            (void) cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            return true;
+        };
+        if (ok) {
+            ok = cfg(gemm_q5k_bk128_kernel<16, 4, false>, 16) && cfg(gemm_q5k_bk128_kernel<16, 4, true>, 16) &&
+                 cfg(gemm_q5k_bk128_kernel<32, 8, false>, 32) && cfg(gemm_q5k_bk128_kernel<32, 8, true>, 32) &&
+                 cfg(gemm_q5k_bk128_kernel<64, 8, false>, 64) && cfg(gemm_q5k_bk128_kernel<64, 8, true>, 64);
+        }
+        if (ok) g_ready.fetch_or(bit, std::memory_order_relaxed);
+        g_checked.fetch_or(bit, std::memory_order_release);
+        return ok;
+    }
+    return false;
+}
+
+}  // namespace q5k_wmma
+#endif
+
 void prepare_v100_moe(cudaStream_t s) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-    if (!v100_moe::enabled()) return;
     int dev = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess) (void) v100_moe::dev_ready(dev, s);
+    if (cudaGetDevice(&dev) == cudaSuccess) {
+        if (q5k_wmma_enabled()) (void) q5k_wmma::dev_ready(dev);
+        if (v100_moe::enabled()) (void) v100_moe::dev_ready(dev, s);
+    }
 #else
     (void) s;
+#endif
+}
+
+bool q5k_wmma_enabled() {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    static const bool on = [] {
+        const char* e = std::getenv("DS4_Q5K_WMMA");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
+bool gemm_q5k_wmma(const uint8_t* w, size_t ld, int k, int n, int ncol,
+                   const float* xf, size_t xf_cs, uint16_t* xh_scratch, size_t xh_bytes,
+                   float* y, size_t ycs, const float* bias, float alpha, bool reuse_xh, cudaStream_t s) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    if (!q5k_wmma_enabled() || w == nullptr || xf == nullptr || xh_scratch == nullptr || y == nullptr) return false;
+    if (k < 256 || k % 256 != 0 || n <= 0 || ncol < 16) return false;
+    if (((uintptr_t) w & 15u) != 0 || (ld & 15u) != 0 || ((uintptr_t) xh_scratch & 15u) != 0) return false;
+    const size_t need_xh = (size_t) ncol * (size_t) k * sizeof(uint16_t);
+    if (need_xh > xh_bytes) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || !q5k_wmma::dev_ready(dev)) return false;
+
+    __half* xh = reinterpret_cast<__half*>(xh_scratch);
+    if (!reuse_xh) {
+        const size_t tot = (size_t) ncol * (size_t) k;
+        const size_t work = (((k & 3) == 0) && ((xf_cs & 3) == 0) && (((uintptr_t) xf & 15u) == 0)) ? (tot >> 2) : tot;
+        const unsigned fblk = (unsigned) std::min<size_t>((work + kThreads - 1) / kThreads, 4096);
+        strata_ds4_launch(q5k_wmma::f32_strided_to_f16_kernel, fblk, kThreads, 0, s, xf, xf_cs, ncol, k, xh);
+    }
+
+    const int nblk = k / 256;
+    const int ntiles = (n + 63) / 64;
+    int sk = (ntiles < 40) ? 4 : (ntiles <= 80 ? 2 : 1);
+    if (sk > nblk) sk = nblk;
+    if (sk < 1) sk = 1;
+    if (sk > 1) {
+        const size_t ytot = (size_t) ncol * (size_t) n;
+        const unsigned zblk = (unsigned) std::min<size_t>((ytot + kThreads - 1) / kThreads, 4096);
+        strata_ds4_launch(q5k_wmma::zero_strided_kernel, zblk, kThreads, 0, s, y, ycs, n, ncol);
+    }
+    if (ncol <= 16) {
+        const dim3 grid((unsigned) ntiles, 1u, (unsigned) sk);
+        if (sk > 1)
+            strata_ds4_launch(q5k_wmma::gemm_q5k_bk128_kernel<16, 4, true>, grid, 128, q5k_wmma::smem_bytes(16), s,
+                              w, ld, k, n, ncol, sk, xh, y, ycs, bias, alpha);
+        else
+            strata_ds4_launch(q5k_wmma::gemm_q5k_bk128_kernel<16, 4, false>, grid, 128, q5k_wmma::smem_bytes(16), s,
+                              w, ld, k, n, ncol, 1, xh, y, ycs, bias, alpha);
+    } else if (ncol <= 32) {
+        const dim3 grid((unsigned) ntiles, 1u, (unsigned) sk);
+        if (sk > 1)
+            strata_ds4_launch(q5k_wmma::gemm_q5k_bk128_kernel<32, 8, true>, grid, 256, q5k_wmma::smem_bytes(32), s,
+                              w, ld, k, n, ncol, sk, xh, y, ycs, bias, alpha);
+        else
+            strata_ds4_launch(q5k_wmma::gemm_q5k_bk128_kernel<32, 8, false>, grid, 256, q5k_wmma::smem_bytes(32), s,
+                              w, ld, k, n, ncol, 1, xh, y, ycs, bias, alpha);
+    } else {
+        const dim3 grid((unsigned) ntiles, (unsigned) ((ncol + 63) / 64), (unsigned) sk);
+        if (sk > 1)
+            strata_ds4_launch(q5k_wmma::gemm_q5k_bk128_kernel<64, 8, true>, grid, 256, q5k_wmma::smem_bytes(64), s,
+                              w, ld, k, n, ncol, sk, xh, y, ycs, bias, alpha);
+        else
+            strata_ds4_launch(q5k_wmma::gemm_q5k_bk128_kernel<64, 8, false>, grid, 256, q5k_wmma::smem_bytes(64), s,
+                              w, ld, k, n, ncol, 1, xh, y, ycs, bias, alpha);
+    }
+    return true;
+#else
+    (void) w; (void) ld; (void) k; (void) n; (void) ncol; (void) xf; (void) xf_cs;
+    (void) xh_scratch; (void) xh_bytes; (void) y; (void) ycs; (void) bias; (void) alpha; (void) reuse_xh; (void) s;
+    return false;
 #endif
 }
 

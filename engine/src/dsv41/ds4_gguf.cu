@@ -1316,6 +1316,50 @@ x3::Mat view(const x3::Mat& m, int c0, int nc) {
 
 bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
     if (n <= 0 || n > x3::kMaxMvJobs) return false;
+#if !defined(STRATA_METAL) && !defined(STRATA_USE_HIP)
+    if (iq::q5k_wmma_enabled()) {
+        bool any_w = false;
+        for (int i = 0; i < n; ++i) {
+            const x3::Mat& m = *jobs[i].m;
+            if (m.fmt == kFmtGG && m.K == iq::kQ5_K && jobs[i].ncol >= 16 && m.k >= 256 && m.k % 256 == 0) {
+                any_w = true;
+                break;
+            }
+        }
+        if (any_w) {
+            Scratch* sc = scratch(s);
+            if (sc != nullptr) {
+                const size_t xh_cap = (size_t) x3::kMaxMvJobs * x3::kMaxMvCols * kMaxQK;
+                x3::MvJob rem[x3::kMaxMvJobs];
+                int nrem = 0;
+                const float* last_xf = nullptr;
+                size_t last_cs = 0;
+                int last_col = 0, last_k = 0;
+                for (int i = 0; i < n; ++i) {
+                    const x3::MvJob& q = jobs[i];
+                    const x3::Mat& m = *q.m;
+                    if (m.fmt == kFmtGG && m.K == iq::kQ5_K && q.ncol >= 16 && m.k >= 256 && m.k % 256 == 0 &&
+                        m.raw != nullptr && q.xf != nullptr && q.y != nullptr) {
+                        const size_t xcs = q.ncol > 1 ? q.xf_cs : (size_t) m.k;
+                        const bool reuse = (q.xf == last_xf && xcs == last_cs && q.ncol == last_col && m.k == last_k);
+                        if (iq::gemm_q5k_wmma((const uint8_t*) m.raw, row_stride(m), m.k, m.n, q.ncol,
+                                              q.xf, xcs, reinterpret_cast<uint16_t*>(sc->mq), xh_cap,
+                                              q.y, q.y_cs, q.bias, q.alpha, reuse, s)) {
+                            last_xf = q.xf; last_cs = xcs; last_col = q.ncol; last_k = m.k;
+                            continue;
+                        }
+                    }
+                    rem[nrem++] = q;
+                }
+                if (nrem == 0) {
+                    check("mv");
+                    return true;
+                }
+                if (nrem < n) return strata::ds4::gguf::mv(rem, nrem, s);
+            }
+        }
+    }
+#endif
 #if !defined(STRATA_METAL)
     {
         int max_col = 0;

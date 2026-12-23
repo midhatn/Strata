@@ -146,6 +146,11 @@ bool mv_q5k_swiglu(const uint8_t* w1, size_t ld1, const uint8_t* w3, size_t ld3,
                    float* out, size_t ocs, cudaStream_t s);
 /// Pre-initialize Volta sm_70 v100_moe LUTs and tile rings on the current device before expert placement.
 void prepare_v100_moe(cudaStream_t s);
+/// Single-read Volta sm_70+ FP16 WMMA Q5_K GEMM (DS4_Q5K_WMMA=1, +0 B persistent VRAM via caller scratch).
+bool q5k_wmma_enabled();
+bool gemm_q5k_wmma(const uint8_t* w, size_t ld, int k, int n, int ncol,
+                   const float* xf, size_t xf_cs, uint16_t* xh_scratch, size_t xh_bytes,
+                   float* y, size_t ycs, const float* bias, float alpha, bool reuse_xh, cudaStream_t s);
 
 /// n rows of k values of a matrix of the type (ld bytes a row) as BF16 (bf16) or F16 bits, dst[n][k]: the chunked prompt path's
 /// dense GEMM operand.  false: a type not covered.
