@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 
 namespace strata::ds4 {
@@ -231,6 +232,51 @@ inline size_t pack_prefix_layout(const std::vector<size_t>& buf_bytes, size_t gr
     }
     out_chunks = (cur + gran - 1u) / gran;
     return out_chunks * gran;
+}
+
+// Parse a scalar ("48") or comma-separated per-device list ("20,20,28,28,60,60,56,56") into n_devs entries.
+// A single non-empty entry broadcasts to all devices; shorter lists repeat their last entry; empty/null -> all zeros.
+inline std::vector<uint64_t> parse_per_dev_u64_list(const char* env_val, size_t n_devs) {
+    std::vector<uint64_t> out(n_devs, 0u);
+    if (env_val == nullptr || *env_val == '\0' || n_devs == 0) return out;
+    std::vector<uint64_t> parsed;
+    const char* p = env_val;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+        if (*p == '\0') break;
+        char* end = nullptr;
+        const long long v = std::strtoll(p, &end, 10);
+        if (end == p) {
+            while (*p != '\0' && *p != ',') ++p;
+            continue;
+        }
+        parsed.push_back(v > 0 ? (uint64_t) v : 0u);
+        p = end;
+    }
+    if (parsed.empty()) return out;
+    for (size_t i = 0; i < n_devs; ++i)
+        out[i] = parsed[i < parsed.size() ? i : (parsed.size() - 1u)];
+    return out;
+}
+
+// Shared per-device VMM chunk budget policy (used by alloc_seqs and unit tests).
+// With sub_arena_on, each slot shares 16 KiB..1 MiB pages so lazy mode defaults def_floor=min(n_seqs, 4)
+// instead of n_bufs*n_seqs (~6.95 GB). Explicit pool_mb_dev (DS4_KV_POOL_MB) or lazy_chunks_dev
+// (DS4_KV_POOL_LAZY_CHUNKS) provides exact per-device floors without multi-GB eager over-allocation.
+inline size_t compute_vmm_pool_chunks(size_t base_chunks, size_t n_bufs, size_t n_seqs, size_t gran,
+                                      bool host_mode, bool lazy, bool sub_arena_on, int64_t slab_rows,
+                                      int lazy_floor, uint64_t pool_mb_dev, uint64_t lazy_chunks_dev) {
+    if (host_mode || n_bufs == 0 || gran == 0) return 0u;
+    const size_t mb_chunks = pool_mb_dev > 0 ? (size_t) (((pool_mb_dev << 20) + gran - 1u) / gran) : 0u;
+    const size_t explicit_floor = std::max<size_t>(mb_chunks, (size_t) lazy_chunks_dev);
+    if (lazy) {
+        const size_t def_floor = (slab_rows > 0 || sub_arena_on) ? std::min<size_t>(n_seqs, 4u) : n_seqs;
+        const size_t floor_n = lazy_floor > 0 ? std::min<size_t>(n_seqs, (size_t) lazy_floor) : def_floor;
+        const size_t min_for_n = n_bufs * floor_n;
+        return std::max<size_t>(std::max<size_t>(base_chunks, min_for_n), explicit_floor);
+    }
+    if (explicit_floor > 0) return std::max<size_t>(base_chunks, explicit_floor);
+    return base_chunks + n_bufs * (n_seqs > 0 ? (n_seqs - 1u) : 0u);
 }
 
 }  // namespace strata::ds4

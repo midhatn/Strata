@@ -1544,6 +1544,7 @@ struct Model::Impl {
     };
     std::vector<SeqState> sqs;   // empty: one conversation (Options::seqs 1)
     int sq_bound = 0;
+    bool sq_parked = false;
     std::vector<size_t> reserve_each_bytes;   // DS4_RESERVE_EACH=r0,r1,... (per-device reserve in bytes)
     size_t dev_reserve(size_t di) const {
         if (di < reserve_each_bytes.size()) return reserve_each_bytes[di];
@@ -9712,13 +9713,15 @@ struct Model::Impl {
             const size_t gran = kv_vmm_devs[di].gran;
             const int64_t sfx_r = sfx_rows_of(b);
             const size_t sfx_b = (size_t) sfx_r * b.row_bytes;
-            // Dynamic sub-chunk arena path (16 KiB .. 1 MiB) for small private/suffix buffers.
-            if (kv_sub_arena_on && !b.in_slab && b.chunks.empty()) {
+            // Dynamic sub-chunk arena path (16 KiB .. 1 MiB) for small private/suffix buffers,
+            // including promoting out of static slab (DS4_KV_SLAB_ROWS) without jumping straight to 2 MiB VMM.
+            if (kv_sub_arena_on && b.chunks.empty()) {
                 const int want_cls = strata::ds4::SubChunkArena::class_for(sfx_b, gran);
                 if (want_cls >= 0) {
-                    if (b.sub_page >= 0 && b.sub_cls >= want_cls) return true;
-                    const bool growing_sub = b.sub_page >= 0;
-                    if (growing_sub) ensure_synced(di);
+                    if (!b.in_slab && b.sub_page >= 0 && b.sub_cls >= want_cls) return true;
+                    const bool from_slab = b.in_slab && b.slab_ptr != nullptr;
+                    const bool growing_sub = !from_slab && b.sub_page >= 0;
+                    if (from_slab || growing_sub) ensure_synced(di);
                     int np = -1, ns = -1;
                     uint8_t* nptr = nullptr;
                     int rc = kv_vmm_sub_try_alloc(di, want_cls, np, ns, nptr, err);
@@ -9740,7 +9743,25 @@ struct Model::Impl {
                     }
                     const size_t nbytes = strata::ds4::SubChunkArena::block_bytes(want_cls);
                     cudaSetDevice(devs[di].id);
-                    if (growing_sub) {
+                    if (from_slab) {
+                        const size_t cp_b = std::min(b.slab_bytes, nbytes);
+                        if (cp_b > 0 &&
+                            cudaMemcpyAsync(nptr, b.slab_ptr, cp_b, cudaMemcpyDeviceToDevice, devs[di].st) != cudaSuccess) {
+                            (void) cudaGetLastError();
+                            kv_vmm_sub_free_raw(di, np, ns);
+                            err = "kv_pool: slab->sub-arena D2D failed on CUDA" + std::to_string(devs[di].id);
+                            return false;
+                        }
+                        if (nbytes > cp_b &&
+                            cudaMemsetAsync(nptr + cp_b, 0, nbytes - cp_b, devs[di].st) != cudaSuccess) {
+                            (void) cudaGetLastError();
+                            kv_vmm_sub_free_raw(di, np, ns);
+                            err = "kv_pool: slab->sub-arena zero failed on CUDA" + std::to_string(devs[di].id);
+                            return false;
+                        }
+                        b.in_slab = false;
+                        promoted_any = true;
+                    } else if (growing_sub) {
                         if (b.sub_bytes > 0 &&
                             cudaMemcpyAsync(nptr, b.sub_ptr, b.sub_bytes, cudaMemcpyDeviceToDevice, devs[di].st) != cudaSuccess) {
                             (void) cudaGetLastError();
@@ -9891,16 +9912,23 @@ struct Model::Impl {
             kv_pool_host_mode = kph != nullptr && std::atoi(kph) != 0;
             const char* kpl = std::getenv("DS4_KV_POOL_LAZY");
             kv_pool_lazy = kv_pool_host_mode || (kpl != nullptr ? (std::atoi(kpl) != 0) : (n > 4));
+            const char* ksa = std::getenv("DS4_KV_SUB_ARENA");
+            kv_sub_arena_on = !kv_pool_host_mode && (ksa == nullptr || std::atoi(ksa) != 0);
             const char* ksr = std::getenv("DS4_KV_SLAB_ROWS");
             const int64_t kv_slab_rows = kv_pool_host_mode ? 0LL : ((kv_pool_lazy && n > 1 && ksr != nullptr) ? std::max<int64_t>(0, std::atoll(ksr)) : 0LL);
             const char* klf = std::getenv("DS4_KV_POOL_LAZY_FLOOR");
             const int kv_lazy_floor = kv_pool_host_mode ? 0 : (klf != nullptr ? std::max(1, std::atoi(klf)) : -1);
+            const std::vector<uint64_t> kv_pool_mb_dev =
+                strata::ds4::parse_per_dev_u64_list(std::getenv("DS4_KV_POOL_MB"), devs.size());
+            const std::vector<uint64_t> kv_lazy_chunks_dev =
+                strata::ds4::parse_per_dev_u64_list(std::getenv("DS4_KV_POOL_LAZY_CHUNKS"), devs.size());
             const strata::ds4::vmm::Api& a = strata::ds4::vmm::api();
             kv_vmm_devs.assign(devs.size(), KvVmmDevPool{});
             kv_vmm_ckv.assign((size_t) n, std::vector<std::vector<KvVmmBuf>>(srcs.size(), std::vector<KvVmmBuf>(devs.size())));
             kv_vmm_ik.assign((size_t) n, std::vector<std::vector<KvVmmBuf>>(srcs.size(), std::vector<KvVmmBuf>(devs.size())));
             kv_slot_spilled.assign((size_t) n, false);
-            size_t tot_pool_bytes = 0, tot_saved_bytes = 0;
+            size_t tot_pool_bytes = 0, tot_saved_bytes = 0, tot_chunks_all = 0;
+            size_t min_dev_chunks = SIZE_MAX, max_dev_chunks = 0;
             for (size_t di = 0; di < devs.size(); ++di) {
                 Dev& d = devs[di];
                 cudaSetDevice(d.id);
@@ -9933,11 +9961,15 @@ struct Model::Impl {
                         eager_n += (size_t) n * ((size_t) sr.cap * ik_rb());
                     }
                 }
-                const size_t def_floor = kv_slab_rows > 0 ? std::min<size_t>((size_t) n, 4u) : (size_t) n;
-                const size_t floor_n = kv_lazy_floor > 0 ? std::min<size_t>((size_t) n, (size_t) kv_lazy_floor) : def_floor;
-                const size_t min_for_n = n_bufs * floor_n;
-                const size_t total_chunks = kv_pool_host_mode ? 0u : (kv_pool_lazy ? std::max(base_chunks, min_for_n) : (base_chunks + n_bufs * (size_t) (n - 1)));
+                const size_t total_chunks = strata::ds4::compute_vmm_pool_chunks(
+                    base_chunks, n_bufs, (size_t) n, gran, kv_pool_host_mode, kv_pool_lazy, kv_sub_arena_on,
+                    kv_slab_rows, kv_lazy_floor, kv_pool_mb_dev[di], kv_lazy_chunks_dev[di]);
                 const size_t extra_chunks = total_chunks > base_chunks ? (total_chunks - base_chunks) : 0u;
+                tot_chunks_all += total_chunks;
+                if (total_chunks > 0) {
+                    min_dev_chunks = std::min(min_dev_chunks, total_chunks);
+                    max_dev_chunks = std::max(max_dev_chunks, total_chunks);
+                }
                 kv_vmm_devs[di].total_chunks = total_chunks;
                 kv_vmm_devs[di].all_chunks.reserve(total_chunks);
                 kv_vmm_devs[di].free_chunks.reserve(total_chunks);
@@ -10093,8 +10125,6 @@ struct Model::Impl {
                 }
             }
             kv_pool_on = true;
-            const char* ksa = std::getenv("DS4_KV_SUB_ARENA");
-            kv_sub_arena_on = !kv_pool_host_mode && (ksa == nullptr || std::atoi(ksa) != 0);
             for (Dev& d : devs)
                 if (!dalloc(d, d.mstage, (size_t) kWin * (ckv_rb() + ik_rb()), err)) return false;
             if (multi_attn) {
@@ -10116,11 +10146,13 @@ struct Model::Impl {
                              mscr_max_t_vmm);
             }
             std::fprintf(stderr, "ds4: shared VMM KV/indexer pool (DS4_KV_POOL=1%s%s%s): %lld tok budget across %d slots "
-                                 "(%.2f GB VMM + %.2f GB slab = %.2f GB physical, saved %.2f GB VRAM for experts, zero-copy spill on overflow)\n",
+                                 "(%zu chunks [%zu..%zu/GPU], %.2f GB VMM + %.2f GB slab = %.2f GB physical, saved %.2f GB VRAM for experts, zero-copy spill on overflow)\n",
                          kv_pool_host_mode ? ", HOST-RAM (0 GB VRAM)" : (kv_pool_lazy ? ", lazy" : ""),
                          kv_sub_arena_on ? ", sub-arena=16K..1M" : "",
                          kv_slab_rows > 0 ? (", slab=" + std::to_string(kv_slab_rows)).c_str() : "",
-                         (long long) kv_pool_toks, n, tot_pool_bytes / 1e9, tot_slab_bytes / 1e9,
+                         (long long) kv_pool_toks, n, tot_chunks_all,
+                         min_dev_chunks == SIZE_MAX ? 0u : min_dev_chunks, max_dev_chunks,
+                         tot_pool_bytes / 1e9, tot_slab_bytes / 1e9,
                          (tot_pool_bytes + tot_slab_bytes) / 1e9,
                          tot_saved_bytes > tot_slab_bytes ? (tot_saved_bytes - tot_slab_bytes) / 1e9 : 0.0);
             return true;
@@ -10255,6 +10287,7 @@ struct Model::Impl {
     int seq_count() const { return sqs.empty() ? 1 : (int) sqs.size(); }
     // the bound conversation's host state into its SeqState (park) and back (unpark)
     void seq_park() {
+        if (sqs.empty() || sq_parked) return;
         SeqState& q = sqs[(size_t) sq_bound];
         q.pos = pos;
         q.toks = std::move(toks);
@@ -10266,8 +10299,10 @@ struct Model::Impl {
         toks.clear();
         ctoks.clear();
         mk.clear();
+        sq_parked = true;
     }
     void seq_unpark() {
+        if (sqs.empty() || !sq_parked) return;
         SeqState& q = sqs[(size_t) sq_bound];
         pos = q.pos;
         toks = std::move(q.toks);
@@ -10279,6 +10314,7 @@ struct Model::Impl {
         q.toks.clear();
         q.ctoks.clear();
         q.mk.clear();
+        sq_parked = false;
     }
     // the layers' and sources' buffers: conversation s's (mtp_only: the drafter's blocks' rings alone)
     void seq_point(int s, bool mtp_only = false) {
@@ -10300,6 +10336,11 @@ struct Model::Impl {
     }
     void seq_bind(int s) {
         if (sqs.empty() || s == sq_bound || s < 0 || s >= (int) sqs.size()) return;
+        if (sq_parked) {
+            sq_bound = s;
+            seq_point(s);
+            return;
+        }
         seq_park();
         sq_bound = s;
         seq_point(s);
@@ -10314,14 +10355,14 @@ struct Model::Impl {
     bool seq_is_closed(int s) const {
         return s >= 0 && (size_t) s < seq_closed.size() && seq_closed[(size_t) s];
     }
-    int64_t seq_pos(int s) const { return sqs.empty() || s == sq_bound ? pos : sqs[(size_t) s].pos; }
+    int64_t seq_pos(int s) const { return sqs.empty() || (s == sq_bound && !sq_parked) ? pos : sqs[(size_t) s].pos; }
     const std::vector<int32_t>& seq_tokens(int s) const {
-        return sqs.empty() || s == sq_bound ? toks : sqs[(size_t) s].toks;
+        return sqs.empty() || (s == sq_bound && !sq_parked) ? toks : sqs[(size_t) s].toks;
     }
 
     int64_t seq_clonable_prefix(int src_seq, int64_t limit) const {
         if (sqs.empty() || src_seq < 0 || src_seq >= (int) sqs.size() || limit < 2) return 0;
-        const bool is_b = (src_seq == sq_bound);
+        const bool is_b = (src_seq == sq_bound && !sq_parked);
         const int64_t s_pos = is_b ? pos : sqs[(size_t) src_seq].pos;
         const std::vector<int32_t>& s_toks = is_b ? toks : sqs[(size_t) src_seq].toks;
         if (s_pos <= 0 || (int64_t) s_toks.size() != s_pos) return 0;
@@ -10683,6 +10724,30 @@ struct Model::Impl {
                                         if (mt.page >= 0) kv_vmm_sub_free_raw(mt.di, mt.page, mt.slot);
                                 }
                             }
+                        } else if (Smut.pfx_pos > 0 && n_pos > Smut.pfx_pos && Smut.pos == n_pos &&
+                                   !kv_slot_spilled[(size_t) src_seq]) {
+                            // Leader has 0 suffix beyond n_pos: upgrade it onto cand_sp so any older shorter
+                            // SharedKvPrefix releases its chunks immediately when no other slot references it.
+                            std::vector<uint8_t> synced(devs.size(), 1);
+                            for (size_t j = 0; j < srcs.size(); ++j)
+                                for (size_t di = 0; di < devs.size(); ++di) {
+                                    KvVmmBuf& bc = kv_vmm_ckv[(size_t) src_seq][j][di];
+                                    if (bc.va != 0 && !bc.in_slab) {
+                                        kv_vmm_sub_free_buf(di, bc);
+                                        kv_vmm_trim_buf(di, bc, 0u, synced[di]);
+                                        Smut.ckv[j][di] = (uint8_t*) bc.va;
+                                    }
+                                    KvVmmBuf& bi = kv_vmm_ik[(size_t) src_seq][j][di];
+                                    if (bi.va != 0 && !bi.in_slab) {
+                                        kv_vmm_sub_free_buf(di, bi);
+                                        kv_vmm_trim_buf(di, bi, 0u, synced[di]);
+                                        Smut.ik[j][di] = (uint8_t*) bi.va;
+                                    }
+                                }
+                            kv_release_shared_pfx(Smut.shared_pfx);
+                            Smut.shared_pfx = cand_sp;
+                            Smut.pfx_pos = n_pos;
+                            split_migrated_leader = true;
                         }
                     } else {
                         err.clear();
@@ -21328,7 +21393,9 @@ bool Model::feed_marks(const int* tokens, int n, int logits_rows, int slot,
     const int64_t p0 = p.pos;
     for (size_t j = 0; j < inner.size(); ++j)
         if (inner[j].first <= p0 || inner[j].first >= p0 + n - 1 || (j > 0 && inner[j].first <= inner[j - 1].first)) {
-            err = "feed_marks: a restore point that is not inside the read, or out of order";
+            err = "feed_marks: a restore point that is not inside the read, or out of order (mark=" +
+                  std::to_string((long long) inner[j].first) + ", p0=" + std::to_string((long long) p0) +
+                  ", n=" + std::to_string(n) + ")";
             return false;
         }
     p.pm.last = -1;
@@ -21358,6 +21425,8 @@ bool Model::marks_inside(int n, const std::vector<int64_t>& rel) const {
     const Impl& p = *p_;
     if (p.chunk <= 0 || rel.empty() || rel.size() + 1 > (size_t) kSnapN || rel.front() <= 0 || rel.back() >= n - 1)
         return false;
+    for (size_t i = 1; i < rel.size(); ++i)
+        if (rel[i] <= rel[i - 1]) return false;
     static const bool on = [] {
         const char* v = std::getenv("STRATA_DS4_MARKS_INSIDE");
         if (v == nullptr) v = std::getenv("DS4_MARKS_INSIDE");
