@@ -15895,8 +15895,10 @@ struct Model::Impl {
             route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
                           d.plan_ptr, lead ? reqs + slot : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, na[0],
                           na[1]);
-            if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
-            swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
+            if (!gg::mv_swiglu(l.s1, l.s3, d.x, T, (size_t) D, g.lim, d.sh, (size_t) FF, s)) {
+                if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
+                swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
+            }
             if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
             prof_mark(d, 2);
             const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
@@ -16018,8 +16020,10 @@ struct Model::Impl {
             gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
             route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
                           d.plan_ptr, nullptr, 0u, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, 0, 0);
-            if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
-            swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
+            if (!gg::mv_swiglu(l.s1, l.s3, d.x, T, (size_t) D, g.lim, d.sh, (size_t) FF, s)) {
+                if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
+                swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
+            }
             if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
             if (T == 1) {
                 x3::MoeArgs ma;
@@ -16092,7 +16096,11 @@ struct Model::Impl {
         CK(cudaMemcpyAsync(h_x, d.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaEventRecord(d.ev, s));
         // the shared expert while the host looks at the picks
-        if (!mv(d, {job(l.s1, d.x, d.sg, T, D, g.ff), job(l.s3, d.x, d.su, T, D, g.ff)}, err)) return false;
+        const bool dbg_moe = ds4_dbg("DS4_DBG_MOE");
+        const bool fused_sh = !dbg_moe && gg::mv_swiglu(l.s1, l.s3, d.x, T, (size_t) D, g.lim, d.sh, (size_t) g.ff, s);
+        if (!fused_sh) {
+            if (!mv(d, {job(l.s1, d.x, d.sg, T, D, g.ff), job(l.s3, d.x, d.su, T, D, g.ff)}, err)) return false;
+        }
 #if defined(STRATA_METAL)
         int la_n = 0;   // the next layers' guessed picks (their gate on this FFN input), on the GPU: a gemv and a route a layer
         if (T == 1 && la_enabled()) {
@@ -16110,9 +16118,9 @@ struct Model::Impl {
             if (la_n > 0) CK(cudaEventRecord(d.ev2, s));
         }
 #endif
-        if (ds4_dbg("DS4_DBG_MOE")) { dbg_nf("x", l.il, d.x, (size_t) T * D); dbg_nf("sg", l.il, d.sg, (size_t) T * g.ff); dbg_nf("su", l.il, d.su, (size_t) T * g.ff);
+        if (dbg_moe) { dbg_nf("x", l.il, d.x, (size_t) T * D); dbg_nf("sg", l.il, d.sg, (size_t) T * g.ff); dbg_nf("su", l.il, d.su, (size_t) T * g.ff);
             std::fprintf(stderr, "DBG s1 fmt=%d K=%d k=%d n=%d ld=%d raw=%p\n", l.s1.fmt, l.s1.K, l.s1.k, l.s1.n, l.s1.ld, (void*) l.s1.raw); }
-        swiglu(d.sg, d.su, T * g.ff, g.lim, d.sh, s);
+        if (!fused_sh) swiglu(d.sg, d.su, T * g.ff, g.lim, d.sh, s);
         if (ds4_dbg("DS4_DBG_MOE")) dbg_nf("sh", l.il, d.sh, (size_t) T * g.ff);
         if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, g.ff, D)}, err)) return false;
         const double tw = now_ms();

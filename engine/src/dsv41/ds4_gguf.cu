@@ -192,7 +192,8 @@ __device__ __forceinline__ void q8_block(const uint8_t* __restrict__ p, float* w
 // ---- int8 activations (llama.cpp's MMVQ: its q8_1 blocks' rounding)
 // rows of k F32 values (row r at x + r ldx; k % 32 == 0) -> q[r][k] int8 and d[r][k / 32] = max|x| / 127 per 32
 __global__ void __launch_bounds__(kThreads) q8_quant_kernel(const float* __restrict__ x, size_t ldx, int k,
-                                                            int8_t* __restrict__ q, float* __restrict__ d) {
+                                                            int8_t* __restrict__ q, float* __restrict__ d,
+                                                            float2* __restrict__ ds) {
     const int r = blockIdx.y, b = blockIdx.x * kWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (b * 32 >= k) return;
     const float v = x[(size_t) r * ldx + (size_t) b * 32 + lane];
@@ -200,15 +201,30 @@ __global__ void __launch_bounds__(kThreads) q8_quant_kernel(const float* __restr
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
     const float sc = am / 127.0f;
-    q[(size_t) r * k + (size_t) b * 32 + lane] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
-    if (lane == 0) d[(size_t) r * (k / 32) + b] = sc;
+    const int qi = am > 0.0f ? __float2int_rn(v / sc) : 0;
+    q[(size_t) r * k + (size_t) b * 32 + lane] = (int8_t) qi;
+    if (ds != nullptr) {
+        int qs = qi;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) qs += __shfl_xor_sync(0xffffffffu, qs, o);
+        if (lane == 0) {
+            const size_t idx = (size_t) r * (k / 32) + b;
+            d[idx] = sc;
+            ds[idx] = make_float2(sc, (float) qs);
+        }
+    } else if (lane == 0) {
+        d[(size_t) r * (k / 32) + b] = sc;
+    }
 }
-void q8_quant(const float* x, size_t ldx, int rows, int k, int8_t* q, float* d, cudaStream_t s) {
+void q8_quant_ds(const float* x, size_t ldx, int rows, int k, int8_t* q, float* d, float2* ds, cudaStream_t s) {
     const dim3 grid((unsigned) ((k / 32 + kWarps - 1) / kWarps), (unsigned) rows);
 #if defined(STRATA_METAL)
-    if (::strata::dsv41::metal_host::q8_quant_rows(x, ldx, rows, k, (int8_t*) q, d)) return;
+    if (ds == nullptr && ::strata::dsv41::metal_host::q8_quant_rows(x, ldx, rows, k, (int8_t*) q, d)) return;
 #endif
-    strata_ds4_launch(q8_quant_kernel, grid, kThreads, 0, s, x, ldx, k, q, d);
+    strata_ds4_launch(q8_quant_kernel, grid, kThreads, 0, s, x, ldx, k, q, d, ds);
+}
+void q8_quant(const float* x, size_t ldx, int rows, int k, int8_t* q, float* d, cudaStream_t s) {
+    q8_quant_ds(x, ldx, rows, k, q, d, nullptr, s);
 }
 
 // ---- the low-bit experts' activations as the CPU lane rounds them (ggml's Q8_K, quantize_row_q8_K_ref, ggml-cpu's
@@ -286,6 +302,7 @@ struct QuantItems {
     int k[kQuantItems], rows[kQuantItems];
     int8_t* q[kQuantItems];
     float* d[kQuantItems];
+    float2* ds[kQuantItems];
     int n;
 };
 __global__ void __launch_bounds__(kThreads) q8_quant_multi_kernel(QuantItems it) {
@@ -299,14 +316,30 @@ __global__ void __launch_bounds__(kThreads) q8_quant_multi_kernel(QuantItems it)
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
     const float sc = am / 127.0f;
-    it.q[z][(size_t) r * k + (size_t) b * 32 + lane] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
-    if (lane == 0) it.d[z][(size_t) r * (k / 32) + b] = sc;
+    const int qi = am > 0.0f ? __float2int_rn(v / sc) : 0;
+    it.q[z][(size_t) r * k + (size_t) b * 32 + lane] = (int8_t) qi;
+    float2* dsp = it.ds[z];
+    if (dsp != nullptr) {
+        int qs = qi;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) qs += __shfl_xor_sync(0xffffffffu, qs, o);
+        if (lane == 0) {
+            const size_t idx = (size_t) r * (k / 32) + b;
+            it.d[z][idx] = sc;
+            dsp[idx] = make_float2(sc, (float) qs);
+        }
+    } else if (lane == 0) {
+        it.d[z][(size_t) r * (k / 32) + b] = sc;
+    }
 }
-// adds an item unless an identical one is queued; returns the item whose result to read (its q and d)
-int quant_add(QuantItems& it, const float* x, size_t ldx, int rows, int k, int8_t* q, float* d) {
+// adds an item unless an identical one is queued; returns the item whose result to read (its q, d, and optional ds)
+int quant_add(QuantItems& it, const float* x, size_t ldx, int rows, int k, int8_t* q, float* d, float2* ds = nullptr) {
     static const bool nodedup = std::getenv("DS4_QUANT_NODEDUP") != nullptr;
     for (int i = 0; i < it.n && !nodedup; ++i)
-        if (it.x[i] == x && it.ldx[i] == ldx && it.rows[i] == rows && it.k[i] == k) return i;
+        if (it.x[i] == x && it.ldx[i] == ldx && it.rows[i] == rows && it.k[i] == k) {
+            if (it.ds[i] == nullptr && ds != nullptr) it.ds[i] = ds;
+            return i;
+        }
     const int i = it.n++;
     it.x[i] = x;
     it.ldx[i] = ldx;
@@ -314,6 +347,7 @@ int quant_add(QuantItems& it, const float* x, size_t ldx, int rows, int k, int8_
     it.k[i] = k;
     it.q[i] = q;
     it.d[i] = d;
+    it.ds[i] = ds;
     return i;
 }
 void quant_flush(const QuantItems& it, cudaStream_t s) {
@@ -329,7 +363,7 @@ void quant_flush(const QuantItems& it, cudaStream_t s) {
     return;
 #endif
     if (single) {
-        for (int i = 0; i < it.n; ++i) q8_quant(it.x[i], it.ldx[i], it.rows[i], it.k[i], it.q[i], it.d[i], s);
+        for (int i = 0; i < it.n; ++i) q8_quant_ds(it.x[i], it.ldx[i], it.rows[i], it.k[i], it.q[i], it.d[i], it.ds[i], s);
         return;
     }
     int kmax = 0, rmax = 0;
@@ -1121,6 +1155,7 @@ struct Scratch {
     float* part = nullptr;   // [8][kMaxEmbd]: a token's experts' down outputs
     int8_t *xq = nullptr, *hq = nullptr, *mq = nullptr;   // int8 rows: x [kMaxEnt], h [kMaxEnt * 8], the GEMVs'
     float *xd = nullptr, *hd = nullptr, *md = nullptr;     // [kMaxMvJobs * kMaxMvCols] inputs; their scales
+    float2* mds = nullptr;                                 // packed {xd, sum(xq)} per 32-element sub-block (1 MiB/stream)
 };
 std::mutex g_mu;
 std::unordered_map<cudaStream_t, Scratch> g_scratch;
@@ -1135,7 +1170,8 @@ Scratch* scratch(cudaStream_t s) {
     if (cudaMalloc(&sc.part, (size_t) 8 * kMaxEmbd * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&sc.xq, nx) != cudaSuccess || cudaMalloc(&sc.xd, nx / 32 * 4) != cudaSuccess ||
         cudaMalloc(&sc.hq, nh) != cudaSuccess || cudaMalloc(&sc.hd, nh / 32 * 4) != cudaSuccess ||
-        cudaMalloc(&sc.mq, nm) != cudaSuccess || cudaMalloc(&sc.md, nm / 32 * 4) != cudaSuccess) {
+        cudaMalloc(&sc.mq, nm) != cudaSuccess || cudaMalloc(&sc.md, nm / 32 * 4) != cudaSuccess ||
+        cudaMalloc(&sc.mds, nm / 32 * sizeof(float2)) != cudaSuccess) {
         fail("scratch: cudaMalloc failed");
         return nullptr;
     }
@@ -1154,7 +1190,11 @@ bool mx_geometry(const char* who, int k, int n_embd, int n_ff) {
 }  // namespace
 
 // ---------------------------------------------------------------- entry points
-bool prepare(cudaStream_t s) { return scratch(s) != nullptr; }
+bool prepare(cudaStream_t s) {
+    if (scratch(s) == nullptr) return false;
+    iq::prepare_v100_moe(s);
+    return true;
+}
 
 int launch_errors() { return g_errors.load(std::memory_order_relaxed); }
 
@@ -1243,6 +1283,27 @@ void mv_set(int f, const BfJobs& J, int nj, int max_n, int max_c, bool vec, cuda
 }
 }  // namespace
 
+bool mv_swiglu(const x3::Mat& w1, const x3::Mat& w3, const float* x, int ncol, size_t x_cs,
+               float limit, float* out, size_t out_cs, cudaStream_t s) {
+#if defined(STRATA_METAL)
+    (void) w1; (void) w3; (void) x; (void) ncol; (void) x_cs; (void) limit; (void) out; (void) out_cs; (void) s;
+    return false;
+#else
+    if (w1.fmt != kFmtGG || w3.fmt != kFmtGG || w1.K != iq::kQ5_K || w3.K != iq::kQ5_K) return false;
+    if (w1.raw == nullptr || w3.raw == nullptr || x == nullptr || out == nullptr) return false;
+    if (w1.k != w3.k || w1.n != w3.n || w1.k <= 0 || w1.n <= 0 || w1.k % 256 != 0 || w1.k > kMaxQK) return false;
+    if (ncol < 1 || ncol > x3::kMaxMvCols) return false;
+    Scratch* sc = scratch(s);
+    if (sc == nullptr) return false;
+    const size_t ld1 = row_stride(w1), ld3 = row_stride(w3);
+    if (((uintptr_t) w1.raw & 15u) != 0 || ((uintptr_t) w3.raw & 15u) != 0 || (ld1 & 15u) != 0 || (ld3 & 15u) != 0)
+        return false;
+    q8_quant_ds(x, ncol > 1 ? x_cs : (size_t) w1.k, ncol, w1.k, sc->mq, sc->md, sc->mds, s);
+    return iq::mv_q5k_swiglu((const uint8_t*) w1.raw, ld1, (const uint8_t*) w3.raw, ld3,
+                             w1.k, w1.n, ncol, limit, sc->mq, sc->md, sc->mds, out, out_cs, s);
+#endif
+}
+
 x3::Mat view(const x3::Mat& m, int c0, int nc) {
     x3::Mat v = m;
     const size_t ld = row_stride(m);
@@ -1294,7 +1355,12 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
                 return false;
             }
             const size_t at = (size_t) i * x3::kMaxMvCols * kMaxQK;
-            const int qi = quant_add(QI, q.xf, q.ncol > 1 ? q.xf_cs : (size_t) m.k, q.ncol, m.k, sc->mq + at, sc->md + at / 32);
+#if !defined(STRATA_METAL)
+            float2* mds_p = (m.K == iq::kQ5_K) ? (sc->mds + at / 32) : nullptr;
+#else
+            float2* mds_p = nullptr;
+#endif
+            const int qi = quant_add(QI, q.xf, q.ncol > 1 ? q.xf_cs : (size_t) m.k, q.ncol, m.k, sc->mq + at, sc->md + at / 32, mds_p);
             iq::MvJob& b = IJ[nij++];
             b.w = (const uint8_t*) m.raw;
             b.ld = row_stride(m);
@@ -1304,6 +1370,7 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
             b.ncol = q.ncol;
             b.xq = QI.q[qi];
             b.xd = QI.d[qi];
+            b.xds = QI.ds[qi];
             b.y = q.y;
             b.ycs = q.y_cs;
             b.bias = q.bias;
