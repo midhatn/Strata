@@ -1744,12 +1744,22 @@ bool mv_swiglu(const x3::Mat& w1, const x3::Mat& w3, const float* x, int ncol, s
     if (w1.fmt != kFmtGG || w3.fmt != kFmtGG || w1.K != iq::kQ5_K || w3.K != iq::kQ5_K) return false;
     if (w1.raw == nullptr || w3.raw == nullptr || x == nullptr || out == nullptr) return false;
     if (w1.k != w3.k || w1.n != w3.n || w1.k <= 0 || w1.n <= 0 || w1.k % 256 != 0 || w1.k > kMaxQK) return false;
-    if (ncol < 1 || ncol > x3::kMaxMvCols) return false;
+    if (ncol < 1) return false;
     Scratch* sc = scratch(s);
     if (sc == nullptr) return false;
     const size_t ld1 = row_stride(w1), ld3 = row_stride(w3);
     if (((uintptr_t) w1.raw & 15u) != 0 || ((uintptr_t) w3.raw & 15u) != 0 || (ld1 & 15u) != 0 || (ld3 & 15u) != 0)
         return false;
+#if !defined(STRATA_METAL) && !defined(STRATA_USE_HIP)
+    if (iq::mma884_enabled() && ncol >= iq::mma884_min_m() && ncol <= 16) {
+        const size_t xh_cap = (size_t) x3::kMaxMvJobs * x3::kMaxMvCols * kMaxQK;
+        if (iq::gemm_q5k_swiglu_mma884((const uint8_t*) w1.raw, ld1, (const uint8_t*) w3.raw, ld3,
+                                       w1.k, w1.n, ncol, limit, x, ncol > 1 ? x_cs : (size_t) w1.k,
+                                       reinterpret_cast<uint16_t*>(sc->mq), xh_cap, out, out_cs, s))
+            return true;
+    }
+#endif
+    if (ncol > x3::kMaxMvCols) return false;
     q8_quant_ds(x, ncol > 1 ? x_cs : (size_t) w1.k, ncol, w1.k, sc->mq, sc->md, sc->mds, s);
     return iq::mv_q5k_swiglu((const uint8_t*) w1.raw, ld1, (const uint8_t*) w3.raw, ld3,
                              w1.k, w1.n, ncol, limit, sc->mq, sc->md, sc->mds, out, out_cs, s);
@@ -1769,6 +1779,64 @@ x3::Mat view(const x3::Mat& m, int c0, int nc) {
 bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
     if (n <= 0 || n > x3::kMaxMvJobs) return false;
 #if !defined(STRATA_METAL) && !defined(STRATA_USE_HIP)
+    if (iq::mma884_enabled()) {
+        const int min_m = iq::mma884_min_m();
+        const int mask = iq::mma884_mask();
+        bool any_m = false;
+        for (int i = 0; i < n; ++i) {
+            const x3::Mat& m = *jobs[i].m;
+            if (jobs[i].ncol < min_m) continue;
+            if (((mask & 1) && m.fmt == kFmtGG && m.K == iq::kQ5_K && m.k >= 256 && (m.k & 255) == 0) ||
+                ((mask & 2) && m.fmt == kFmtQ8_0 && m.k >= 64 && (m.k & 63) == 0) ||
+                ((mask & 4) && m.fmt == kFmtBF16 && m.k >= 64 && (m.k & 63) == 0)) {
+                any_m = true;
+                break;
+            }
+        }
+        if (any_m) {
+            Scratch* sc = scratch(s);
+            if (sc != nullptr) {
+                const size_t xh_cap = (size_t) x3::kMaxMvJobs * x3::kMaxMvCols * kMaxQK;
+                x3::MvJob rem[x3::kMaxMvJobs];
+                int nrem = 0;
+                const float* last_xf = nullptr;
+                size_t last_cs = 0;
+                int last_col = 0, last_k = 0;
+                for (int i = 0; i < n; ++i) {
+                    const x3::MvJob& q = jobs[i];
+                    const x3::Mat& m = *q.m;
+                    bool done = false;
+                    if (q.ncol >= min_m && m.raw != nullptr && q.xf != nullptr && q.y != nullptr) {
+                        const size_t xcs = q.ncol > 1 ? q.xf_cs : (size_t) m.k;
+                        const bool reuse = (q.xf == last_xf && xcs == last_cs && q.ncol == last_col && m.k == last_k);
+                        if ((mask & 1) && m.fmt == kFmtGG && m.K == iq::kQ5_K && m.k >= 256 && (m.k & 255) == 0) {
+                            done = iq::gemm_q5k_mma884((const uint8_t*) m.raw, row_stride(m), m.k, m.n, q.ncol,
+                                                       q.xf, xcs, reinterpret_cast<uint16_t*>(sc->mq), xh_cap,
+                                                       q.y, q.y_cs, q.bias, q.alpha, reuse, s);
+                        } else if ((mask & 2) && m.fmt == kFmtQ8_0 && m.k >= 64 && (m.k & 63) == 0) {
+                            done = iq::gemm_q8_0_mma884((const uint8_t*) m.raw, row_stride(m), m.k, m.n, q.ncol,
+                                                        q.xf, xcs, reinterpret_cast<uint16_t*>(sc->mq), xh_cap,
+                                                        q.y, q.y_cs, q.bias, q.alpha, reuse, s);
+                        } else if ((mask & 4) && m.fmt == kFmtBF16 && m.k >= 64 && (m.k & 63) == 0) {
+                            done = iq::gemm_bf16_mma884((const uint16_t*) m.raw, row_stride(m), m.k, m.n, q.ncol,
+                                                        q.xf, xcs, reinterpret_cast<uint16_t*>(sc->mq), xh_cap,
+                                                        q.y, q.y_cs, q.bias, q.alpha, reuse, s);
+                        }
+                        if (done) {
+                            last_xf = q.xf; last_cs = xcs; last_col = q.ncol; last_k = m.k;
+                            continue;
+                        }
+                    }
+                    rem[nrem++] = q;
+                }
+                if (nrem == 0) {
+                    check("mv");
+                    return true;
+                }
+                if (nrem < n) return strata::ds4::gguf::mv(rem, nrem, s);
+            }
+        }
+    }
     if (iq::q5k_wmma_enabled()) {
         bool any_w = false;
         for (int i = 0; i < n; ++i) {

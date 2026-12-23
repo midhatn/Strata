@@ -252,7 +252,7 @@ if((STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
       find_package(CUDAToolkit REQUIRED)
     endif()
     set(_dsv41_gpu_runtime CUDA::cudart)
-    set(_dsv41_gpu_blas CUDA::cublas)
+    set(_dsv41_gpu_blas CUDA::cublas CUDA::cublasLt)
   endif()
 
   set(_dsv41_kernels_srcs

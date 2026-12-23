@@ -53,6 +53,9 @@
 #endif
 
 #include <cublas_v2.h>
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+#include <cublasLt.h>
+#endif
 #include <cuda_runtime.h>
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && !defined(_WIN32)
 #include <cuda.h>
@@ -909,6 +912,25 @@ struct Chunk {
     size_t stage_stride = 0;
     std::unique_ptr<Pool> readers;
     cublasHandle_t blas = nullptr;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    cublasLtHandle_t lt = nullptr;
+    struct LtAlgoEntry {
+        bool use_lt = false;
+        cublasLtMatmulAlgo_t algo{};
+        cublasLtMatmulDesc_t desc = nullptr;
+        cublasLtMatrixLayout_t lA = nullptr, lB = nullptr, lC = nullptr;
+    };
+    std::unordered_map<uint64_t, LtAlgoEntry> lt_cache;
+    void clear_lt_cache() {
+        for (auto& kv : lt_cache) {
+            if (kv.second.lA) cublasLtMatrixLayoutDestroy(kv.second.lA);
+            if (kv.second.lB) cublasLtMatrixLayoutDestroy(kv.second.lB);
+            if (kv.second.lC) cublasLtMatrixLayoutDestroy(kv.second.lC);
+            if (kv.second.desc) cublasLtMatmulDescDestroy(kv.second.desc);
+        }
+        lt_cache.clear();
+    }
+#endif
     // the busy experts' path (run_set, DS4_FAT_ROWS): one expert's weights as FP16 (gate and up, then down), the rows
     // gathered for its GEMM, the GEMM's gate | up output - fat_r rows a piece; allocated at the first use
     uint16_t *fat_w = nullptr, *fat_x = nullptr;
@@ -2900,6 +2922,9 @@ struct Model::Impl {
         for (size_t i = 0; i < chunks.size(); ++i)
             if (chunks[i] && chunks[i]->blas) {
                 cudaSetDevice(devs[i].id);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                if (chunks[i]->lt) { chunks[i]->clear_lt_cache(); cublasLtDestroy(chunks[i]->lt); chunks[i]->lt = nullptr; }
+#endif
                 cublasDestroy(chunks[i]->blas);
             }
         cp_close();
@@ -5412,6 +5437,9 @@ struct Model::Impl {
                     cudaSetDevice(d.id);
                     cudaDeviceSynchronize();
                     if (di < chunks.size() && chunks[di]) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                        if (chunks[di]->lt) { chunks[di]->clear_lt_cache(); cublasLtDestroy(chunks[di]->lt); chunks[di]->lt = nullptr; }
+#endif
                         if (chunks[di]->blas) cublasDestroy(chunks[di]->blas);
                         if (chunks[di]->cs) cudaStreamDestroy(chunks[di]->cs);
                     }
@@ -6286,6 +6314,9 @@ struct Model::Impl {
                 err = "cuBLAS on CUDA" + std::to_string(d.id);
                 return false;
             }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            if (cublasLtCreate(&c.lt) != CUBLAS_STATUS_SUCCESS) c.lt = nullptr;
+#endif
             // (the hand-offs between groups: one 2-slot ping-pong pair per pass exit on lead member 0)
             const int nex = (d.mi == 0 && groups.size() > 1 && d.grp < (int) grp_exits.size()) ? grp_exits[(size_t) d.grp] : 0;
             c.n_exits = nex;
@@ -6358,6 +6389,131 @@ struct Model::Impl {
                 }
             }
             return true;
+        }
+        if (c.lt != nullptr && beta == 0.0f && rows >= 32 &&
+            (n <= 512 || (rows <= 512 && n >= 2048))) {
+            static const bool lt_on = [] {
+                const char* e = std::getenv("DS4_CUBLASLT");
+                if (e != nullptr && *e) return std::atoi(e) != 0;
+                int dev = 0, maj = 0, min = 0;
+                cudaGetDevice(&dev);
+                cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+                cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
+                return maj == 7 && min == 0;
+            }();
+            if (lt_on) {
+                cudaStream_t st = nullptr;
+                cublasGetStream(c.blas, &st);
+                auto hmix = [](uint64_t h, uint64_t v) { return (h ^ v) * 1099511628211ull; };
+                uint64_t key = 14695981039346656037ull;
+                key = hmix(key, (uint64_t) n);   key = hmix(key, (uint64_t) rows);
+                key = hmix(key, (uint64_t) k);   key = hmix(key, (uint64_t) ldw);
+                key = hmix(key, (uint64_t) ldx); key = hmix(key, (uint64_t) ldy);
+                auto it = c.lt_cache.find(key);
+                cublasLtMatmulDesc_t desc = nullptr;
+                cublasLtMatrixLayout_t lA = nullptr, lB = nullptr, lC = nullptr;
+                auto build_desc = [&]() -> bool {
+                    if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
+                    cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+                    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+                    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+                    if (cublasLtMatrixLayoutCreate(&lA, CUDA_R_16F, (uint64_t) k, (uint64_t) n, (int64_t) ldw) != CUBLAS_STATUS_SUCCESS ||
+                        cublasLtMatrixLayoutCreate(&lB, CUDA_R_16F, (uint64_t) k, (uint64_t) rows, (int64_t) ldx) != CUBLAS_STATUS_SUCCESS ||
+                        cublasLtMatrixLayoutCreate(&lC, CUDA_R_32F, (uint64_t) n, (uint64_t) rows, (int64_t) ldy) != CUBLAS_STATUS_SUCCESS)
+                        return false;
+                    return true;
+                };
+                auto free_desc = [&]() {
+                    if (lA) cublasLtMatrixLayoutDestroy(lA);
+                    if (lB) cublasLtMatrixLayoutDestroy(lB);
+                    if (lC) cublasLtMatrixLayoutDestroy(lC);
+                    if (desc) cublasLtMatmulDescDestroy(desc);
+                };
+                if (it == c.lt_cache.end() && build_desc()) {
+                    Chunk::LtAlgoEntry ent{};
+                    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+                    if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
+                        // Measure baseline cublasGemmEx on this exact shape (2 reps)
+                        (void) cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, n, rows, k, &alpha, w16, CUDA_R_16F, ldw,
+                                            x16, CUDA_R_16F, ldx, &beta, y, CUDA_R_32F, ldy,
+                                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                        cudaEventRecord(ev0, st);
+                        for (int r = 0; r < 2; ++r)
+                            (void) cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, n, rows, k, &alpha, w16, CUDA_R_16F, ldw,
+                                                x16, CUDA_R_16F, ldx, &beta, y, CUDA_R_32F, ldy,
+                                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                        cudaEventRecord(ev1, st);
+                        cudaEventSynchronize(ev1);
+                        float ms_ex = 1e9f;
+                        cudaEventElapsedTime(&ms_ex, ev0, ev1);
+                        float best_ms = ms_ex * 0.96f;  // Require >=4% speedup to adopt Lt
+
+                        cublasLtMatmulPreference_t pref = nullptr;
+                        if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
+                            size_t zero_ws = 0;
+                            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &zero_ws, sizeof(zero_ws));
+                            cublasLtMatmulHeuristicResult_t hres[12];
+                            int nh = 0;
+                            if (cublasLtMatmulAlgoGetHeuristic(c.lt, desc, lA, lB, lC, lC, pref, 12, hres, &nh) == CUBLAS_STATUS_SUCCESS) {
+                                const int sks[3] = {1, 2, 4};
+                                const int nsk = (n <= 512 && k >= 1024) ? 3 : 1;
+                                for (int hi = 0; hi < nh; ++hi) {
+                                    if (hres[hi].state != CUBLAS_STATUS_SUCCESS) continue;
+                                    for (int si = 0; si < nsk; ++si) {
+                                        cublasLtMatmulAlgo_t cand = hres[hi].algo;
+                                        if (sks[si] > 1) {
+                                            int sk = sks[si];
+                                            int red = CUBLASLT_REDUCTION_SCHEME_INPLACE;
+                                            cublasLtMatmulAlgoConfigSetAttribute(&cand, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk));
+                                            cublasLtMatmulAlgoConfigSetAttribute(&cand, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red, sizeof(red));
+                                        }
+                                        cublasLtMatmulHeuristicResult_t chk{};
+                                        if (cublasLtMatmulAlgoCheck(c.lt, desc, lA, lB, lC, lC, &cand, &chk) != CUBLAS_STATUS_SUCCESS ||
+                                            chk.state != CUBLAS_STATUS_SUCCESS || chk.workspaceSize > 0)
+                                            continue;
+                                        if (cublasLtMatmul(c.lt, desc, &alpha, w16, lA, x16, lB, &beta, y, lC, y, lC, &cand, nullptr, 0, st) != CUBLAS_STATUS_SUCCESS)
+                                            continue;
+                                        cudaEventRecord(ev0, st);
+                                        for (int r = 0; r < 2; ++r)
+                                            (void) cublasLtMatmul(c.lt, desc, &alpha, w16, lA, x16, lB, &beta, y, lC, y, lC, &cand, nullptr, 0, st);
+                                        cudaEventRecord(ev1, st);
+                                        cudaEventSynchronize(ev1);
+                                        float ms = 1e9f;
+                                        cudaEventElapsedTime(&ms, ev0, ev1);
+                                        if (ms < best_ms) {
+                                            best_ms = ms;
+                                            ent.use_lt = true;
+                                            ent.algo = cand;
+                                        }
+                                    }
+                                }
+                            }
+                            cublasLtMatmulPreferenceDestroy(pref);
+                        }
+                    }
+                    if (ev0) cudaEventDestroy(ev0);
+                    if (ev1) cudaEventDestroy(ev1);
+                    if (ent.use_lt) {
+                        ent.desc = desc; ent.lA = lA; ent.lB = lB; ent.lC = lC;
+                        desc = nullptr; lA = nullptr; lB = nullptr; lC = nullptr;
+                    } else {
+                        free_desc();
+                    }
+                    it = c.lt_cache.emplace(key, ent).first;
+                    // Run clean final pass using winning algo so y is exact
+                    if (it->second.use_lt) {
+                        const auto& e = it->second;
+                        if (cublasLtMatmul(c.lt, e.desc, &alpha, w16, e.lA, x16, e.lB, &beta, y, e.lC, y, e.lC, &e.algo, nullptr, 0, st) == CUBLAS_STATUS_SUCCESS)
+                            return true;
+                    }
+                } else if (it != c.lt_cache.end() && it->second.use_lt) {
+                    const auto& e = it->second;
+                    if (cublasLtMatmul(c.lt, e.desc, &alpha, w16, e.lA, x16, e.lB, &beta, y, e.lC, y, e.lC, &e.algo, nullptr, 0, st) == CUBLAS_STATUS_SUCCESS)
+                        return true;
+                } else {
+                    free_desc();
+                }
+            }
         }
 #endif
         const cublasStatus_t st = cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, n, rows, k, &alpha, w16, CUDA_R_16F, ldw,
