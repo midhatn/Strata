@@ -3160,23 +3160,26 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
 #endif
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     if (fast_index_enabled() && heads >= 1 && heads <= 32 && hd == 128 && n >= 64) {
-        static std::atomic<uint64_t> fi_cfg{0};
+        static std::atomic<uint64_t> fi_checked{0}, fi_cfg{0};
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
             const uint64_t bit = 1ull << dev;
-            if ((fi_cfg.load(std::memory_order_relaxed) & bit) == 0) {
+            if ((fi_checked.load(std::memory_order_acquire) & bit) == 0) {
                 cudaDeviceProp prop{};
-                if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major >= 7) {
-                    (void) cudaFuncSetAttribute(index_score_wmma_sm70_kernel<kKvFp4p, 1, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-                    (void) cudaFuncSetAttribute(index_score_wmma_sm70_kernel<kKvFp4p, 1, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-                    (void) cudaFuncSetAttribute(index_score_wmma_sm70_kernel<kKvFp4p, 2, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-                    (void) cudaFuncSetAttribute(index_score_wmma_sm70_kernel<kKvBf16, 1, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-                    (void) cudaFuncSetAttribute(index_score_wmma_sm70_kernel<kKvBf16, 1, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-                    (void) cudaFuncSetAttribute(index_score_wmma_sm70_kernel<kKvBf16, 2, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-                    fi_cfg.fetch_or(bit, std::memory_order_relaxed);
+                if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+                    if (prop.major >= 7) {
+                        (void) cudaFuncSetAttribute(index_score_wmma_sm70_kernel<kKvFp4p, 1, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                        (void) cudaFuncSetAttribute(index_score_wmma_sm70_kernel<kKvFp4p, 1, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                        (void) cudaFuncSetAttribute(index_score_wmma_sm70_kernel<kKvFp4p, 2, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                        (void) cudaFuncSetAttribute(index_score_wmma_sm70_kernel<kKvBf16, 1, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                        (void) cudaFuncSetAttribute(index_score_wmma_sm70_kernel<kKvBf16, 1, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                        (void) cudaFuncSetAttribute(index_score_wmma_sm70_kernel<kKvBf16, 2, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                        fi_cfg.fetch_or(bit, std::memory_order_relaxed);
+                    }
+                    fi_checked.fetch_or(bit, std::memory_order_release);
                 }
             }
-            if ((fi_cfg.load(std::memory_order_relaxed) & bit) != 0) {
+            if ((fi_cfg.load(std::memory_order_acquire) & bit) != 0) {
                 if (cand == nullptr && T >= 4 && n >= 256) {
                     const dim3 wgrid(cdiv(n, 256), cdiv(T, 2));
                     if (kfmt == kKvFp4p)

@@ -3627,6 +3627,7 @@ struct Model::Impl {
             if ((g.n_mtp > 0 || tight_prof().suffix_lookahead) && (int) di == head_dev &&
                 (!dalloc(d, d_confv, kWin, err) || !dalloc(d, d_ints, 64, err) || !dalloc(d, d_specq, kWin, err)))
                 return false;
+            if (g.n_mtp > 0 && (!dalloc(d, d.mtp_meta_d, 2, err) || !halloc(d.mtp_meta_h, 32, err))) return false;
             CK(cudaEventCreateWithFlags(&d.ev_out, cudaEventDisableTiming));
             cudaSetDevice(d.id);
             CK(cudaMemcpy(d.freqs_win, freqs_win.data(), freqs_win.size() * 4, cudaMemcpyHostToDevice));
@@ -12445,14 +12446,11 @@ struct Model::Impl {
                 }
                 if (!strata::ds4::mtp_graph_eligible(gi)) all_elig = false;
             }
+            for (int m = 0; m < dnm && all_elig; ++m) {
+                const Dev& dm = devs[(size_t) member(L[(size_t) g.nl], m).dev];
+                if (dm.mtp_meta_d == nullptr || dm.mtp_meta_h == nullptr) all_elig = false;
+            }
             if (all_elig) {
-                for (int m = 0; m < dnm; ++m) {
-                    Dev& dm = devs[(size_t) member(L[(size_t) g.nl], m).dev];
-                    if (dm.mtp_meta_d == nullptr) {
-                        cudaSetDevice(dm.id);
-                        if (!dalloc(dm, dm.mtp_meta_d, 2, err) || !halloc(dm.mtp_meta_h, 32, err)) return false;
-                    }
-                }
                 cudaGraphExec_t execs[2] = {nullptr, nullptr};
                 unsigned ar_counts[2] = {0u, 0u};
                 bool captured_now[2] = {false, false};
