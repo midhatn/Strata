@@ -13,6 +13,7 @@
 //   h = post * moe + comb^T h;  pre = f_pre
 // and after the last layer logits = head(rmsnorm(sum_s pre[s] h[s])).
 #include "ds4_marks.hpp"
+#include "ds4_mtp_graph_policy.hpp"
 #include "ds4_ring_link.hpp"
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_model.hpp"
@@ -793,6 +794,17 @@ struct Dev {
     // MoE's grouping scratch
     int grp = 0, mi = 0;
     unsigned ar_seq = 0;
+    // DS4_MTP_GRAPH=1 per-device metadata & graph cache (thread-safe across concurrent TP=2 workers)
+    unsigned* mtp_meta_d = nullptr;         // device [2]: { (unsigned) p0, base_ar_seq }
+    unsigned* mtp_meta_h = nullptr;         // pinned ring [32] (16 x {p0, base_ar_seq})
+    int mtp_meta_slot = 0;                  // host ring cursor for race-free async H2D
+    const int* mtp_pos_ptr = nullptr;       // non-null during MTP CUDA graph capture
+    const unsigned* mtp_ar_ptr = nullptr;   // non-null during TP=2 P2P MTP graph capture
+    unsigned mtp_ar_off = 0;                // monotonic allreduce offset inside captured MTP graph
+    bool mtp_graph_capturing = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    strata::ds4::MtpGraphCache<cudaGraphExec_t> mtp_graphs;
+#endif
     unsigned* xcnt = nullptr;
     unsigned* hccnt = nullptr;   // [kWin] hc_mix_split's per-token block counters (zeroed at allocation, left zero)
     // the head group's members (the last layer's group): each its columns (split128 of V) of the head and the norms;
@@ -1396,6 +1408,11 @@ struct Model::Impl {
     bool sample_drafts = std::getenv("DS4_DSPARK_SAMPLE") != nullptr && std::atoi(std::getenv("DS4_DSPARK_SAMPLE")) != 0;
     float q_temp_scale = std::getenv("DS4_DSPARK_QTEMP") ? (float) std::atof(std::getenv("DS4_DSPARK_QTEMP")) : 1.0f;
     int max_drafts = std::getenv("DS4_DSPARK_MAX") ? std::atoi(std::getenv("DS4_DSPARK_MAX")) : 0;
+    int mtp_chain_prefix = 0;         // DS4_DSPARK_CHAIN=1: causal prefix [0..T-1] during block-2 pass
+    bool mtp_graph_failed = false;    // sticky fallback if CUDA graph capture/instantiation fails
+    bool host_free_mtp(const Layer& l) const {
+        return l.mtp && l.n_exp > 0 && l.n_vram >= l.n_exp && l.eg < 0;
+    }
     std::FILE* dump_d = std::getenv("DS4_DSPARK_DUMP") ? std::fopen(std::getenv("DS4_DSPARK_DUMP"), "wb") : nullptr;
     float* h_dump = nullptr;          // (the dump's pinned copies: each block's stream, each block's ring)
     uint16_t* h_dump_ring = nullptr;
@@ -2207,6 +2224,9 @@ struct Model::Impl {
         }
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            d.mtp_graphs.clear([](cudaGraphExec_t exec) { cudaGraphExecDestroy(exec); });
+#endif
             for (void* p : d.allocs) cudaFree(p);
             if (d.st) cudaStreamDestroy(d.st);
             if (d.ev) cudaEventDestroy(d.ev);
@@ -2698,11 +2718,14 @@ struct Model::Impl {
         if (l.gate_w_bf16 != nullptr) gemv_bf16_f32(l.gate_w_bf16, x, l.n_exp, D, T, out, 1024, s);
         else gemv_f32(l.gate_w, x, l.n_exp, D, T, out, 1024, s);
     }
-    static void allreduce_chunks(float* x, size_t n, const ArGroup& a, int mi, unsigned& seq, unsigned* cnt, cudaStream_t s) {
+    static void allreduce_chunks(float* x, size_t n, const ArGroup& a, int mi, unsigned& seq, unsigned* cnt, cudaStream_t s,
+                                 const unsigned* seq_ptr = nullptr, unsigned* seq_off = nullptr) {
         const size_t step = std::max<size_t>(4, a.stride & ~(size_t) 3);
         for (size_t off = 0; off < n; off += step) {
             const int cnt_n = (int) std::min(step, n - off);
-            allreduce(x + off, cnt_n, a, mi, ++seq, cnt, s);
+            const unsigned sq = seq_ptr != nullptr ? 0u : ++seq;
+            const unsigned s_off = (seq_ptr != nullptr && seq_off != nullptr) ? ++(*seq_off) : 0u;
+            allreduce(x + off, cnt_n, a, mi, sq, cnt, s, seq_ptr, s_off);
         }
     }
     // Load router gate weight as lossless BF16 when DS4_GATE_BF16=1 (direct BF16 or exact-BF16 F32), else F32.
@@ -3830,6 +3853,7 @@ struct Model::Impl {
             if ((g.n_mtp > 0 || tight_prof().suffix_lookahead) && (int) di == head_dev &&
                 (!dalloc(d, d_confv, kWin, err) || !dalloc(d, d_ints, 64, err) || !dalloc(d, d_specq, kWin, err)))
                 return false;
+            if (g.n_mtp > 0 && (!dalloc(d, d.mtp_meta_d, 2, err) || !halloc(d.mtp_meta_h, 32, err))) return false;
             CK(cudaEventCreateWithFlags(&d.ev_out, cudaEventDisableTiming));
             cudaSetDevice(d.id);
             CK(cudaMemcpy(d.freqs_win, freqs_win.data(), freqs_win.size() * 4, cudaMemcpyHostToDevice));
@@ -12790,156 +12814,461 @@ struct Model::Impl {
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank;
         const int64_t p0 = pos;
         if (g.n_mtp == 0 || T < 1 || T > kWin || p0 + T > o.max_context) return true;
-        int tk[kWin];
-        tk[0] = y;
-        for (int t = 1; t < T; ++t) tk[t] = g.d_noise;
         Dev& d = devs[(size_t) d_dev];
-        for (int t = 0; t < T; ++t) std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tk[t] * D, (size_t) D * 2);
+        Dev& hd = devs[(size_t) head_dev];
         const int dnm = L[(size_t) g.nl].nm;
-        WinPlan dp;   // (window attention alone: the mailbox seqs)
-        dp.par = dnm > 1;
-        dp.async = dnm > 1 || (!sync_decode && T <= async_max_t);
-        for (int i = 0; i < g.n_mtp && dp.async; ++i) {
-            const int il = g.nl + i;
-            dp.seq[il] = ++seq_issued;
-            layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
-        }
         const size_t hs = (size_t) T * H * D, rs = (size_t) g.win * g.hd;
         if (dump_d != nullptr && h_dump == nullptr &&
             (!halloc(h_dump, (size_t) g.n_mtp * kWin * H * D, err) || !halloc(h_dump_ring, (size_t) g.n_mtp * rs, err)))
             return false;
-        if (dnm > 1 && workers.size() == devs.size()) {
-            std::vector<std::string> derrs((size_t) dnm);
-            for (int m = 0; m < dnm; ++m) {
+
+        static const bool mtp_graph_on = [] {
+            const char* e = std::getenv("DS4_MTP_GRAPH");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        const int bound_seq = sqs.empty() ? 0 : sq_bound;
+
+        // Run MTP blocks for T_run tokens (already copied into h_emb), then hc_pre_norm on T_out rows at h_off -> d.x.
+        // Supports DS4_MTP_GRAPH=1 (per-sequence + block1/block2 MtpGraphCache, compatible with both nm=1 and TP=2 P2P AR).
+        auto run_mtp_blocks = [&](int T_run, int T_out, int h_off, bool is_chain, int chain_pfx) -> bool {
+            const bool dp_async = dnm > 1 || (!sync_decode && T_run <= async_max_t);
+            bool mtp_graphed = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            const ArGroup& dag = groups[(size_t) L[(size_t) g.nl].grp].ar;
+            const bool ar_p2p_ok = (dag.nm == 2 && dag.p2p_mode > 0 && dag.p2p_data[0] != nullptr && dag.p2p_data[1] != nullptr);
+            const bool has_w = (workers.size() == devs.size());
+            const int cache_slot = bound_seq * 2 + (is_chain ? 1 : 0);
+            strata::ds4::MtpGraphGateInput mg_in[2]{};
+            bool all_elig = mtp_graph_on && !mtp_graph_failed && (dnm == 1 || dnm == 2);
+            for (int m = 0; m < dnm && all_elig; ++m) {
                 const int mdi = member(L[(size_t) g.nl], m).dev;
-                workers[(size_t) mdi]->submit([this, m, mdi, p0, T, D, H, &dp, &derrs] {
-                    Dev& dm = devs[(size_t) mdi];
-                    cudaSetDevice(dm.id);
-                    std::string e;
-                    if (emb_upload(dm.emb_rows, h_emb, (size_t) T * D * 2, dm.st) != cudaSuccess) {
-                        derrs[(size_t) m] = "draft emb_upload failed";
-                        return;
-                    }
-                    embed(dm.emb_rows, T, dm.h, D, H, dm.st);
-                    init_pre(dm.pre, T, dm.st);
-                    for (int i = 0; i < g.n_mtp; ++i) {
-                        if (!layer(L[(size_t) (g.nl + i)], m, p0, T, dp, e)) {
-                            derrs[(size_t) m] = e.empty() ? "draft TP layer failed" : e;
-                            return;
+                auto& gi = mg_in[m];
+                gi.enabled = mtp_graph_on;
+                gi.failed = mtp_graph_failed;
+                gi.p0 = p0;
+                gi.win = g.win;
+                gi.T = T_run;
+                gi.T_out = T_out;
+                gi.h_off = h_off;
+                gi.n_mtp = g.n_mtp;
+                gi.d_dev = mdi;
+                gi.dnm = dnm;
+                gi.chain_prefix = chain_pfx;
+                gi.ar_p2p_ok = ar_p2p_ok;
+                gi.has_workers = has_w;
+                gi.has_dump = (dump_d != nullptr || dump_l != nullptr);
+                gi.prof_window = prof_on || prof_window;
+                for (int i = 0; i < g.n_mtp && i < strata::ds4::kMaxMtpGraphLayers; ++i) {
+                    const Layer& base_ml = L[(size_t) (g.nl + i)];
+                    const Layer& ml = member(base_ml, m);
+                    gi.layers[(size_t) i] = {ml.dev, base_ml.nm, base_ml.eg, base_ml.k_exp, host_free_mtp(base_ml), ml.win};
+                }
+                if (!strata::ds4::mtp_graph_eligible(gi)) all_elig = false;
+            }
+            for (int m = 0; m < dnm && all_elig; ++m) {
+                const Dev& dm = devs[(size_t) member(L[(size_t) g.nl], m).dev];
+                if (dm.mtp_meta_d == nullptr || dm.mtp_meta_h == nullptr) all_elig = false;
+            }
+            if (all_elig) {
+                cudaGraphExec_t execs[2] = {nullptr, nullptr};
+                unsigned ar_counts[2] = {0u, 0u};
+                bool captured_now[2] = {false, false};
+                strata::ds4::MtpGraphKey gkeys[2]{};
+                float *h_save[2] = {nullptr, nullptr}, *h2_save[2] = {nullptr, nullptr};
+                unsigned ar_save[2] = {0, 0};
+                const int64_t exp_save = st.experts;
+                bool cap_ok = true;
+                for (int m = 0; m < dnm; ++m) {
+                    Dev& dm = devs[(size_t) member(L[(size_t) g.nl], m).dev];
+                    gkeys[m] = strata::ds4::make_mtp_graph_key(cache_slot, dp_async, dm.h, dm.h2, mg_in[m]);
+                    execs[m] = dm.mtp_graphs.lookup(gkeys[m], &ar_counts[m]);
+                    h_save[m] = dm.h;
+                    h2_save[m] = dm.h2;
+                    ar_save[m] = dm.ar_seq;
+                }
+                if ((dnm == 1 && execs[0] == nullptr) || (dnm == 2 && (execs[0] == nullptr || execs[1] == nullptr))) {
+                    WinPlan dp_cap;
+                    dp_cap.par = dnm > 1;
+                    dp_cap.async = dp_async;
+                    for (int i = 0; i < g.n_mtp; ++i) dp_cap.seq[g.nl + i] = 0;
+                    const int pfx_save = mtp_chain_prefix;
+                    mtp_chain_prefix = chain_pfx;
+                    for (int m = 0; m < dnm && cap_ok; ++m) {
+                        if (execs[m] != nullptr) continue;
+                        Dev& dm = devs[(size_t) member(L[(size_t) g.nl], m).dev];
+                        cudaSetDevice(dm.id);
+                        unsigned* mh = dm.mtp_meta_h + (size_t) ((dm.mtp_meta_slot++ & 15) * 2);
+                        mh[0] = (unsigned) p0;
+                        mh[1] = dm.ar_seq;
+                        if (cudaMemcpyAsync(dm.mtp_meta_d, mh, 8, cudaMemcpyHostToDevice, dm.st) != cudaSuccess) {
+                            cap_ok = false;
+                            break;
+                        }
+                        cudaGraph_t gr = nullptr;
+                        if (cudaStreamBeginCapture(dm.st, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                            cap_ok = false;
+                            break;
+                        }
+                        dm.mtp_graph_capturing = true;
+                        dm.mtp_pos_ptr = (const int*) dm.mtp_meta_d;
+                        dm.mtp_ar_ptr = (dnm > 1) ? (dm.mtp_meta_d + 1) : nullptr;
+                        dm.mtp_ar_off = 0;
+                        embed(dm.emb_rows, T_run, dm.h, D, H, dm.st);
+                        init_pre(dm.pre, T_run, dm.st);
+                        bool cok = true;
+                        for (int i = 0; i < g.n_mtp && cok; ++i)
+                            cok = layer(L[(size_t) (g.nl + i)], m, p0, T_run, dp_cap, err);
+                        if (cok && (dm.h != h_save[m] || dm.h2 != h2_save[m])) cok = false;
+                        if (cok && m == 0)
+                            hc_pre_norm(dm.h + (size_t) h_off * H * D, dm.pre + (size_t) h_off * 8, nullptr, D, H, T_out,
+                                        g.eps, dm.x, dm.st);
+                        const unsigned cap_ar = dm.mtp_ar_off;
+                        dm.mtp_pos_ptr = nullptr;
+                        dm.mtp_ar_ptr = nullptr;
+                        dm.mtp_graph_capturing = false;
+                        const cudaError_t ee = cudaStreamEndCapture(dm.st, &gr);
+                        if (cok && ee == cudaSuccess && gr != nullptr) {
+                            const cudaError_t ie = cudaGraphInstantiate(&execs[m], gr, nullptr, nullptr, 0);
+                            cudaGraphDestroy(gr);
+                            if (ie == cudaSuccess && execs[m] != nullptr) {
+                                dm.mtp_graphs.store(
+                                    gkeys[m], execs[m], [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); },
+                                    cap_ar);
+                                ar_counts[m] = cap_ar;
+                                captured_now[m] = true;
+                            } else {
+                                execs[m] = nullptr;
+                                cap_ok = false;
+                            }
+                        } else {
+                            if (gr != nullptr) cudaGraphDestroy(gr);
+                            cap_ok = false;
                         }
                     }
-                });
-            }
-            for (int m = 0; m < dnm; ++m) workers[(size_t) member(L[(size_t) g.nl], m).dev]->wait();
-            for (const std::string& e : derrs)
-                if (!e.empty()) { err = e; return false; }
-        } else {
-            cudaSetDevice(d.id);
-            CK(emb_upload(d.emb_rows, h_emb, (size_t) T * D * 2, d.st));
-            embed(d.emb_rows, T, d.h, D, H, d.st);
-            init_pre(d.pre, T, d.st);
-            for (int i = 0; i < g.n_mtp; ++i) {
-                Layer& l = L[(size_t) (g.nl + i)];
-                if (dump_d != nullptr) {
-                    ring_to_ext(l.win, d.ext, g.win, g.win, g.hd, d.st);
-                    CK(cudaMemcpyAsync(h_dump_ring + (size_t) i * rs, d.ext, rs * 2, cudaMemcpyDeviceToHost, d.st));
+                    mtp_chain_prefix = pfx_save;
+                    if (!cap_ok) {
+                        mtp_graph_failed = true;
+                        st.experts = exp_save;
+                        err.clear();
+                        for (int m = 0; m < dnm; ++m) {
+                            Dev& dm = devs[(size_t) member(L[(size_t) g.nl], m).dev];
+                            dm.h = h_save[m];
+                            dm.h2 = h2_save[m];
+                            dm.ar_seq = ar_save[m];
+                            cudaSetDevice(dm.id);
+                            dm.mtp_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+                        }
+                    }
                 }
-                if (!layer(l, 0, p0, T, dp, err)) return false;
-                if (dump_d != nullptr) {
+                if (cap_ok && dnm == 2 && ar_counts[0] != ar_counts[1]) {
+                    cap_ok = false;
+                    mtp_graph_failed = true;
+                    st.experts = exp_save;
+                    for (int m = 0; m < dnm; ++m) {
+                        Dev& dm = devs[(size_t) member(L[(size_t) g.nl], m).dev];
+                        dm.h = h_save[m];
+                        dm.h2 = h2_save[m];
+                        dm.ar_seq = ar_save[m];
+                        cudaSetDevice(dm.id);
+                        dm.mtp_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+                    }
+                }
+                if (cap_ok && execs[0] != nullptr && (dnm == 1 || execs[1] != nullptr)) {
+                    if (dnm > 1 && has_w) {
+                        std::vector<std::string> gerrs((size_t) dnm);
+                        for (int m = 0; m < dnm; ++m) {
+                            const int mdi = member(L[(size_t) g.nl], m).dev;
+                            const unsigned base_ar = captured_now[m] ? ar_save[m] : devs[(size_t) mdi].ar_seq;
+                            if (!captured_now[m]) devs[(size_t) mdi].ar_seq += ar_counts[m];
+                            workers[(size_t) mdi]->submit([this, m, mdi, p0, T_run, D, base_ar, cap = captured_now[m], ex = execs[m], &gerrs] {
+                                Dev& dm = devs[(size_t) mdi];
+                                cudaSetDevice(dm.id);
+                                if (!cap) {
+                                    unsigned* mh = dm.mtp_meta_h + (size_t) ((dm.mtp_meta_slot++ & 15) * 2);
+                                    mh[0] = (unsigned) p0;
+                                    mh[1] = base_ar;
+                                    if (cudaMemcpyAsync(dm.mtp_meta_d, mh, 8, cudaMemcpyHostToDevice, dm.st) != cudaSuccess) {
+                                        gerrs[(size_t) m] = "mtp_graph meta upload failed";
+                                        return;
+                                    }
+                                }
+                                if (emb_upload(dm.emb_rows, h_emb, (size_t) T_run * D * 2, dm.st) != cudaSuccess ||
+                                    cudaGraphLaunch(ex, dm.st) != cudaSuccess) {
+                                    gerrs[(size_t) m] = "mtp_graph TP launch failed";
+                                    return;
+                                }
+                            });
+                        }
+                        for (int m = 0; m < dnm; ++m) workers[(size_t) member(L[(size_t) g.nl], m).dev]->wait();
+                        for (const std::string& e : gerrs)
+                            if (!e.empty()) { err = e; return false; }
+                    } else {
+                        cudaSetDevice(d.id);
+                        if (!captured_now[0]) {
+                            unsigned* mh = d.mtp_meta_h + (size_t) ((d.mtp_meta_slot++ & 15) * 2);
+                            mh[0] = (unsigned) p0;
+                            mh[1] = 0u;
+                            CK(cudaMemcpyAsync(d.mtp_meta_d, mh, 8, cudaMemcpyHostToDevice, d.st));
+                        }
+                        CK(emb_upload(d.emb_rows, h_emb, (size_t) T_run * D * 2, d.st));
+                        CK(cudaGraphLaunch(execs[0], d.st));
+                    }
+                    st.experts += strata::ds4::mtp_graph_replay_experts(captured_now[0], T_run, mg_in[0]);
+                    mtp_graphed = true;
+                }
+            }
+#endif
+            if (!mtp_graphed) {
+                WinPlan dp;
+                dp.par = dnm > 1;
+                dp.async = dp_async;
+                for (int i = 0; i < g.n_mtp && dp.async; ++i) {
+                    const int il = g.nl + i;
+                    dp.seq[il] = 0;
+                    if (host_free_mtp(L[(size_t) il])) continue;
+                    dp.seq[il] = ++seq_issued;
+                    layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
+                }
+                const int pfx_save = mtp_chain_prefix;
+                mtp_chain_prefix = chain_pfx;
+                if (dnm > 1 && workers.size() == devs.size()) {
+                    std::vector<std::string> derrs((size_t) dnm);
+                    for (int m = 0; m < dnm; ++m) {
+                        const int mdi = member(L[(size_t) g.nl], m).dev;
+                        workers[(size_t) mdi]->submit([this, m, mdi, p0, T_run, D, H, &dp, &derrs] {
+                            Dev& dm = devs[(size_t) mdi];
+                            cudaSetDevice(dm.id);
+                            std::string e;
+                            if (emb_upload(dm.emb_rows, h_emb, (size_t) T_run * D * 2, dm.st) != cudaSuccess) {
+                                derrs[(size_t) m] = "draft emb_upload failed";
+                                return;
+                            }
+                            embed(dm.emb_rows, T_run, dm.h, D, H, dm.st);
+                            init_pre(dm.pre, T_run, dm.st);
+                            for (int i = 0; i < g.n_mtp; ++i) {
+                                if (!layer(L[(size_t) (g.nl + i)], m, p0, T_run, dp, e)) {
+                                    derrs[(size_t) m] = e.empty() ? "draft TP layer failed" : e;
+                                    return;
+                                }
+                            }
+                        });
+                    }
+                    for (int m = 0; m < dnm; ++m) workers[(size_t) member(L[(size_t) g.nl], m).dev]->wait();
+                    mtp_chain_prefix = pfx_save;
+                    for (const std::string& e : derrs)
+                        if (!e.empty()) { err = e; return false; }
+                } else {
                     cudaSetDevice(d.id);
-                    CK(cudaMemcpyAsync(h_dump + (size_t) i * hs, d.h, hs * 4, cudaMemcpyDeviceToHost, d.st));
+                    CK(emb_upload(d.emb_rows, h_emb, (size_t) T_run * D * 2, d.st));
+                    embed(d.emb_rows, T_run, d.h, D, H, d.st);
+                    init_pre(d.pre, T_run, d.st);
+                    for (int i = 0; i < g.n_mtp; ++i) {
+                        Layer& l = L[(size_t) (g.nl + i)];
+                        if (dump_d != nullptr && !is_chain) {
+                            ring_to_ext(l.win, d.ext, g.win, g.win, g.hd, d.st);
+                            CK(cudaMemcpyAsync(h_dump_ring + (size_t) i * rs, d.ext, rs * 2, cudaMemcpyDeviceToHost, d.st));
+                        }
+                        if (!layer(l, 0, p0, T_run, dp, err)) {
+                            mtp_chain_prefix = pfx_save;
+                            return false;
+                        }
+                        if (dump_d != nullptr && !is_chain) {
+                            cudaSetDevice(d.id);
+                            CK(cudaMemcpyAsync(h_dump + (size_t) i * hs, d.h, hs * 4, cudaMemcpyDeviceToHost, d.st));
+                        }
+                    }
+                    mtp_chain_prefix = pfx_save;
                 }
+                cudaSetDevice(d.id);
+                hc_pre_norm(d.h + (size_t) h_off * H * D, d.pre + (size_t) h_off * 8, nullptr, D, H, T_out, g.eps, d.x, d.st);
             }
-        }
-        cudaSetDevice(d.id);
-        hc_pre_norm(d.h, d.pre, nullptr, D, H, T, g.eps, d.x, d.st);   // (the confidence head reads it before the norm)
-        Dev& hd = devs[(size_t) head_dev];
-        // (through the host to the head's device, and to the head group's other members - the drafter's device can be
-        // the head group's lead itself, a group of every GPU)
-        if (d_dev != head_dev || groups[(size_t) hd.grp].mem.size() > 1) {
-            CK(cudaMemcpyAsync(d.bounce, d.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, d.st));
-            CK(cudaEventRecord(d.ev_out, d.st));
-        }
-        if (d_dev != head_dev) {
-            cudaSetDevice(hd.id);
-            CK(cudaStreamWaitEvent(hd.st, d.ev_out, 0));
-            CK(cudaMemcpyAsync(hd.x, d.bounce, (size_t) T * D * 4, cudaMemcpyHostToDevice, hd.st));
-        }
-        // the drafter's final norm and the trunk's head, on every member of the head group (the others' shares first)
+            return true;
+        };
+
+        // Run parallel head-group norm+LM-head + Markov chain + confidence for T_out rows currently in d.x.
+        // Parallelizes head-group workers for BOTH greedy (mk) AND sampled (drafts_q) paths!
         const std::vector<int>& hg = groups[(size_t) hd.grp].mem;
-        const bool mk = mk_split && !drafts_q;   // (sampled drafts: the lead's whole rows, gathered)
-        for (int m = (int) hg.size() - 1; m >= 0; --m) {
-            Dev& e = devs[(size_t) hg[(size_t) m]];
-            cudaSetDevice(e.id);
-            if (m > 0) {
-                CK(cudaStreamWaitEvent(e.st, d.ev_out, 0));
-                CK(cudaMemcpyAsync(e.ao, d.bounce, (size_t) T * D * 4, cudaMemcpyHostToDevice, e.st));
-            } else
-                CK(cudaMemcpyAsync(e.ao, e.x, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, e.st));
-            Finish fn;
-            fn.w = e.d_norm;
-            fn.eps = g.eps;
-            finish(e.ao, T, D, D, fn, e.st);
-            if (!head_share(e, m, e.ao, T, err, !mk)) return false;
-        }
-        h_idx[0] = y;
-        if (mk) {
-            // the markov steps over the group: each member its rows of the bias and its share's argmax, every member
-            // then the global one (the sampler's tie rule) and its E row - the same drafts as the lead's whole rows,
-            // each step ~1/nm of their 66 MB and no gather of the shares
+        const bool mk = mk_split && !drafts_q;
+        auto run_head_and_markov = [&](int T_out, int seed_tok, uint64_t ctr_base, int specq_off,
+                                       int* tok_out, float* cf_out) -> bool {
+            cudaSetDevice(d.id);
+            const size_t nx = (size_t) T_out * D * 4;
+            if (d_dev != head_dev || hg.size() > 1) {
+                CK(cudaMemcpyAsync(d.bounce, d.x, nx, cudaMemcpyDeviceToHost, d.st));
+                CK(cudaEventRecord(d.ev_out, d.st));
+            }
+            if (d_dev != head_dev) {
+                cudaSetDevice(hd.id);
+                CK(cudaStreamWaitEvent(hd.st, d.ev_out, 0));
+                CK(cudaMemcpyAsync(hd.x, d.bounce, nx, cudaMemcpyHostToDevice, hd.st));
+            }
+            h_idx[0] = seed_tok;
             const int nm = (int) hg.size();
-            const unsigned seq = ++mk_seq;
-            for (int m = 0; m < nm; ++m) {
-                Dev& e = devs[(size_t) hg[(size_t) m]];
-                cudaSetDevice(e.id);
-                CK(cudaMemcpyAsync(e.mk_ints, h_idx, 4, cudaMemcpyHostToDevice, e.st));
-                CK(cudaMemcpyAsync(e.mk_erow, h_mk_embed + (size_t) y * R, (size_t) R * 2, cudaMemcpyHostToDevice, e.st));
-            }
-            for (int i = 0; i < T; ++i)
+            const bool can_par_head = (nm > 1 && workers.size() == devs.size());
+            if (can_par_head && mk) {
+                const unsigned seq = ++mk_seq;
+                std::vector<std::string> herrs((size_t) nm);
                 for (int m = 0; m < nm; ++m) {
-                    Dev& e = devs[(size_t) hg[(size_t) m]];
-                    cudaSetDevice(e.id);
-                    float* row = m == 0 ? hd.logits + (size_t) i * V : e.logits_part + (size_t) i * e.mk_vn;
-                    markov_share(row, e.mk_share, e.mk_erow, e.mk_vn, R, e.st);
-                    argmax_share(row, e.mk_vn, e.mk_v0, mk_slots + ((size_t) i * nm + m) * 4, seq, e.st);
-                    markov_pick(mk_slots + (size_t) i * nm * 4, nm, seq, e.mk_ints + i + 1, h_mk_embed, e.mk_erow, R,
-                                e.st);
+                    const int di = hg[(size_t) m];
+                    workers[(size_t) di]->submit([&, m, di, seq, seed_tok, T_out, nx] {
+                        Dev& e = devs[(size_t) di];
+                        std::string& em = herrs[(size_t) m];
+                        cudaSetDevice(e.id);
+                        if (m > 0) {
+                            if (cudaStreamWaitEvent(e.st, d.ev_out, 0) != cudaSuccess ||
+                                cudaMemcpyAsync(e.ao, d.bounce, nx, cudaMemcpyHostToDevice, e.st) != cudaSuccess) {
+                                em = "draft head copy failed";
+                                return;
+                            }
+                        } else {
+                            if (cudaMemcpyAsync(e.ao, e.x, nx, cudaMemcpyDeviceToDevice, e.st) != cudaSuccess) {
+                                em = "draft head d2d failed";
+                                return;
+                            }
+                        }
+                        Finish fn;
+                        fn.w = e.d_norm;
+                        fn.eps = g.eps;
+                        finish(e.ao, T_out, D, D, fn, e.st);
+                        if (!head_share(e, m, e.ao, T_out, em, false)) return;
+                        if (cudaMemcpyAsync(e.mk_ints, h_idx, 4, cudaMemcpyHostToDevice, e.st) != cudaSuccess ||
+                            cudaMemcpyAsync(e.mk_erow, h_mk_embed + (size_t) seed_tok * R, (size_t) R * 2,
+                                            cudaMemcpyHostToDevice, e.st) != cudaSuccess) {
+                            em = "draft markov seed failed";
+                            return;
+                        }
+                        for (int i = 0; i < T_out; ++i) {
+                            float* row = m == 0 ? hd.logits + (size_t) i * V : e.logits_part + (size_t) i * e.mk_vn;
+                            markov_share(row, e.mk_share, e.mk_erow, e.mk_vn, R, e.st);
+                            argmax_share(row, e.mk_vn, e.mk_v0, mk_slots + ((size_t) i * nm + m) * 4, seq, e.st);
+                            markov_pick(mk_slots + (size_t) i * nm * 4, nm, seq, e.mk_ints + i + 1, h_mk_embed,
+                                        e.mk_erow, R, e.st);
+                        }
+                    });
                 }
-            cudaSetDevice(hd.id);
-        } else {
-            CK(cudaMemcpyAsync(d_ints, h_idx, 4, cudaMemcpyHostToDevice, hd.st));
-            strata::dsv41k::SamplerParams sp;
-            sp.greedy = true;
-            sp.temperature = 0.0f;
-            if (drafts_q) {   // the request's own chain: draft i drawn as the model's token i would be (verify's counter + i)
-                sp.greedy = false;
-                sp.temperature = dq_temp * (q_temp_scale > 0.0f ? q_temp_scale : 1.0f);
-                sp.top_p = dq_top_p;
-                sp.top_k = dq_top_k;
-                sp.min_p = dq_min_p;
-                sp.seed = dq_seed;
+                for (int m = 0; m < nm; ++m) workers[(size_t) hg[(size_t) m]]->wait();
+                for (const std::string& em : herrs)
+                    if (!em.empty()) { err = em; return false; }
+                cudaSetDevice(hd.id);
+            } else {
+                if (can_par_head) {
+                    // Parallel head launch for sampled drafts (drafts_q) or non-split Markov!
+                    std::vector<std::string> herrs((size_t) nm);
+                    for (int m = 0; m < nm; ++m) {
+                        const int di = hg[(size_t) m];
+                        workers[(size_t) di]->submit([&, m, di, T_out, nx] {
+                            Dev& e = devs[(size_t) di];
+                            std::string& em = herrs[(size_t) m];
+                            cudaSetDevice(e.id);
+                            if (m > 0) {
+                                if (cudaStreamWaitEvent(e.st, d.ev_out, 0) != cudaSuccess ||
+                                    cudaMemcpyAsync(e.ao, d.bounce, nx, cudaMemcpyHostToDevice, e.st) != cudaSuccess) {
+                                    em = "draft head copy failed";
+                                    return;
+                                }
+                            } else {
+                                if (cudaMemcpyAsync(e.ao, e.x, nx, cudaMemcpyDeviceToDevice, e.st) != cudaSuccess) {
+                                    em = "draft head d2d failed";
+                                    return;
+                                }
+                            }
+                            Finish fn;
+                            fn.w = e.d_norm;
+                            fn.eps = g.eps;
+                            finish(e.ao, T_out, D, D, fn, e.st);
+                            if (!head_share(e, m, e.ao, T_out, em, !mk)) return;
+                        });
+                    }
+                    for (int m = 0; m < nm; ++m) workers[(size_t) hg[(size_t) m]]->wait();
+                    for (const std::string& em : herrs)
+                        if (!em.empty()) { err = em; return false; }
+                    cudaSetDevice(hd.id);
+                } else {
+                    for (int m = nm - 1; m >= 0; --m) {
+                        Dev& e = devs[(size_t) hg[(size_t) m]];
+                        cudaSetDevice(e.id);
+                        if (m > 0) {
+                            CK(cudaStreamWaitEvent(e.st, d.ev_out, 0));
+                            CK(cudaMemcpyAsync(e.ao, d.bounce, nx, cudaMemcpyHostToDevice, e.st));
+                        } else
+                            CK(cudaMemcpyAsync(e.ao, e.x, nx, cudaMemcpyDeviceToDevice, e.st));
+                        Finish fn;
+                        fn.w = e.d_norm;
+                        fn.eps = g.eps;
+                        finish(e.ao, T_out, D, D, fn, e.st);
+                        if (!head_share(e, m, e.ao, T_out, err, !mk)) return false;
+                    }
+                }
+                if (mk) {
+                    const unsigned seq = ++mk_seq;
+                    for (int m = 0; m < nm; ++m) {
+                        Dev& e = devs[(size_t) hg[(size_t) m]];
+                        cudaSetDevice(e.id);
+                        CK(cudaMemcpyAsync(e.mk_ints, h_idx, 4, cudaMemcpyHostToDevice, e.st));
+                        CK(cudaMemcpyAsync(e.mk_erow, h_mk_embed + (size_t) seed_tok * R, (size_t) R * 2,
+                                           cudaMemcpyHostToDevice, e.st));
+                    }
+                    for (int i = 0; i < T_out; ++i)
+                        for (int m = 0; m < nm; ++m) {
+                            Dev& e = devs[(size_t) hg[(size_t) m]];
+                            cudaSetDevice(e.id);
+                            float* row = m == 0 ? hd.logits + (size_t) i * V : e.logits_part + (size_t) i * e.mk_vn;
+                            markov_share(row, e.mk_share, e.mk_erow, e.mk_vn, R, e.st);
+                            argmax_share(row, e.mk_vn, e.mk_v0, mk_slots + ((size_t) i * nm + m) * 4, seq, e.st);
+                            markov_pick(mk_slots + (size_t) i * nm * 4, nm, seq, e.mk_ints + i + 1, h_mk_embed,
+                                        e.mk_erow, R, e.st);
+                        }
+                    cudaSetDevice(hd.id);
+                } else {
+                    CK(cudaMemcpyAsync(d_ints, h_idx, 4, cudaMemcpyHostToDevice, hd.st));
+                    strata::dsv41k::SamplerParams sp;
+                    sp.greedy = true;
+                    sp.temperature = 0.0f;
+                    if (drafts_q) {
+                        sp.greedy = false;
+                        sp.temperature = dq_temp * (q_temp_scale > 0.0f ? q_temp_scale : 1.0f);
+                        sp.top_p = dq_top_p;
+                        sp.top_k = dq_top_k;
+                        sp.min_p = dq_min_p;
+                        sp.seed = dq_seed;
+                    }
+                    for (int i = 0; i < T_out; ++i) {
+                        if (d_mk_head_q8 != nullptr)
+                            markov_add_q8(hd.logits + (size_t) i * V, d_mk_embed, d_mk_head_q8, d_ints + i, V, R, hd.st);
+                        else
+                            markov_add(hd.logits + (size_t) i * V, d_mk_embed, d_mk_head, d_ints + i, V, R, hd.st);
+                        if (drafts_q) {
+                            sp.counter = ctr_base + (uint64_t) i;
+                            strata::dsv41k::sample_draft(hd.logits + (size_t) i * V, 1, V, sp, d_specq + specq_off + i,
+                                                         d_ints + i + 1, hd.st);
+                        } else
+                            strata::dsv41k::sample_tokens(hd.logits + (size_t) i * V, 1, V, nullptr, 0, sp,
+                                                          d_ints + i + 1, hd.st);
+                    }
+                }
             }
-            for (int i = 0; i < T; ++i) {   // the markov bias of the token before, then that position's draft
-                if (d_mk_head_q8 != nullptr) markov_add_q8(hd.logits + (size_t) i * V, d_mk_embed, d_mk_head_q8, d_ints + i, V, R, hd.st);
-                else markov_add(hd.logits + (size_t) i * V, d_mk_embed, d_mk_head, d_ints + i, V, R, hd.st);
-                if (drafts_q) {
-                    sp.counter = dq_counter + (uint64_t) i;
-                    strata::dsv41k::sample_draft(hd.logits + (size_t) i * V, 1, V, sp, d_specq + i, d_ints + i + 1, hd.st);
-                } else
-                    strata::dsv41k::sample_tokens(hd.logits + (size_t) i * V, 1, V, nullptr, 0, sp, d_ints + i + 1, hd.st);
-            }
-        }
-        confidence(hd.x, d_mk_embed != nullptr ? d_mk_embed : h_mk_embed, d_ints, d_conf, T, D, R, d_confv, hd.st);
+            confidence(hd.x, d_mk_embed != nullptr ? d_mk_embed : h_mk_embed, d_ints, d_conf, T_out, D, R, d_confv, hd.st);
+#if defined(STRATA_METAL)
+            ds4_metal_flush();
+#endif
+            CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) (T_out + 1) * 4, cudaMemcpyDeviceToHost, hd.st));
+            CK(cudaMemcpyAsync(h_w, d_confv, (size_t) T_out * 4, cudaMemcpyDeviceToHost, hd.st));
+            CK(cudaStreamSynchronize(hd.st));
+            for (int i = 0; i <= T_out; ++i) tok_out[i] = h_idx[i];
+            for (int i = 0; i < T_out; ++i) cf_out[i] = h_w[i];
+            return true;
+        };
+
+        // Block 1: [y, noise x (T - 1)]
+        int tk[kWin];
+        tk[0] = y;
+        for (int t = 1; t < T; ++t) tk[t] = g.d_noise;
+        for (int t = 0; t < T; ++t) std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tk[t] * D, (size_t) D * 2);
+        if (!run_mtp_blocks(T, T, 0, false, 0)) return false;
         int tok[kWin + 1];
         float cf[kWin];
-#if defined(STRATA_METAL)
-        ds4_metal_flush();   // (a host read of a device result: commit the batched dispatches first)
-#endif
-        CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) (T + 1) * 4, cudaMemcpyDeviceToHost, hd.st));
-        CK(cudaMemcpyAsync(h_w, d_confv, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
-        CK(cudaStreamSynchronize(hd.st));
-        for (int i = 0; i <= T; ++i) tok[i] = h_idx[i];
-        for (int i = 0; i < T; ++i) cf[i] = h_w[i];
+        if (!run_head_and_markov(T, y, dq_counter, 0, tok, cf)) return false;
+
         if (dump_d != nullptr) {   // 'D', the block's position, y, T, then the drafts, their confidences, the hidden
             std::vector<float> xs((size_t) T * D);   // rows before the final norm; then each block's ring and stream
             CK(cudaMemcpy(xs.data(), hd.x, xs.size() * 4, cudaMemcpyDeviceToHost));
@@ -12960,6 +13289,50 @@ struct Model::Impl {
         for (int i = 0; i < T; ++i) {
             out.push_back(tok[i + 1]);
             conf.push_back(cf[i]);
+        }
+
+        // Opt-in PR #2014 2-Block Chained DSpark (DS4_DSPARK_CHAIN=1): when block 1 has high cumulative confidence,
+        // run a 2nd 2*T pass [y, d0..d(T-1), noise x (T-1)] with causal prefix [0..T-1] to draft dT..d(2T-1)!
+        static const int chain_mode = [] {
+            const char* e = std::getenv("DS4_DSPARK_CHAIN");
+            return (e != nullptr && *e) ? std::atoi(e) : 0;
+        }();
+        static const float chain_cum_thr = [] {
+            const char* e = std::getenv("DS4_DSPARK_CHAIN_CUM");
+            return (e != nullptr && *e) ? (float) std::atof(e) : 0.25f;
+        }();
+        static const float chain_c4_thr = [] {
+            const char* e = std::getenv("DS4_DSPARK_CHAIN_C4");
+            return (e != nullptr && *e) ? (float) std::atof(e) : 0.60f;
+        }();
+        static const float chain_scale = [] {
+            const char* e = std::getenv("DS4_DSPARK_CHAIN_SCALE");
+            return (e != nullptr && *e) ? (float) std::atof(e) : 0.90f;
+        }();
+        const int lim2 = (max_drafts > 0) ? std::min(2 * T, max_drafts) : (2 * T);
+        const int T2_out = lim2 - T;
+        if (chain_mode > 0 && dump_d == nullptr && T >= 2 && T2_out > 0 && 2 * T <= kWin &&
+            p0 + 2 * T <= o.max_context) {
+            float cum_b1 = 1.0f;
+            for (int i = 0; i < T; ++i) cum_b1 *= cf[i];
+            if (cum_b1 >= chain_cum_thr && cf[T - 1] >= chain_c4_thr) {
+                const int T2 = 2 * T;
+                int tk2[kWin];
+                tk2[0] = y;
+                for (int i = 0; i < T; ++i) tk2[1 + i] = tok[1 + i];
+                for (int i = T + 1; i < T2; ++i) tk2[i] = g.d_noise;
+                for (int t = 0; t < T2; ++t)
+                    std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tk2[t] * D, (size_t) D * 2);
+                const int chain_pfx = (chain_mode == 1) ? T : 0;
+                if (!run_mtp_blocks(T2, T2_out, T, true, chain_pfx)) return false;
+                int tok2[kWin + 1];
+                float cf2[kWin];
+                if (!run_head_and_markov(T2_out, tok[T], dq_counter + (uint64_t) T, T, tok2, cf2)) return false;
+                for (int i = 0; i < T2_out; ++i) {
+                    out.push_back(tok2[i + 1]);
+                    conf.push_back(cf2[i] * chain_scale);
+                }
+            }
         }
         return true;
     }
@@ -13023,6 +13396,8 @@ struct Model::Impl {
         dp.async = dnm > 1 || par || !sync_decode;   // (a multi step's rows always on the async path)
         for (int i = 0; i < g.n_mtp && dp.async; ++i) {
             const int il = g.nl + i;
+            dp.seq[il] = 0;
+            if (host_free_mtp(L[(size_t) il])) continue;
             dp.seq[il] = ++seq_issued;
             layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
         }
@@ -15887,6 +16262,7 @@ struct Model::Impl {
         fk.eps = g.eps;
         fk.rd = g.rd;
         fk.pos = (int) p0;
+        if (l.mtp && d.mtp_pos_ptr != nullptr) fk.pos_ptr = d.mtp_pos_ptr;
         fk.freqs = freqs;
         fk.quant = 1;
         fk.dst = d.ext + (size_t) g.win * HD;
@@ -15900,7 +16276,7 @@ struct Model::Impl {
             if (l.mtp) {
                 ar.win0[t] = 0;
                 ar.nwin[t] = (int) std::min<int64_t>(g.win, p0);
-                ar.nsel[t] = T;
+                ar.nsel[t] = (mtp_chain_prefix > 0 && t < mtp_chain_prefix) ? (t + 1) : T;
                 continue;
             }
             const int first = (int) std::max<int64_t>(g.win - p0, t + 1);   // ext row of position max(0, p - win + 1)
@@ -16091,6 +16467,7 @@ struct Model::Impl {
             Finish fo;
             fo.rd = g.rd;
             fo.pos = (int) p0;
+            if (l.mtp && d.mtp_pos_ptr != nullptr) fo.pos_ptr = d.mtp_pos_ptr;
             fo.vpp = NHL;
             fo.freqs = freqs;
             fo.inverse = 1;
@@ -16300,7 +16677,7 @@ struct Model::Impl {
             if (l.kv_src) j[nj++] = job(l.c_wkv, d.x, d.ckr, T, D, HD);
             if (l.kv_src && l.ratio > 1) j[nj++] = job(l.c_wgate, d.x, d.cgr, T, D, HD);
             if (!mv_n(d, j, nj, err)) return false;
-            if (l.wqa_sharded) allreduce_chunks(d.qr, (size_t) T * (size_t) g.q_lora, ag, mi, d.ar_seq, d.xcnt, s);
+            if (l.wqa_sharded) allreduce_chunks(d.qr, (size_t) T * (size_t) g.q_lora, ag, mi, d.ar_seq, d.xcnt, s, d.mtp_ar_ptr, &d.mtp_ar_off);
         }
         dump_sub(d, "qr_raw", l.il, p0, T, d.qr, (size_t) T * g.q_lora * 4);
         dump_sub(d, "kvr_raw", l.il, p0, T, d.kvr, (size_t) T * HD * 4);
@@ -16314,6 +16691,7 @@ struct Model::Impl {
             Finish fr;
             fr.rd = g.rd;
             fr.pos = (int) p0;
+            if (l.mtp && d.mtp_pos_ptr != nullptr) fr.pos_ptr = d.mtp_pos_ptr;
             fr.vpp = NHL;
             fr.freqs = freqs;
             if (wp.nrow == 0) finish(d.q, T * NHL, HD, HD, fr, s);
@@ -16345,7 +16723,11 @@ struct Model::Impl {
             if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
         } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
         dump_sub(d, "ao", l.il, p0, T, d.ao, (size_t) T * D * 4);
-        if (nm > 1) allreduce(d.ao, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
+        if (nm > 1) {
+            const unsigned sq_ar = ++d.ar_seq;
+            const unsigned off_ar = d.mtp_ar_ptr != nullptr ? ++d.mtp_ar_off : 0u;
+            allreduce(d.ao, T * D, ag, mi, sq_ar, d.xcnt, s, d.mtp_ar_ptr, off_ar);
+        }
         hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
@@ -16372,8 +16754,9 @@ struct Model::Impl {
             const unsigned sq = wp.seq[l.il];
             const int slot = (int) (sq % kRing);
             const bool lead = mi == 0;
+            const bool use_host = lead && sq != 0;
             int na[2] = {0, 0};   // lookahead: the next layers' guesses (their gate on this FFN input), published below
-            for (int a = 1; lead && a <= std::min(2, ahead_mode); ++a) {
+            for (int a = 1; use_host && a <= std::min(2, ahead_mode); ++a) {
                 const Layer* nx = ahead_layer(L0, a);
                 if (nx == nullptr) break;
                 const int m = a == 1 ? std::max(1, std::min(kAhead1, nx->k_exp + ahead_extra)) : std::min(kPicks, nx->k_exp);
@@ -16384,10 +16767,12 @@ struct Model::Impl {
                 na[a - 1] = m;
             }
             route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
-                          d.plan_ptr, lead ? reqs + slot : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, na[0],
+                          d.plan_ptr, use_host ? reqs + slot : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, na[0],
                           na[1]);
-            if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
-            swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
+            if (!gg::mv_swiglu(l.s1, l.s3, d.x, T, (size_t) D, g.lim, d.sh, (size_t) FF, s)) {
+                if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
+                swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
+            }
             if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
             prof_mark(d, 2);
             const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
@@ -16395,8 +16780,8 @@ struct Model::Impl {
                 x3::MoeArgs ma;
                 ma.plan_ptr = d.plan_ptr;
                 ma.plan_w = d.rw;
-                ma.cpu_part = lead ? resps[slot].part[0] : nullptr;
-                ma.cpu_flag = lead ? &resps[slot].cpu[0] : nullptr;
+                ma.cpu_part = use_host ? resps[slot].part[0] : nullptr;
+                ma.cpu_flag = use_host ? &resps[slot].cpu[0] : nullptr;
                 ma.lay = lay;
                 ma.k = l.k_exp;
                 ma.n_embd = D;
@@ -16434,7 +16819,7 @@ struct Model::Impl {
                     m2.plan_ptr = LD.plan2;
                     gg::moe_gate_up(m2, d.x, d.xg, s);
                 }
-                if (lead) wait_seq(&resps[slot].seq, sq, s);
+                if (use_host) wait_seq(&resps[slot].seq, sq, s);
                 const double m2 = tlog2 ? now_ms() : 0.0;
                 prof_mark(d, 4);
                 if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
@@ -16465,10 +16850,10 @@ struct Model::Impl {
                 wa.n_groups = d.n_groups;
                 wa.plan_ptr = d.plan_ptr;
                 wa.plan_w = d.rw;
-                wa.cpu_part = lead ? &resps[slot].part[0][0] : nullptr;
+                wa.cpu_part = use_host ? &resps[slot].part[0][0] : nullptr;
                 wa.cpu_stride = kMaxDim;
-                wa.cpu_flag = lead ? resps[slot].cpu : nullptr;
-                wa.wait_ptr = lead ? &resps[slot].seq : nullptr;
+                wa.cpu_flag = use_host ? resps[slot].cpu : nullptr;
+                wa.wait_ptr = use_host ? &resps[slot].seq : nullptr;
                 wa.wait_val = sq;
                 wa.x = d.x;
                 wa.x_stride = (size_t) D;
@@ -16489,7 +16874,11 @@ struct Model::Impl {
                 }
             }
             if (lead) st.experts += (int64_t) T * l.k_exp;
-            if (nm > 1) allreduce(d.moe_out, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
+            if (nm > 1) {
+                const unsigned sq_ar = ++d.ar_seq;
+                const unsigned off_ar = d.mtp_ar_ptr != nullptr ? ++d.mtp_ar_off : 0u;
+                allreduce(d.moe_out, T * D, ag, mi, sq_ar, d.xcnt, s, d.mtp_ar_ptr, off_ar);
+            }
             hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
             std::swap(d.h, d.h2);
             CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
@@ -16509,8 +16898,10 @@ struct Model::Impl {
             run_gate(l, d.x, D, T, d.glog, s);
             route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
                           d.plan_ptr, nullptr, 0u, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, 0, 0);
-            if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
-            swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
+            if (!gg::mv_swiglu(l.s1, l.s3, d.x, T, (size_t) D, g.lim, d.sh, (size_t) FF, s)) {
+                if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
+                swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
+            }
             if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
             if (T == 1) {
                 x3::MoeArgs ma;
@@ -16583,7 +16974,11 @@ struct Model::Impl {
         CK(cudaMemcpyAsync(h_x, d.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaEventRecord(d.ev, s));
         // the shared expert while the host looks at the picks
-        if (!mv(d, {job(l.s1, d.x, d.sg, T, D, g.ff), job(l.s3, d.x, d.su, T, D, g.ff)}, err)) return false;
+        const bool dbg_moe = ds4_dbg("DS4_DBG_MOE");
+        const bool fused_sh = !dbg_moe && gg::mv_swiglu(l.s1, l.s3, d.x, T, (size_t) D, g.lim, d.sh, (size_t) g.ff, s);
+        if (!fused_sh) {
+            if (!mv(d, {job(l.s1, d.x, d.sg, T, D, g.ff), job(l.s3, d.x, d.su, T, D, g.ff)}, err)) return false;
+        }
 #if defined(STRATA_METAL)
         int la_n = 0;   // the next layers' guessed picks (their gate on this FFN input), on the GPU: a gemv and a route a layer
         if (T == 1 && la_enabled()) {
@@ -16601,9 +16996,9 @@ struct Model::Impl {
             if (la_n > 0) CK(cudaEventRecord(d.ev2, s));
         }
 #endif
-        if (ds4_dbg("DS4_DBG_MOE")) { dbg_nf("x", l.il, d.x, (size_t) T * D); dbg_nf("sg", l.il, d.sg, (size_t) T * g.ff); dbg_nf("su", l.il, d.su, (size_t) T * g.ff);
+        if (dbg_moe) { dbg_nf("x", l.il, d.x, (size_t) T * D); dbg_nf("sg", l.il, d.sg, (size_t) T * g.ff); dbg_nf("su", l.il, d.su, (size_t) T * g.ff);
             std::fprintf(stderr, "DBG s1 fmt=%d K=%d k=%d n=%d ld=%d raw=%p\n", l.s1.fmt, l.s1.K, l.s1.k, l.s1.n, l.s1.ld, (void*) l.s1.raw); }
-        swiglu(d.sg, d.su, T * g.ff, g.lim, d.sh, s);
+        if (!fused_sh) swiglu(d.sg, d.su, T * g.ff, g.lim, d.sh, s);
         if (ds4_dbg("DS4_DBG_MOE")) dbg_nf("sh", l.il, d.sh, (size_t) T * g.ff);
         if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, g.ff, D)}, err)) return false;
         const double tw = now_ms();

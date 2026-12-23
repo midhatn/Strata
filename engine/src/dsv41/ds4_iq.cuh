@@ -131,12 +131,21 @@ struct MvJob {
     int type = 0, k = 0, n = 0, ncol = 1;
     const int8_t* xq = nullptr;
     const float* xd = nullptr;
+    const float2* xds = nullptr;   // optional precomputed {xd, sum(xq)} per 32-element sub-block (Q5_K fast path)
     float* y = nullptr;
     size_t ycs = 0;
     const float* bias = nullptr;
     float alpha = 1.0f;
 };
 bool mv(const MvJob* jobs, int n, cudaStream_t s);
+/// Fused Q5_K shared-expert gate+up+SwiGLU: out[c][r] = swiglu((w1[r] . x_c), (w3[r] . x_c), limit).
+/// Returns false when geometry/alignment is not covered (caller falls back to separate mv + swiglu).
+bool mv_q5k_swiglu(const uint8_t* w1, size_t ld1, const uint8_t* w3, size_t ld3,
+                   int k, int n, int ncol, float limit,
+                   const int8_t* xq, const float* xd, const float2* xds,
+                   float* out, size_t ocs, cudaStream_t s);
+/// Pre-initialize Volta sm_70 v100_moe LUTs and tile rings on the current device before expert placement.
+void prepare_v100_moe(cudaStream_t s);
 
 /// n rows of k values of a matrix of the type (ld bytes a row) as BF16 (bf16) or F16 bits, dst[n][k]: the chunked prompt path's
 /// dense GEMM operand.  false: a type not covered.
