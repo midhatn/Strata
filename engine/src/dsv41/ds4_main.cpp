@@ -1836,13 +1836,14 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const int vmax = std::max(1, m.verify_max());
             static const int pipe_bs_env = [] {
                 const char* v = std::getenv("DS4_PIPE_BS");
-                return v != nullptr ? std::atoi(v) : 8;
+                return v != nullptr ? std::atoi(v) : 16;
             }();
             const size_t bs_cap = (size_t) std::clamp(pipe_bs_env > 0 ? pipe_bs_env : vmax, 1, vmax);
-            const bool cold_fill = pipe_q.empty() && pipe_wait.size() <= (size_t) nsl * bs_cap;
-            const size_t target_bs = cold_fill ? std::max<size_t>(1, (pipe_wait.size() + (size_t) nsl - 1) / (size_t) nsl) : bs_cap;
+            size_t n_active = pipe_wait.size();
+            for (const PipeGroup& pg : pipe_q) n_active += pg.acts.size();
+            const size_t bs_eff = std::max<size_t>(1, std::min<size_t>(bs_cap, (n_active + (size_t) nsl - 1) / (size_t) nsl));
             while ((int) pipe_q.size() < nsl && !pipe_wait.empty()) {
-                const size_t bs = std::min<size_t>(std::min<size_t>(bs_cap, target_bs), pipe_wait.size());
+                const size_t bs = std::min<size_t>(bs_eff, pipe_wait.size());
                 std::vector<Act*> grp;
                 grp.reserve(bs);
                 for (size_t i = 0; i < bs; ++i) {

@@ -13149,7 +13149,7 @@ struct Model::Impl {
     // place, the CPU lane's streamed in batches).  kv_only (a long prompt's first pass, Run::stop): only what the layers
     // after it read of these rows - its compressed KV and index keys - and nothing of its own attention or experts
     bool layer_chunk(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, Streamer& S, std::string& err,
-                     bool kv_only = false) {
+                     bool kv_only = false, int sr_mode = 0, int64_t sr_p0_full = 0, int sr_T_full = 0) {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
         Chunk& c = *chunks[(size_t) l.dev];
@@ -13342,7 +13342,11 @@ struct Model::Impl {
                 fc.pdst = sr.ckv[(size_t) l.dev] + (size_t) g_first * ckv_rb();
                 fc.pdst_stride = (long long) ckv_rb();
                 finish(const_cast<float*>(latent), ng, HD, HD, fc, s);
-                if (mi == 0 && sr.remote) {   // the new rows for the other groups' readers (kSrChunkSlots ring)
+            }
+            if (l.kv_src && mi == 0 && sr.remote && sr_mode != 1) {   // broadcast full chunk once (deferring cut_r Call 1 to Call 2)
+                const int64_t gp0 = sr_mode == 2 ? sr_p0_full / R : g_first;
+                const int gng = sr_mode == 2 ? (int) std::max<int64_t>(0, (sr_p0_full + sr_T_full) / R - gp0) : ng;
+                if (gng > 0) {
                     const int slot = wp.k % Src::kSrChunkSlots;
                     if (wp.k >= Src::kSrChunkSlots) {
                         const unsigned prev_win = wp.win - (unsigned) Src::kSrChunkSlots;
@@ -13352,14 +13356,14 @@ struct Model::Impl {
                         }
                     }
                     Xfer x;
-                    x.src[0] = fc.pdst;
+                    x.src[0] = sr.ckv[(size_t) l.dev] + (size_t) gp0 * ckv_rb();
                     x.dst[0] = sr.stage(slot);
-                    x.bytes[0] = (size_t) ng * ckv_rb();
+                    x.bytes[0] = (size_t) gng * ckv_rb();
                     x.n = 1;
                     if (l.owns_k && srcs[(size_t) l.ik_src].ik[(size_t) l.dev] != nullptr) {
-                        x.src[1] = srcs[(size_t) l.ik_src].ik[(size_t) l.dev] + (size_t) g_first * ik_rb();
+                        x.src[1] = srcs[(size_t) l.ik_src].ik[(size_t) l.dev] + (size_t) gp0 * ik_rb();
                         x.dst[1] = sr.stage(slot) + x_cap() * ckv_rb();
-                        x.bytes[1] = (size_t) ng * ik_rb();
+                        x.bytes[1] = (size_t) gng * ik_rb();
                         x.n = 2;
                     }
                     xfer_put(x, sr.flag(slot), wp.win, d.xcnt, s);
@@ -13660,7 +13664,7 @@ struct Model::Impl {
         if (il == run.yoco) {
             WinPlan w0 = wp;
             w0.snap_n = 0;
-            if (!layer_chunk(L0, mi, p0, r0, w0, S, err, true)) return false;
+            if (!layer_chunk(L0, mi, p0, r0, w0, S, err, true, /*sr_mode=*/1)) return false;
         }
         Chunk& c = *chunks[(size_t) member(L0, mi).dev];
         float* const h0 = c.h;
@@ -13674,7 +13678,8 @@ struct Model::Impl {
                 w1.snap_t[w1.snap_n] = wp.snap_t[i] - r0;
                 w1.snap_ix[w1.snap_n++] = wp.snap_ix[i];
             }
-        const bool ok = layer_chunk(L0, mi, p0 + r0, T - r0, w1, S, err);
+        const bool ok = layer_chunk(L0, mi, p0 + r0, T - r0, w1, S, err, false,
+                                    il == run.yoco ? 2 : 0, p0, T);
         c.h = h0;
         c.pre = pre0;
         return ok;

@@ -14,29 +14,40 @@ constexpr int kWinEnt = kMaxWinTokens * 8;
 // the entries grouped by expert slot (in order of first appearance), each group's members in entry order (t * 8 + i)
 // (the tables in shared memory: as locals they were a 2.6 KB stack a thread, which the driver reserves for every thread
 // the device can hold - ~420 MB on a V100 - and a launch failed "out of memory" once the expert pool had the rest)
+constexpr int kHash = 1024;   // >= 2 * kWinEnt (load factor <= 0.5)
+
 __global__ void moe_win_group_kernel(const MoeWin w) {
     __shared__ unsigned long long gp[kWinEnt], pp[kWinEnt];
-    __shared__ int cnt[kWinEnt], gof[kWinEnt], fill[kWinEnt + 1];
-    for (int e = (int) threadIdx.x; e < w.T * 8; e += (int) blockDim.x)
+    __shared__ int cnt[kWinEnt], gof[kWinEnt], fill[kWinEnt + 1], htab[kHash];
+    const int nent = w.T * 8;
+    for (int e = (int) threadIdx.x; e < nent; e += (int) blockDim.x)
         pp[e] = (e & 7) < w.k ? w.plan_ptr[e] : 0ull;
+    for (int h = (int) threadIdx.x; h < kHash; h += (int) blockDim.x)
+        htab[h] = -1;
     __syncthreads();
     if (threadIdx.x != 0) return;
     int ng = 0;
-    for (int t = 0; t < w.T; ++t)
-        for (int i = 0; i < 8; ++i) {
-            const int e = t * 8 + i;
-            gof[e] = -1;
-            const unsigned long long p = pp[e];
-            if (p == 0ull) continue;
-            int g = 0;
-            while (g < ng && gp[g] != p) ++g;
-            if (g == ng) {
+    for (int e = 0; e < nent; ++e) {
+        gof[e] = -1;
+        const unsigned long long p = pp[e];
+        if (p == 0ull) continue;
+        unsigned h = (unsigned) ((p >> 8) ^ (p >> 18)) & (kHash - 1);
+        int g;
+        for (;;) {
+            g = htab[h];
+            if (g < 0) {
+                g = ng;
+                htab[h] = g;
                 gp[ng] = p;
                 cnt[ng++] = 0;
+                break;
             }
-            ++cnt[g];
-            gof[e] = g;
+            if (gp[g] == p) break;
+            h = (h + 1u) & (kHash - 1);
         }
+        ++cnt[g];
+        gof[e] = g;
+    }
     fill[0] = 0;
     for (int g = 0; g < ng; ++g) {
         w.grp_ptr[g] = gp[g];
@@ -44,7 +55,7 @@ __global__ void moe_win_group_kernel(const MoeWin w) {
         fill[g + 1] = fill[g] + cnt[g];
     }
     w.grp_start[ng] = fill[ng];
-    for (int e = 0; e < w.T * 8; ++e)
+    for (int e = 0; e < nent; ++e)
         if (gof[e] >= 0) w.grp_ent[fill[gof[e]]++] = e;
     *w.n_groups = ng;
 }

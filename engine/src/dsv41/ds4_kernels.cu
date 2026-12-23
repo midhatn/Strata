@@ -3004,10 +3004,14 @@ bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, con
     if (d != 512 || a.gen != 0 || T < 1 || T > kWin || scr == nullptr || scr->rows == nullptr || T > scr->max_t ||
         sel_stride > scr->cap)
         return false;
-    strata_ds4_launch(unpack_sel_rows_kernel, dim3(cdiv(sel_stride, kStage), T), kThreads, 0, s, c, sel, sel_stride, a,
-                      scr->cap, scr->rows);
+    int nsel_max = 0;
+    for (int t = 0; t < T; ++t)
+        if (a.nsel[t] > nsel_max) nsel_max = a.nsel[t];
+    if (nsel_max > 0)
+        strata_ds4_launch(unpack_sel_rows_kernel, dim3(cdiv(nsel_max, kStage), T), kThreads, 0, s, c, sel, sel_stride, a,
+                          scr->cap, scr->rows);
 #if !defined(STRATA_USE_HIP)
-    if (one)
+    if (one && T == 1)   // (V100: prefetch-8 pays only at T == 1, not batched multi-query T >= 2)
         strata_ds4_launch(sparse_attn_kernel<true, 8>, dim3(heads, T), kThreads, 0, s, q, win, scr->rows, nullptr,
                           scr->cap, a, sink, heads, d, scale, out);
     else
