@@ -806,8 +806,9 @@ struct Dev {
     uint16_t *mk_share = nullptr, *mk_erow = nullptr;
     int* mk_ints = nullptr;
     int mk_v0 = 0, mk_vn = 0;
-    uint8_t* hand = nullptr;
-    unsigned* hand_flag = nullptr;
+    static constexpr int kMaxPasses = 4;
+    uint8_t* hand[kMaxPasses] = {};
+    unsigned* hand_flag[kMaxPasses] = {};
     unsigned long long* grp_ptr = nullptr;
     int *grp_start = nullptr, *grp_ent = nullptr, *n_groups = nullptr;
     // the prompt path's borrowed room (Chunk::borrow): the last tail_k VRAM slots of each of the device's layers, one
@@ -891,10 +892,11 @@ struct Chunk {
         if (f32_w) cudaFree(f32_w);
         if (f32_x) cudaFree(f32_x);
     }
-    // host-mapped: a chunk's hand-off to the next group (h | pre | topk | cand), two in flight (slot = chunk % 2), each
-    // with its flag, and the next group's members' acknowledgements [slot][member] (32 apart)
-    uint8_t* hand[2] = {nullptr, nullptr};
-    unsigned* hand_flag[2] = {nullptr, nullptr};
+    // host-mapped: a chunk's hand-off to the next group (h | pre | topk | cand), indexed by [pass * 2 + slot],
+    // each with its flag, and the next group's members' acknowledgements [pass * 2 + slot][member] (32 apart)
+    int n_exits = 0;
+    std::vector<uint8_t*> hand;
+    std::vector<unsigned*> hand_flag;
     unsigned* hand_ack = nullptr;
     unsigned arb_seq = 0;        // the group's chunk all-reduces
     // pinned, two chunks in flight: the embedding rows (the first layer's device), the Engram rows (an Engram layer's)
@@ -1001,7 +1003,7 @@ struct Layer {
     // its group (tensor parallel: nm members, each a copy of the device state in mates, member mi's share of the
     // heads, of wo_a's groups, of wo_b's rows and of the FFNs: gate / up columns, down rows; its part of an expert
     // laid out as hlay, hblob bytes - the host state, the CPU lane and the full blob layout stay with member 0)
-    int grp = 0, nm = 1, mi = 0;
+    int grp = 0, nm = 1, mi = 0, pass = 0;
     std::vector<Layer> mates;
     x3::ExpertLayout hlay;
     size_t hblob = 0;
@@ -1112,14 +1114,15 @@ struct Src {
     bool remote = false;
     uint8_t* x_stage = nullptr;
     unsigned* x_flag = nullptr;
-    // pipelined chunks: a second staging slot (slot 1; slot 0 is x_stage), its flag, and the readers' acknowledgements
-    // [slot][device] (32 apart); readers: the devices outside the source's group that read it
-    uint8_t* x_stage1 = nullptr;
-    unsigned* x_flag1 = nullptr;
+    // pipelined chunks: kSrChunkSlots staging slots (separate from decode x_stage/x_flag) and per-slot reader acks
+    // [slot][device] (32 apart) so 2-pass interleaved YOCO pipelines all groups without upstream stalls
+    static constexpr int kSrChunkSlots = 16;
+    uint8_t* c_stage[kSrChunkSlots] = {};
+    unsigned* c_flag[kSrChunkSlots] = {};
     unsigned* x_ack = nullptr;
     std::vector<int> readers;
-    uint8_t* stage(int slot) const { return slot ? x_stage1 : x_stage; }
-    unsigned* flag(int slot) const { return slot ? x_flag1 : x_flag; }
+    uint8_t* stage(int slot) const { return c_stage[slot % kSrChunkSlots]; }
+    unsigned* flag(int slot) const { return c_flag[slot % kSrChunkSlots]; }
 };
 
 // a host thread that enqueues one device's work (threads mode)
@@ -1345,6 +1348,8 @@ struct Model::Impl {
     std::atomic<int> lm_layers{0};           // (layer-major) the layers every chunk went through
     WinPlan wplan;
     int head_dev = 0;
+    int max_passes = 1;
+    std::vector<int> grp_passes, grp_exits;
     x3::Mat head;
     float* norm_w = nullptr;          // on the head device
     // the drafter: main_proj / main_norm (on its first block's device), its final norm, the markov head and the
@@ -3389,6 +3394,55 @@ struct Model::Impl {
                     if (*q == ',') ++q;
                 }
             }
+            // DS4_YOCO_2PASS=1 (opt-in, ignored if DS4_SPLIT is explicitly set): 2-pass interleaved YOCO layout
+            // puts encoder layers [0..yl] evenly across all groups in Pass 0 (with YOCO KV source yl at end of Pass 0
+            // on the last group so pre-cut chunks run as a pure 1-pass linear pipeline across all GPUs!) and decoder
+            // layers [yl+1..nl-1] across all groups in Pass 1 while preserving per-group VRAM balance.
+            const bool yoco_2pass = std::getenv("DS4_YOCO_2PASS") != nullptr && std::atoi(std::getenv("DS4_YOCO_2PASS")) != 0;
+            if (yoco_2pass && std::getenv("DS4_SPLIT") == nullptr && groups.size() >= 2 && (int) g.ratios.size() >= g.nl) {
+                int yl = -1;
+                for (int il = 0; il < g.nl && yl < 0; ++il)
+                    if (g.ratios[(size_t) il] == 1) yl = il;
+                if (yl > 0 && yl + 1 < g.nl) {
+                    const int G = (int) groups.size();
+                    const int enc = yl + 1, dec = g.nl - enc;
+                    std::vector<int> p0c((size_t) G, 0), p1c((size_t) G, 0);
+                    if (G == 4 && g.nl == 40 && yl == 20) {
+                        // Exact balanced 2-pass for 40L DeepSeek-V4.1 on 4 TP pairs:
+                        // Pass 0 (0..20): 5,5,5,6 (equal 5 MoE encoder layers/pair + L20 KV-only on G3 pre-cut)
+                        // Pass 1 (21..39): 3,6,6,4 -> totals (8,11,11,10), protecting G0 (MTP) & G3 (head) VRAM
+                        p0c = {5, 5, 5, 6};
+                        p1c = {3, 6, 6, 4};
+                    } else {
+                        for (int gi = 0; gi < G; ++gi) p0c[(size_t) gi] = enc / G + (gi >= G - (enc % G) ? 1 : 0);
+                        const int dg_auto = std::getenv("DS4_DSPARK_GROUP")
+                                                ? std::clamp(std::atoi(std::getenv("DS4_DSPARK_GROUP")), 0, G - 1)
+                                                : 0;
+                        int rem_dec = dec;
+                        for (int gi = 0; gi < G; ++gi) {
+                            const int want = (gi == dg_auto && g.n_mtp > 0) ? std::max(1, dec / G - 2) : dec / G;
+                            p1c[(size_t) gi] = std::min(rem_dec, want);
+                            rem_dec -= p1c[(size_t) gi];
+                        }
+                        for (int gi = G - 1; gi >= 0 && rem_dec > 0; --gi) {
+                            if (gi == dg_auto && g.n_mtp > 0 && G > 1) continue;
+                            ++p1c[(size_t) gi];
+                            --rem_dec;
+                        }
+                        if (rem_dec > 0) p1c[(size_t) G - 1] += rem_dec;
+                    }
+                    int il = 0;
+                    for (int gi = 0; gi < G; ++gi)
+                        for (int j = 0; j < p0c[(size_t) gi] && il < g.nl; ++j) L[(size_t) il++].grp = gi;
+                    for (int gi = 0; gi < G; ++gi)
+                        for (int j = 0; j < p1c[(size_t) gi] && il < g.nl; ++j) L[(size_t) il++].grp = gi;
+                    for (; il < g.nl; ++il) L[(size_t) il].grp = G - 1;
+                    std::string sdesc;
+                    for (int gi = 0; gi < G; ++gi) sdesc += (gi ? "," : "") + std::to_string(p0c[(size_t) gi]);
+                    for (int gi = 0; gi < G; ++gi) sdesc += "," + std::to_string(p1c[(size_t) gi]) + "@" + std::to_string(gi);
+                    std::fprintf(stderr, "ds4: DS4_YOCO_2PASS=1 interleaved 2-pass split: %s (yoco=%d)\n", sdesc.c_str(), yl);
+                }
+            }
             // DS4_SPLIT=a,b,.. or a@g0,b@g1,..: the trunk layers each group takes
             if (const char* sp = std::getenv("DS4_SPLIT")) {
                 int il = 0, seq_gi = 0;
@@ -3413,6 +3467,29 @@ struct Model::Impl {
                 for (Layer& l : L)
                     if (l.mtp) l.grp = gi;
             }
+            // Compute per-layer pass index (contiguous run ordinal on l.grp) and per-group exit count for multi-pass handoffs
+            grp_passes.assign(groups.size(), 0);
+            grp_exits.assign(groups.size(), 0);
+            max_passes = 1;
+            for (int il = 0; il < g.nl; ++il) {
+                Layer& l = L[(size_t) il];
+                if (il == 0 || L[(size_t) il - 1].grp != l.grp) {
+                    l.pass = grp_passes[(size_t) l.grp]++;
+                } else {
+                    l.pass = L[(size_t) il - 1].pass;
+                }
+                max_passes = std::max(max_passes, grp_passes[(size_t) l.grp]);
+                if (il + 1 < g.nl && L[(size_t) il + 1].grp != l.grp)
+                    grp_exits[(size_t) l.grp] = std::max(grp_exits[(size_t) l.grp], l.pass + 1);
+            }
+            if (max_passes > Dev::kMaxPasses) {
+                err = "DS4_SPLIT has " + std::to_string(max_passes) + " passes on one group (max " +
+                      std::to_string(Dev::kMaxPasses) + ")";
+                return false;
+            }
+            if (max_passes > 1)
+                std::fprintf(stderr, "ds4: multi-pass layer split active (max_passes=%d; per-pass handoff slots + %d-slot remote KV ring)\n",
+                             max_passes, Src::kSrChunkSlots);
             const bool dspark_tp = std::getenv("DS4_DSPARK_TP") != nullptr && std::atoi(std::getenv("DS4_DSPARK_TP")) != 0;
             for (Layer& l : L) {
                 l.dev = groups[(size_t) l.grp].mem[0];
@@ -3627,10 +3704,15 @@ struct Model::Impl {
             }
             if ((int) di == head_dev && !dalloc(d, d.logits, (size_t) kWin * g.vocab, err)) return false;
             if (!halloc(d.bounce, bounce_bytes(), err)) return false;
-            if (!dalloc(d, d.xcnt, 4, err) || !dalloc(d, d.hccnt, kWin, err) || !hmap(d.hand, bounce_bytes(), err) || !hmap(d.hand_flag, 32, err) ||
+            const int np = d.grp < (int) grp_passes.size() ? std::max(1, grp_passes[(size_t) d.grp]) : 1;
+            if (!dalloc(d, d.xcnt, 4, err) || !dalloc(d, d.hccnt, kWin, err) ||
                 !dalloc(d, d.grp_ptr, P, err) || !dalloc(d, d.grp_start, P + 1, err) || !dalloc(d, d.grp_ent, P, err) ||
                 !dalloc(d, d.n_groups, 4, err))
                 return false;
+            for (int pp = 0; pp < np; ++pp) {
+                if (!hmap(d.hand[pp], bounce_bytes(), err) || !hmap(d.hand_flag[pp], 32, err)) return false;
+                std::memset(d.hand_flag[pp], 0, 32 * sizeof(unsigned));
+            }
             if (g.n_mtp > 0 && !dalloc(d, d.tap, (size_t) tap_cap * D, err)) return false;
             if ((g.n_mtp > 0 || tight_prof().suffix_lookahead) && (int) di == head_dev &&
                 (!dalloc(d, d_confv, kWin, err) || !dalloc(d, d_ints, (size_t) 4 * kWin, err) || !dalloc(d, d_specq, kWin, err)))
@@ -3657,12 +3739,20 @@ struct Model::Impl {
             }
         }
         for (Src& sr : srcs) {
-            if (sr.remote && (!hmap(sr.x_stage, x_cap() * (ckv_rb() + ik_rb()), err) || !hmap(sr.x_flag, 32, err)))
-                return false;
-            if (sr.remote && chunk > 0 &&
-                (!hmap(sr.x_stage1, x_cap() * (ckv_rb() + ik_rb()), err) || !hmap(sr.x_flag1, 32, err) ||
-                 !hmap(sr.x_ack, (size_t) 2 * devs.size() * 32, err)))
-                return false;
+            if (sr.remote) {
+                if (!hmap(sr.x_stage, x_cap() * (ckv_rb() + ik_rb()), err) || !hmap(sr.x_flag, 32, err))
+                    return false;
+                std::memset(sr.x_flag, 0, 32 * sizeof(unsigned));
+            }
+            if (sr.remote && chunk > 0) {
+                for (int sl = 0; sl < Src::kSrChunkSlots; ++sl) {
+                    if (!hmap(sr.c_stage[sl], x_cap() * (ckv_rb() + ik_rb()), err) || !hmap(sr.c_flag[sl], 32, err))
+                        return false;
+                    std::memset(sr.c_flag[sl], 0, 32 * sizeof(unsigned));
+                }
+                if (!hmap(sr.x_ack, (size_t) Src::kSrChunkSlots * devs.size() * 32, err)) return false;
+                std::memset(sr.x_ack, 0, (size_t) Src::kSrChunkSlots * devs.size() * 32 * sizeof(unsigned));
+            }
             const int sg = L[(size_t) sr.layer].grp;
             for (size_t di = 0; di < devs.size(); ++di)
                 if ((sr.ckv[di] != nullptr || sr.ik[di] != nullptr) && devs[di].grp != sg) sr.readers.push_back((int) di);
@@ -4623,16 +4713,28 @@ struct Model::Impl {
                 err = "cuBLAS on CUDA" + std::to_string(d.id);
                 return false;
             }
-            // (the hand-offs between groups: none where one group holds every layer - a chunk's h alone is 80 KB a row)
-            const bool hands = d.mi == 0 && groups.size() > 1;
+            // (the hand-offs between groups: one 2-slot ping-pong pair per pass exit on lead member 0)
+            const int nex = (d.mi == 0 && groups.size() > 1 && d.grp < (int) grp_exits.size()) ? grp_exits[(size_t) d.grp] : 0;
+            c.n_exits = nex;
+            if (nex > 0) {
+                const int nslots = nex * 2;
+                c.hand.assign((size_t) nslots, nullptr);
+                c.hand_flag.assign((size_t) nslots, nullptr);
+                for (int idx = 0; idx < nslots; ++idx) {
+                    if (!hmap(c.hand[(size_t) idx], chunk_hand_bytes(), err) ||
+                        !hmap(c.hand_flag[(size_t) idx], 32, err))
+                        return false;
+                    std::memset(c.hand_flag[(size_t) idx], 0, 32 * sizeof(unsigned));
+                }
+                if (!hmap(c.hand_ack, (size_t) nslots * 8 * 32, err)) return false;
+                std::memset(c.hand_ack, 0, (size_t) nslots * 8 * 32 * sizeof(unsigned));
+            }
             for (int sl = 0; sl < 2; ++sl) {
-                if (hands && (!hmap(c.hand[sl], chunk_hand_bytes(), err) || !hmap(c.hand_flag[sl], 32, err))) return false;
                 if (has_first && !halloc(c.emb_host[sl], C * D, err)) return false;
                 if (has_eg && !halloc(c.eg_host[sl], C * pk.eg_layers * (size_t) cols * (eg_rb + ehd / 32), err)) return false;
                 CK(cudaEventCreateWithFlags(&c.emb_ev[sl], cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&c.eg_ev[sl], cudaEventDisableTiming));
             }
-            if (hands && !hmap(c.hand_ack, (size_t) 2 * 8 * 32, err)) return false;
         }
         return true;
     }
@@ -13239,13 +13341,15 @@ struct Model::Impl {
                 fc.pdst = sr.ckv[(size_t) l.dev] + (size_t) g_first * ckv_rb();
                 fc.pdst_stride = (long long) ckv_rb();
                 finish(const_cast<float*>(latent), ng, HD, HD, fc, s);
-                if (mi == 0 && sr.remote) {   // the new rows for the other groups' readers (slot k % 2, once
-                    const int slot = wp.k % 2;  // they took the chunk before last's)
-                    if (wp.k >= 2)
+                if (mi == 0 && sr.remote) {   // the new rows for the other groups' readers (kSrChunkSlots ring)
+                    const int slot = wp.k % Src::kSrChunkSlots;
+                    if (wp.k >= Src::kSrChunkSlots) {
+                        const unsigned prev_win = wp.win - (unsigned) Src::kSrChunkSlots;
                         for (int r : sr.readers) {
-                            host_wait_at_least(sr.x_ack + ((size_t) slot * devs.size() + r) * 32, wp.win - 2);
-                            wait_flags(sr.x_ack + ((size_t) slot * devs.size() + r) * 32, 1, 32, wp.win - 2, s);
+                            host_wait_at_least(sr.x_ack + ((size_t) slot * devs.size() + r) * 32, prev_win);
+                            wait_flags(sr.x_ack + ((size_t) slot * devs.size() + r) * 32, 1, 32, prev_win, s);
                         }
+                    }
                     Xfer x;
                     x.src[0] = fc.pdst;
                     x.dst[0] = sr.stage(slot);
@@ -13787,6 +13891,63 @@ struct Model::Impl {
         };
         std::future<void> eg_next;
         if (!egs.empty()) eg_next = std::async(std::launch::async, read_eg, 0);
+        // Remote KV/IK sources produced at or before run.yoco that are ONLY consumed by post-YOCO layers (> run.yoco)
+        // on this device: drained lazily via the kSrChunkSlots ring so upstream groups in 2-pass YOCO never stall
+        // waiting on downstream layer run.yoco during pre-cut chunks!
+        std::vector<char> yoco_defer(srcs.size(), 0);
+        std::vector<int> yoco_defer_list;
+        std::vector<int> yoco_kd(srcs.size(), 0);
+        if (run.yoco >= 0) {
+            std::vector<char> pre_need(srcs.size(), 0), post_need(srcs.size(), 0);
+            for (int il = 0; il < g.nl; ++il) {
+                const Layer& L0 = L[(size_t) il];
+                bool here = false;
+                for (int m = 0; m < L0.nm; ++m)
+                    if (member(L0, m).dev == di) here = true;
+                if (!here) continue;
+                for (int sidx : {L0.src, L0.ix_src ? L0.ik_src : -1}) {
+                    if (sidx < 0) continue;
+                    const Src& sr = srcs[(size_t) sidx];
+                    if (sr.layer > run.yoco || L[(size_t) sr.layer].grp == L0.grp) continue;
+                    (il <= run.yoco ? pre_need : post_need)[(size_t) sidx] = 1;
+                }
+            }
+            for (size_t si = 0; si < srcs.size(); ++si)
+                if (post_need[si] && !pre_need[si]) {
+                    yoco_defer[si] = 1;
+                    yoco_defer_list.push_back((int) si);
+                }
+        }
+        auto drain_yoco_sr = [&](int sidx, int limit_k, bool blocking) {
+            Src& sr = srcs[(size_t) sidx];
+            while (yoco_kd[(size_t) sidx] < limit_k) {
+                const int kd = yoco_kd[(size_t) sidx];
+                const int dslot = kd % Src::kSrChunkSlots;
+                const unsigned dwin = run.seq[(size_t) kd];
+                const int64_t dp0 = run.p0[(size_t) kd];
+                const int dT = run.T[(size_t) kd];
+                const int64_t g_first = dp0 / sr.ratio;
+                const int ng = (int) std::max<int64_t>(0, (dp0 + dT) / sr.ratio - g_first);
+                Xfer x;
+                if (ng > 0 && sr.ckv[(size_t) di] != nullptr) {
+                    x.src[x.n] = sr.stage(dslot);
+                    x.dst[x.n] = sr.ckv[(size_t) di] + (size_t) g_first * ckv_rb();
+                    x.bytes[x.n++] = (size_t) ng * ckv_rb();
+                }
+                if (ng > 0 && sr.ik[(size_t) di] != nullptr) {
+                    x.src[x.n] = sr.stage(dslot) + x_cap() * ckv_rb();
+                    x.dst[x.n] = sr.ik[(size_t) di] + (size_t) g_first * ik_rb();
+                    x.bytes[x.n++] = (size_t) ng * ik_rb();
+                }
+                if (x.n > 0) {
+                    if (!blocking && *(const volatile unsigned*) sr.flag(dslot) < dwin) break;
+                    if (blocking) host_wait_at_least(sr.flag(dslot), dwin);
+                    xfer_get(x, sr.flag(dslot), dwin, s);
+                }
+                set_flag(sr.x_ack + ((size_t) dslot * devs.size() + di) * 32, dwin, s);
+                ++yoco_kd[(size_t) sidx];
+            }
+        };
         for (int k = 0; k < nk; ++k) {
             if (run_yields) {
                 const int back = k - ((int) groups.size() + kYieldSlack);
@@ -13797,9 +13958,12 @@ struct Model::Impl {
                         std::this_thread::sleep_for(std::chrono::microseconds(100));
                     }
             }
-            if (!chunk_go(k)) return halt_end(di, err);   // (a Stop: the chunks every device reaches are done)
+            if (!chunk_go(k)) {
+                for (int sidx : yoco_defer_list) drain_yoco_sr(sidx, k, true);
+                return halt_end(di, err);   // (a Stop: the chunks every device reaches are done)
+            }
             const int64_t p0 = run.p0[(size_t) k];
-            const int T = run.T[(size_t) k], slot = k % 2;
+            const int T = run.T[(size_t) k], slot = k % 2, sr_slot = k % Src::kSrChunkSlots;
             const bool last_k = k + 1 == nk;
             if (!egs.empty()) {   // chunk k's rows ready, chunk k + 1's on their way
                 const double te = now_ms();
@@ -13822,7 +13986,7 @@ struct Model::Impl {
                 for (int m = 0; m < L0.nm; ++m)
                     if (member(L0, m).dev == di) mi = m;
                 if (mi < 0) continue;
-                if (!started || (il > 0 && L[(size_t) il - 1].grp != L0.grp)) {   // input: embed or previous group's hand-off (supports 2-pass splits)
+                if (!started || (il > 0 && L[(size_t) il - 1].grp != L0.grp)) {   // input: embed or previous group's per-pass hand-off
                     started = true;
                     if (il == 0) {
                         if (k >= 2) CK(cudaEventSynchronize(c.emb_ev[slot]));
@@ -13841,10 +14005,12 @@ struct Model::Impl {
                         }
                         init_pre(c.pre, T, s);
                     } else {
-                        Chunk& a = *chunks[(size_t) L[(size_t) il - 1].dev];
-                        host_wait_at_least(a.hand_flag[slot], wp.win);
-                        xfer_get(chunk_xfer(a.hand[slot], c, T, false), a.hand_flag[slot], wp.win, s);
-                        set_flag(a.hand_ack + ((size_t) slot * 8 + mi) * 32, wp.win, s);
+                        const Layer& prev = L[(size_t) il - 1];
+                        Chunk& a = *chunks[(size_t) prev.dev];
+                        const int hidx = prev.pass * 2 + slot;
+                        host_wait_at_least(a.hand_flag[(size_t) hidx], wp.win);
+                        xfer_get(chunk_xfer(a.hand[(size_t) hidx], c, T, false), a.hand_flag[(size_t) hidx], wp.win, s);
+                        set_flag(a.hand_ack + ((size_t) hidx * 8 + mi) * 32, wp.win, s);
                     }
                 }
                 for (int sidx : {L0.src, L0.ix_src ? L0.ik_src : -1}) {
@@ -13852,24 +14018,26 @@ struct Model::Impl {
                     got[(size_t) sidx] = 1;
                     Src& sr = srcs[(size_t) sidx];
                     if (L[(size_t) sr.layer].grp == L0.grp) continue;
+                    if (yoco_defer[(size_t) sidx]) drain_yoco_sr(sidx, k, true);
                     const int64_t g_first = p0 / sr.ratio;
                     const int ng = (int) std::max<int64_t>(0, (p0 + T) / sr.ratio - g_first);
                     Xfer x;
                     if (ng > 0 && sr.ckv[(size_t) di] != nullptr) {
-                        x.src[x.n] = sr.stage(slot);
+                        x.src[x.n] = sr.stage(sr_slot);
                         x.dst[x.n] = sr.ckv[(size_t) di] + (size_t) g_first * ckv_rb();
                         x.bytes[x.n++] = (size_t) ng * ckv_rb();
                     }
                     if (ng > 0 && sr.ik[(size_t) di] != nullptr) {
-                        x.src[x.n] = sr.stage(slot) + x_cap() * ckv_rb();
+                        x.src[x.n] = sr.stage(sr_slot) + x_cap() * ckv_rb();
                         x.dst[x.n] = sr.ik[(size_t) di] + (size_t) g_first * ik_rb();
                         x.bytes[x.n++] = (size_t) ng * ik_rb();
                     }
                     if (x.n > 0) {
-                        host_wait_at_least(sr.flag(slot), wp.win);
-                        xfer_get(x, sr.flag(slot), wp.win, s);
+                        host_wait_at_least(sr.flag(sr_slot), wp.win);
+                        xfer_get(x, sr.flag(sr_slot), wp.win, s);
                     }
-                    set_flag(sr.x_ack + ((size_t) slot * devs.size() + di) * 32, wp.win, s);   // (taken, or none)
+                    set_flag(sr.x_ack + ((size_t) sr_slot * devs.size() + di) * 32, wp.win, s);   // (taken, or none)
+                    if (yoco_defer[(size_t) sidx]) yoco_kd[(size_t) sidx] = k + 1;
                 }
                 if (last_k && mi == 0 && g.n_mtp > 0) {   // the drafter's taps: the last chunk's last rows
                     const auto it = std::find(g.d_targets.begin(), g.d_targets.end(), il);
@@ -13887,48 +14055,23 @@ struct Model::Impl {
                 const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
                 if (last && mi == 0 && il + 1 < g.nl && run.runs(k, il + 1)) {   // hand-off only if next layer runs on chunk k
                     const int nnext = L[(size_t) il + 1].nm;
+                    const int hidx = L0.pass * 2 + slot;
                     if (k >= 2 && run.runs(k - 2, il + 1)) {
+                        const unsigned prev_win = run.seq[(size_t) (k - 2)];
                         for (int m = 0; m < nnext; ++m)
-                            host_wait_at_least(c.hand_ack + ((size_t) slot * 8 + m) * 32, wp.win - 2);
-                        wait_flags(c.hand_ack + (size_t) slot * 8 * 32, nnext, 32, wp.win - 2, s);
+                            host_wait_at_least(c.hand_ack + ((size_t) hidx * 8 + m) * 32, prev_win);
+                        wait_flags(c.hand_ack + (size_t) hidx * 8 * 32, nnext, 32, prev_win, s);
                     }
-                    xfer_put(chunk_xfer(c.hand[slot], c, T, true), c.hand_flag[slot], wp.win, d.xcnt, s);
+                    xfer_put(chunk_xfer(c.hand[(size_t) hidx], c, T, true), c.hand_flag[(size_t) hidx], wp.win, d.xcnt, s);
                 }
             }
-            // Multi-GPU YOCO: chunks before cut_k skip layers > run.yoco, but downstream GPUs holding those layers
-            // still consume and acknowledge the compressed KV/indexer rows broadcast by layer run.yoco (or earlier).
+            // Multi-GPU YOCO: drain deferred post-YOCO remote KV/IK non-blockingly during pre-cut chunks
+            // (with ring-wrap guard at k - (kSrChunkSlots - 2) so upstream stages stay 100% overlapped!).
             if (run.yoco >= 0 && !run.runs(k, g.nl - 1)) {
-                for (int il = run.yoco + 1; il < g.nl; ++il) {
-                    const Layer& L0 = L[(size_t) il];
-                    bool here = false;
-                    for (int m = 0; m < L0.nm; ++m)
-                        if (member(L0, m).dev == di) here = true;
-                    if (!here) continue;
-                    for (int sidx : {L0.src, L0.ix_src ? L0.ik_src : -1}) {
-                        if (sidx < 0 || got[(size_t) sidx]) continue;
-                        Src& sr = srcs[(size_t) sidx];
-                        if (sr.layer > run.yoco || !run.runs(k, sr.layer)) continue;
-                        got[(size_t) sidx] = 1;
-                        if (L[(size_t) sr.layer].grp == L0.grp) continue;
-                        const int64_t g_first = p0 / sr.ratio;
-                        const int ng = (int) std::max<int64_t>(0, (p0 + T) / sr.ratio - g_first);
-                        Xfer x;
-                        if (ng > 0 && sr.ckv[(size_t) di] != nullptr) {
-                            x.src[x.n] = sr.stage(slot);
-                            x.dst[x.n] = sr.ckv[(size_t) di] + (size_t) g_first * ckv_rb();
-                            x.bytes[x.n++] = (size_t) ng * ckv_rb();
-                        }
-                        if (ng > 0 && sr.ik[(size_t) di] != nullptr) {
-                            x.src[x.n] = sr.stage(slot) + x_cap() * ckv_rb();
-                            x.dst[x.n] = sr.ik[(size_t) di] + (size_t) g_first * ik_rb();
-                            x.bytes[x.n++] = (size_t) ng * ik_rb();
-                        }
-                        if (x.n > 0) {
-                            host_wait_at_least(sr.flag(slot), wp.win);
-                            xfer_get(x, sr.flag(slot), wp.win, s);
-                        }
-                        set_flag(sr.x_ack + ((size_t) slot * devs.size() + di) * 32, wp.win, s);
-                    }
+                for (int sidx : yoco_defer_list) {
+                    const int must_k = k + 1 - (Src::kSrChunkSlots - 2);
+                    if (must_k > 0) drain_yoco_sr(sidx, must_k, true);
+                    drain_yoco_sr(sidx, k + 1, false);
                 }
             }
             if (di == head_dev && (size_t) k < chunk_done.size()) {
@@ -13954,6 +14097,7 @@ struct Model::Impl {
                 }
             }
         }
+        for (int sidx : yoco_defer_list) drain_yoco_sr(sidx, nk, true);
         return true;
     }
 
@@ -15383,8 +15527,9 @@ struct Model::Impl {
                     }
                     init_pre(d.pre, T, s);
                 } else {
-                    const Dev& a = devs[(size_t) L[(size_t) il - 1].dev];
-                    xfer_get(hand_xfer(a.hand, d, T, false), a.hand_flag, wp.win, s);
+                    const Layer& prev = L[(size_t) il - 1];
+                    const Dev& a = devs[(size_t) prev.dev];
+                    xfer_get(hand_xfer(a.hand[prev.pass], d, T, false), a.hand_flag[prev.pass], wp.win, s);
                 }
             }
             // the compressed KV / index keys another group's source layer wrote this window
@@ -15417,7 +15562,8 @@ struct Model::Impl {
             if (!layer(L0, mi, p0, T, wp, err)) return false;
             if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, il, p0, T);
             const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
-            if (last && mi == 0 && il + 1 < g.nl) xfer_put(hand_xfer(d.hand, d, T, true), d.hand_flag, wp.win, d.xcnt, s);
+            if (last && mi == 0 && il + 1 < g.nl)
+                xfer_put(hand_xfer(d.hand[L0.pass], d, T, true), d.hand_flag[L0.pass], wp.win, d.xcnt, s);
         }
         if (d.grp == devs[(size_t) head_dev].grp) return head_rows_dev(di, T, err);
         return true;
@@ -16769,6 +16915,11 @@ struct Model::Impl {
     bool pipe_ready() const {
         if (!pipe_setting() || sqs.empty() || !par || groups.size() < 2 || dump_h != nullptr || dump_d != nullptr || dump_l != nullptr)
             return false;
+        // Multi-pass (2-pass YOCO) decode is deadlock-free with per-pass PipeSlot handoff buffers because every
+        // GPU executes microbatch slots strictly FIFO on its stream d.st and each slot's DAG across passes is acyclic
+        // (up to 2-way overlap on 2-pass splits); DS4_PIPE_2PASS=0 opts out to single-slot decode on multi-pass splits.
+        static const bool pipe_2pass = std::getenv("DS4_PIPE_2PASS") == nullptr || std::atoi(std::getenv("DS4_PIPE_2PASS")) != 0;
+        if (max_passes > 1 && !pipe_2pass) return false;
         return pipe_slots() * g.nl < kRing;
     }
     bool pipe_make(std::string& err) {
@@ -16776,16 +16927,18 @@ struct Model::Impl {
         const int D = g.dim;
         const int cols = (pk.eg_ngram - 1) * pk.eg_heads;
         const size_t eg_bytes = (size_t) std::max(1, pk.eg_layers) * eg_cap * (size_t) std::max(1, cols) * (eg_rb + (size_t) pk.eg_hd / 32) + 64;
+        const size_t n_hand = devs.size() * (size_t) Dev::kMaxPasses;
         // Slot 0 aliases the model's existing host buffers; slots 1..kPipeSlots-1 allocate pinned host buffers ONLY (0.00 MB VRAM!)
         PipeSlot& s0 = pslot[0];
         s0.h_emb = h_emb;
         s0.h_eg = h_eg;
-        s0.hand.resize(devs.size());
-        s0.hand_flag.resize(devs.size());
-        for (size_t di = 0; di < devs.size(); ++di) {
-            s0.hand[di] = devs[di].hand;
-            s0.hand_flag[di] = devs[di].hand_flag;
-        }
+        s0.hand.assign(n_hand, nullptr);
+        s0.hand_flag.assign(n_hand, nullptr);
+        for (size_t di = 0; di < devs.size(); ++di)
+            for (int pp = 0; pp < Dev::kMaxPasses; ++pp) {
+                s0.hand[di * (size_t) Dev::kMaxPasses + (size_t) pp] = devs[di].hand[pp];
+                s0.hand_flag[di * (size_t) Dev::kMaxPasses + (size_t) pp] = devs[di].hand_flag[pp];
+            }
         s0.x_stage.resize(srcs.size());
         s0.x_flag.resize(srcs.size());
         for (size_t j = 0; j < srcs.size(); ++j) {
@@ -16803,11 +16956,15 @@ struct Model::Impl {
                 return false;
             pk_s.eg_win.clear();
             for (int li = 0; li < pk.eg_layers; ++li) pk_s.eg_win.emplace_back(new EgBatch());
-            pk_s.hand.assign(devs.size(), nullptr);
-            pk_s.hand_flag.assign(devs.size(), nullptr);
+            pk_s.hand.assign(n_hand, nullptr);
+            pk_s.hand_flag.assign(n_hand, nullptr);
             for (size_t di = 0; di < devs.size(); ++di) {
-                if (!hmap(pk_s.hand[di], bounce_bytes(), err) || !hmap(pk_s.hand_flag[di], 32, err)) return false;
-                std::memset(pk_s.hand_flag[di], 0, 32 * sizeof(unsigned));
+                const int np = devs[di].grp < (int) grp_passes.size() ? std::max(1, grp_passes[(size_t) devs[di].grp]) : 1;
+                for (int pp = 0; pp < np; ++pp) {
+                    const size_t idx = di * (size_t) Dev::kMaxPasses + (size_t) pp;
+                    if (!hmap(pk_s.hand[idx], bounce_bytes(), err) || !hmap(pk_s.hand_flag[idx], 32, err)) return false;
+                    std::memset(pk_s.hand_flag[idx], 0, 32 * sizeof(unsigned));
+                }
             }
             pk_s.x_stage.assign(srcs.size(), nullptr);
             pk_s.x_flag.assign(srcs.size(), nullptr);
@@ -16820,18 +16977,19 @@ struct Model::Impl {
             CK(cudaEventCreateWithFlags(&pk_s.ev_head, cudaEventDisableTiming));
         }
         pipe_made = true;
-        std::fprintf(stderr, "ds4: zero-VRAM %d-stage concurrent decode pipeline (DS4_PIPE=1) enabled across %zu groups (0.00 MB extra VRAM)\n",
-                     pipe_slots(), groups.size());
+        std::fprintf(stderr, "ds4: zero-VRAM %d-stage concurrent decode pipeline (DS4_PIPE=1) enabled across %zu groups (max_passes=%d, 0.00 MB extra VRAM)\n",
+                     pipe_slots(), groups.size(), max_passes);
         return true;
     }
     void pipe_point(int s) {
         const PipeSlot& p = pslot[s];
         h_emb = p.h_emb;
         h_eg = p.h_eg;
-        for (size_t di = 0; di < devs.size(); ++di) {
-            devs[di].hand = p.hand[di];
-            devs[di].hand_flag = p.hand_flag[di];
-        }
+        for (size_t di = 0; di < devs.size(); ++di)
+            for (int pp = 0; pp < Dev::kMaxPasses; ++pp) {
+                devs[di].hand[pp] = p.hand[di * (size_t) Dev::kMaxPasses + (size_t) pp];
+                devs[di].hand_flag[pp] = p.hand_flag[di * (size_t) Dev::kMaxPasses + (size_t) pp];
+            }
         for (size_t j = 0; j < srcs.size(); ++j) {
             srcs[j].x_stage = p.x_stage[j];
             srcs[j].x_flag = p.x_flag[j];
