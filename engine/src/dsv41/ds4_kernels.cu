@@ -14,6 +14,9 @@
 #include "ds4_experts_rule.hpp"
 
 #include <cuda_fp16.h>
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+#include <mma.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -1313,6 +1316,190 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_wmma_kernel(const float*
             out[((size_t) t * heads + hb + h) * kFaD + dm] = o[f][i] / dv;
         }
 }
+
+#elif !defined(STRATA_METAL)
+// CUDA Volta+ (sm_70+) FP16 Tensor Core packed-KV sparse attention (DS4_FAST_ATTN=1).
+// 16 heads x 16 keys x 512 dim per CTA: stages and unpacks each 16-key FP4 tile ONCE (not twice),
+// runs QK (16x512 * 512x16) and PV (16x16 * 16x512) on native HMMA Tensor Cores with FP32 accumulation,
+// and guards per-head Q scaling against FP16 overflow.
+constexpr int kFaHeads = 16;
+constexpr int kFaKeys = 16;
+constexpr int kFaD = 512;
+constexpr int kFaLd = 520;   // +8 halves padding avoids SMEM bank conflicts and preserves 16B alignment
+
+__global__ void __launch_bounds__(kThreads, 2) sparse_attn_wmma_sm70_kernel(
+    const float* __restrict__ q,
+    const uint16_t* __restrict__ win,
+    const uint8_t* __restrict__ ckv,
+    const int* __restrict__ sel, int sel_stride,
+    AttnRows ar, const float* __restrict__ sink,
+    int heads, float scale, float* __restrict__ out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    using namespace nvcuda;
+    __shared__ __align__(16) half qs[kFaHeads * kFaLd];
+    __shared__ __align__(16) half ks[kFaKeys * kFaLd];
+    __shared__ __align__(16) float part[8][kFaHeads][kFaKeys];
+    __shared__ __align__(16) half ps[kFaHeads][kFaKeys];
+    __shared__ float sc[kFaHeads][kFaKeys];
+    __shared__ const uint8_t* rows[kFaKeys];
+    __shared__ float m_run[kFaHeads], den[kFaHeads], ts[kFaHeads], q_scale[kFaHeads];
+
+    const int tid = (int) threadIdx.x, wp = tid >> 5, lane = tid & 31;
+    const int t = (int) blockIdx.y, hb = (int) blockIdx.x * kFaHeads;
+    int n_win, n_sel, w0;
+    if (ar.gen) {
+        const long long ta = ar.t0 + t, pa = ar.p0 + ta;
+        const long long first = max((long long) ar.win - ar.p0, ta + 1);
+        w0 = (int) first;
+        n_win = (int) (ar.win + ta - first + 1);
+        n_sel = ar.R > 0 ? (int) min((long long) ar.kcap, (pa + 1) / ar.R) : 0;
+    } else {
+        n_win = ar.nwin[t], n_sel = ar.nsel[t], w0 = ar.win0[t];
+    }
+    const uint16_t* wbase = win + (size_t) w0 * kFaD;
+    const int* sl = sel + (size_t) t * sel_stride;
+    const size_t crow = kv_row_bytes(kKvFp4, kFaD);
+
+    // Compute per-head absmax of Q to prevent any FP16 saturation/Inf on outlier heads (16 threads/head)
+    {
+        const int h = tid >> 4, l16 = tid & 15;
+        const float* qh = q + ((size_t) t * heads + hb + h) * kFaD;
+        float qm = 0.0f;
+        for (int c = l16; c < kFaD; c += 16) qm = fmaxf(qm, fabsf(qh[c]));
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
+        const float inv = qm > 16384.0f ? (1024.0f / qm) : 1.0f;
+        if (l16 == 0) {
+            q_scale[h] = qm > 16384.0f ? (qm * (1.0f / 1024.0f)) : 1.0f;
+            m_run[h] = -1e30f;
+            den[h] = 0.0f;
+        }
+        half* qd = qs + h * kFaLd;
+        for (int c = l16; c < kFaD; c += 16) qd[c] = __float2half_rn(qh[c] * inv);
+    }
+
+    // Per-thread FP32 output accumulator: 4 tiles (64 dims/warp) x 8 elements/thread = 32 regs
+    float o_reg[4][8];
+#pragma unroll
+    for (int f = 0; f < 4; ++f)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o_reg[f][i] = 0.0f;
+    __syncthreads();
+
+    auto stage = [&](int t0, int nt) {
+        const int sr = tid >> 4, p = tid & 15;
+        half* dst = ks + sr * kFaLd + p * 32;
+        if (sr >= nt) {
+#pragma unroll
+            for (int i = 0; i < 32; ++i) dst[i] = __float2half_rn(0.0f);
+            return;
+        }
+        const uint8_t* row = rows[sr];
+        uint16_t tmp[32];
+        if (t0 + sr < n_win) {
+            const uint4* src = (const uint4*) (row + p * 64);
+            ((uint4*) tmp)[0] = src[0];
+            ((uint4*) tmp)[1] = src[1];
+            ((uint4*) tmp)[2] = src[2];
+            ((uint4*) tmp)[3] = src[3];
+        } else {
+            unpack32(row, p, (uint4*) tmp);
+        }
+#pragma unroll
+        for (int i = 0; i < 32; ++i) dst[i] = __float2half_rn(bf16f(tmp[i]));
+    };
+
+    const int total = n_win + n_sel;
+    const int dim0 = wp * 64;
+    for (int t0 = 0; t0 < total; t0 += kFaKeys) {
+        const int nt = min(kFaKeys, total - t0);
+        if (tid < nt) {
+            const int j = t0 + tid;
+            rows[tid] = j < n_win ? (const uint8_t*) (wbase + (size_t) j * kFaD) : ckv + (size_t) sl[j - n_win] * crow;
+        }
+        __syncthreads();
+        stage(t0, nt);
+        __syncthreads();
+
+        // Phase 1: QK^T via Volta FP16 WMMA (8 warps x 64 dims = 512 dims)
+        {
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+            wmma::fill_fragment(acc, 0.0f);
+            const int k0 = wp * 64;
+#pragma unroll
+            for (int kk = 0; kk < 64; kk += 16) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fb;
+                wmma::load_matrix_sync(fa, qs + k0 + kk, kFaLd);
+                wmma::load_matrix_sync(fb, ks + k0 + kk, kFaLd);
+                wmma::mma_sync(acc, fa, fb, acc);
+            }
+            wmma::store_matrix_sync(&part[wp][0][0], acc, kFaKeys, wmma::mem_row_major);
+            __syncthreads();
+            const int h = tid >> 4, k = tid & 15;
+            float s_val = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) s_val += part[w][h][k];
+            sc[h][k] = (t0 + k < total) ? (s_val * scale * q_scale[h]) : -INFINITY;
+        }
+        __syncthreads();
+
+        // Phase 2: Online softmax (8 warps = 2 heads/warp, 16 lanes/head)
+        {
+            const int h = 2 * wp + (lane >> 4), k = lane & 15;
+            float m = sc[h][k];
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+            const float mo = m_run[h], mn = fmaxf(mo, m);
+            const float p_val = (t0 + k < total) ? expf(sc[h][k] - mn) : 0.0f;
+            ps[h][k] = __float2half_rn(p_val);
+            float s_sum = p_val;
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) s_sum += __shfl_xor_sync(0xffffffffu, s_sum, o);
+            if (k == 0) {
+                ts[h] = expf(mo - mn);
+                den[h] = den[h] * ts[h] + s_sum;
+                m_run[h] = mn;
+            }
+        }
+        __syncthreads();
+
+        // Phase 3: PV via Volta FP16 WMMA (each warp owns 4 tiles = 64 output dims)
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fp;
+        wmma::load_matrix_sync(fp, &ps[0][0], kFaKeys);
+#pragma unroll
+        for (int f = 0; f < 4; ++f) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fv;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> pv;
+            wmma::fill_fragment(pv, 0.0f);
+            wmma::load_matrix_sync(fv, ks + dim0 + f * 16, kFaLd);
+            wmma::mma_sync(pv, fp, fv, pv);
+            wmma::store_matrix_sync(&part[wp][0][0], pv, 16, wmma::mem_row_major);
+            __syncwarp();
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int idx = i * 32 + lane;
+                const int h = idx >> 4, col = idx & 15;
+                o_reg[f][i] = o_reg[f][i] * ts[h] + part[wp][h][col];
+            }
+            __syncwarp();
+        }
+        __syncthreads();
+    }
+
+    // Final normalization with attention sink
+#pragma unroll
+    for (int f = 0; f < 4; ++f) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int idx = i * 32 + lane;
+            const int h = idx >> 4, col = idx & 15;
+            const float dv = den[h] + expf(sink[hb + h] - m_run[h]);
+            out[((size_t) t * heads + hb + h) * kFaD + dim0 + f * 16 + col] = o_reg[f][i] / dv;
+        }
+    }
+#endif
+}
 #endif   // STRATA_USE_HIP
 
 // the ring's rows are kKvFp8: E4M3 codes, a UE8M0 scale per 32 (decoded: exactly the BF16 values they were made from)
@@ -1925,6 +2112,69 @@ __global__ void __launch_bounds__(kThreads) ar_rs16_kernel(float* x, int n4, flo
         if (q < c0 || q >= c1) x4[q] = from_h4(ld_fresh(sum + q));
 }
 
+
+// 2-member direct NVLink P2P all-reduce (peer VRAM write + local VRAM wait & add; zero PCIe traffic)
+__global__ void __launch_bounds__(kThreads) ar2_p2p_put_f32_kernel(const float* __restrict__ x, int n4,
+                                                                   float* __restrict__ peer_dst,
+                                                                   unsigned* __restrict__ peer_flag,
+                                                                   unsigned seq, unsigned* __restrict__ cnt) {
+    const float4* x4 = (const float4*) x;
+    float4* d4 = (float4*) peer_dst;
+    for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x) d4[q] = x4[q];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0 && atomicAdd(cnt, 1u) == gridDim.x - 1u) {
+        *cnt = 0u;
+        *(volatile unsigned*) peer_flag = seq;
+        __threadfence_system();
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) ar2_p2p_sum_f32_kernel(float* __restrict__ x, int n4,
+                                                                   const float* __restrict__ my_src,
+                                                                   const unsigned* __restrict__ my_flag,
+                                                                   unsigned seq) {
+    if (threadIdx.x == 0) wait_at_least(my_flag, seq);
+    __syncthreads();
+    float4* x4 = (float4*) x;
+    const float4* s4 = (const float4*) my_src;
+    for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x) {
+        const float4 a = x4[q];
+        const float4 b = ld_fresh(s4 + q);
+        x4[q] = make_float4(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y), __fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) ar2_p2p_put_f16_kernel(const float* __restrict__ x, int n4,
+                                                                   uint2* __restrict__ peer_dst,
+                                                                   unsigned* __restrict__ peer_flag,
+                                                                   unsigned seq, unsigned* __restrict__ cnt) {
+    const float4* x4 = (const float4*) x;
+    for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x)
+        peer_dst[q] = to_h4(sat4(x4[q]));
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0 && atomicAdd(cnt, 1u) == gridDim.x - 1u) {
+        *cnt = 0u;
+        *(volatile unsigned*) peer_flag = seq;
+        __threadfence_system();
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) ar2_p2p_sum_f16_kernel(float* __restrict__ x, int n4,
+                                                                   const uint2* __restrict__ my_src,
+                                                                   const unsigned* __restrict__ my_flag,
+                                                                   unsigned seq) {
+    if (threadIdx.x == 0) wait_at_least(my_flag, seq);
+    __syncthreads();
+    float4* x4 = (float4*) x;
+    for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x) {
+        const float4 a = x4[q];
+        const float4 b = from_h4(ld_fresh(my_src + q));
+        x4[q] = make_float4(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y), __fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
+    }
+}
+
 // x[i] = the members' partials summed in member order (this member's from x, the others' from their host rows)
 __global__ void __launch_bounds__(kThreads) ar_sum_kernel(float* x, int n4, const float* peers, size_t stride,
                                                          const unsigned* flags, int nm, int mi, int slot, int slots,
@@ -2080,7 +2330,7 @@ int cdiv(int a, int b) { return (a + b - 1) / b; }
 namespace {
 
 // ---- the split-KV attention's scratch: a device allocation a (device, stream), made on first use and kept
-constexpr int kSplitG = 4, kSplitR = 40, kSplitCap = 24, kSplitMaxT = 5;
+constexpr int kSplitG = 4, kSplitR = 40, kSplitCap = 24, kSplitMaxT = 8;
 bool split_enabled() {
     static const bool on = [] {
         const char* e = std::getenv("DS4_ATTN_SPLIT");
@@ -2158,7 +2408,7 @@ bool fast_attn_enabled() {
     return strata::ds4::fast_attn_default(env, device_is_gfx12(), false, strata::ds4::defaults_026(), device_is_gfx1100());
 #endif
 #else
-    return strata::ds4::fast_attn_default(env, false, false, strata::ds4::defaults_026());
+    return env == 1;
 #endif
 }
 attnsplit::AttnSplitScratch split_scratch(cudaStream_t s, int heads) {
@@ -2577,6 +2827,16 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
                                                                               a, sink, heads, scale, out);
         return;
     }
+#elif !defined(STRATA_METAL)
+    if (fast_attn_enabled() && a.gen != 0 && T >= kFaKeys && heads % kFaHeads == 0) {
+        static std::once_flag carve_once;
+        std::call_once(carve_once, [] {
+            (void) cudaFuncSetAttribute(sparse_attn_wmma_sm70_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        });
+        strata_ds4_launch(sparse_attn_wmma_sm70_kernel, dim3(heads / kFaHeads, T), kThreads, 0, s, q, win, (const uint8_t*) ckv, sel, sel_stride,
+                                                                                   a, sink, heads, scale, out);
+        return;
+    }
 #endif
     // packed rows: as many heads a block as still leaves two blocks a multiprocessor (a decoded row serves them all)
     int G = heads_per_block;    if (G != 1 && G != 2 && G != 4 && G != 8) {
@@ -2757,6 +3017,25 @@ void set_flag(unsigned* flag, unsigned v, cudaStream_t s) {
 }
 void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s) {
     const int slot = (int) (seq % (unsigned) a.slots);
+    if (a.nm == 2 && a.p2p_mode > 0 && a.p2p_data[0] != nullptr && a.p2p_data[1] != nullptr) {
+        const int peer = 1 - mi;
+        const int n4 = n / 4;
+        const int blocks = std::max(1, std::min(64, cdiv(n4, kThreads)));
+        unsigned* peer_flag = a.p2p_flags[peer] + (size_t) slot * 32;
+        const unsigned* my_flag = a.p2p_flags[mi] + (size_t) slot * 32;
+        if (a.p2p_mode == 2) {
+            uint2* peer_dst = (uint2*) (a.p2p_data[peer] + (size_t) slot * a.stride);
+            const uint2* my_src = (const uint2*) (a.p2p_data[mi] + (size_t) slot * a.stride);
+            strata_ds4_launch(ar2_p2p_put_f16_kernel, blocks, kThreads, 0, s, x, n4, peer_dst, peer_flag, seq, cnt);
+            strata_ds4_launch(ar2_p2p_sum_f16_kernel, blocks, kThreads, 0, s, x, n4, my_src, my_flag, seq);
+        } else {
+            float* peer_dst = a.p2p_data[peer] + (size_t) slot * a.stride;
+            const float* my_src = a.p2p_data[mi] + (size_t) slot * a.stride;
+            strata_ds4_launch(ar2_p2p_put_f32_kernel, blocks, kThreads, 0, s, x, n4, peer_dst, peer_flag, seq, cnt);
+            strata_ds4_launch(ar2_p2p_sum_f32_kernel, blocks, kThreads, 0, s, x, n4, my_src, my_flag, seq);
+        }
+        return;
+    }
     if (a.nm > 2 && a.sums != nullptr && a.bflags != nullptr) {   // (the reduce-scatter: ar_rs_kernel)
         static const bool f16 = [] {
             const char* e = std::getenv("DS4_AR_F16");

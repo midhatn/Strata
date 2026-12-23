@@ -213,6 +213,17 @@ public:
     /// set_penalties() set over row i's conversation's tokens.  No drafts; each conversation's drafter rings are
     /// seeded as its own step would seed them, so it drafts on alone later.  The bound conversation stays bound.
     bool step_multi(const int* seqs, const int* tokens, int n, std::string& err);
+    // Zero-VRAM N-stage concurrent decode pipeline across TP/layer-split groups (DS4_PIPE=1)
+    bool pipe_ready() const;
+    int pipe_slots() const;
+    bool pipe_submit(int slot, const int* seqs, const int* tokens, int n,
+                     const float* temps, const float* top_ps, const int* top_ks, const float* min_ps,
+                     const uint64_t* seeds, const uint64_t* counters, std::string& err);
+    bool pipe_complete(int slot, int* out_tokens, std::string& err);
+    bool pipe_feed_submit(int slot, int seq, const int* tokens, int n, bool want_sample,
+                          float temp, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter,
+                          std::string& err);
+    bool pipe_feed_complete(int slot, int* out_token, std::string& err);
     int sample_multi(int row, float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter);
     /// The drafter beside --parallel (Project Maya #611): n conversations' verify windows through the model together -
     /// window i is conversation seqs[i]'s token y and its drafts (each conversation's own draft(), bound to it),

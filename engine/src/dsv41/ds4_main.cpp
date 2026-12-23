@@ -1631,7 +1631,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             double t1 = 0;
             long long produced = 0, limit = 0, d_off = 0, d_acc = 0;
             const char* finish = "length";
-            bool cool = false, done = false;
+            bool cool = false, done = false, inflight = false;
             bool reading = false;   // its prompt is being read, a piece a turn
             bool ended = false;     // it ended while its prompt was read (its DONE written)
             unsigned long long counter = 0;   // (its own: its picks the same alone or beside others)
@@ -1646,6 +1646,70 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         std::vector<std::unique_ptr<Act>> acts;
         std::deque<std::string> waiting;   // GEN lines no conversation is free for yet
         std::deque<Act*> read_line;        // the prompts being read, in turn: a piece each, then to the back
+        struct PipeGroup {
+            int slot = 0;
+            std::vector<Act*> acts;
+        };
+        std::deque<PipeGroup> pipe_q;
+        std::deque<Act*> pipe_wait;
+        bool pipe_slot_used[8] = {};
+        const int pipe_min = std::getenv("DS4_PIPE_MIN") ? std::max(2, std::atoi(std::getenv("DS4_PIPE_MIN"))) : 8;
+        const auto pipe_put = [&](std::vector<Act*> grp) -> bool {
+            int sl = -1;
+            const int nsl = std::min(8, m.pipe_slots());
+            for (int k = 0; k < nsl; ++k) if (!pipe_slot_used[k]) { sl = k; break; }
+            if (sl < 0 || grp.empty()) return false;
+            const int nn = (int) grp.size();
+            std::vector<int> sv(nn), tv(nn), tks(nn);
+            std::vector<float> temps(nn), tps(nn), mps(nn);
+            std::vector<uint64_t> seeds(nn), ctrs(nn);
+            for (int i = 0; i < nn; ++i) {
+                Act& a = *grp[(size_t) i];
+                sv[i] = a.seq; tv[i] = a.tok;
+                temps[i] = a.r.temperature; tps[i] = a.r.top_p; tks[i] = a.r.top_k; mps[i] = a.r.min_p;
+                seeds[i] = a.r.seed; ctrs[i] = a.counter++;
+            }
+            std::string perr;
+            if (!m.pipe_submit(sl, sv.data(), tv.data(), nn, temps.data(), tps.data(), tks.data(), mps.data(),
+                               seeds.data(), ctrs.data(), perr)) {
+                std::fprintf(stderr, "ds4: %s\n", perr.c_str());
+                for (Act* a : grp) { a->inflight = false; a->finish = "cancel"; a->done = true; }
+                return false;
+            }
+            pipe_slot_used[sl] = true;
+            pipe_q.push_back({sl, std::move(grp)});
+            return true;
+        };
+        const auto pipe_take = [&]() {
+            if (pipe_q.empty()) return;
+            PipeGroup pg = std::move(pipe_q.front());
+            pipe_q.pop_front();
+            pipe_slot_used[pg.slot] = false;
+            std::vector<int> out(pg.acts.size(), -1);
+            std::string perr;
+            const bool ok = m.pipe_complete(pg.slot, out.data(), perr);
+            if (!ok) std::fprintf(stderr, "ds4: %s\n", perr.c_str());
+            for (size_t i = 0; i < pg.acts.size(); ++i) {
+                Act& a = *pg.acts[i];
+                a.inflight = false;
+                if (!ok) { a.finish = "cancel"; a.done = true; }
+                else a.tok = out[i];
+            }
+        };
+        const auto pipe_drain = [&]() {
+            while (!pipe_q.empty()) pipe_take();
+            while (!pipe_wait.empty()) {
+                const int vmax = std::max(1, m.verify_max());
+                std::vector<Act*> grp;
+                while (!pipe_wait.empty() && (int) grp.size() < vmax) {
+                    grp.push_back(pipe_wait.front());
+                    pipe_wait.pop_front();
+                }
+                if (!grp.empty()) {
+                    if (pipe_put(std::move(grp))) pipe_take();
+                }
+            }
+        };
         // STRATA_DS4_READ_PIECES=1 (Project Maya #587, default off): the prompts being read take turns, a piece each (a chunk
         // per pipeline stage: the split's stages all busy), and every running request writes a token between two
         // pieces - a long prompt no longer holds every answer, and a prompt whole in one piece goes ahead of the longer
@@ -1719,7 +1783,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         const bool several = several_n > 1;
         for (auto& ap : acts) {
             Act& a = *ap;
-            if (a.reading) continue;
+            if (a.reading || a.done || a.inflight) continue;
             ++n_answer;
             for (;;) {
                 if (in.stopped(a.r.rid)) {
@@ -1757,6 +1821,40 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::printf("%s\n", st.c_str());
         }
         std::fflush(stdout);
+        size_t in_air = pipe_wait.size();
+        for (const PipeGroup& pg : pipe_q) in_air += pg.acts.size();
+        bool all_pipe_ok = true;
+        for (Act* a : need) {
+            const bool want_s = (a->r.spec < 0 ? spec : a->r.spec != 0) && m.draft_block() > 0;
+            const bool has_pen = a->r.pen_n != 0 && (a->r.pen_repeat != 1.0f || a->r.pen_freq != 0.0f || a->r.pen_present != 0.0f);
+            if (want_s || has_pen) { all_pipe_ok = false; break; }
+        }
+        if (m.pipe_ready() && ((!pipe_q.empty() || !pipe_wait.empty()) || (all_pipe_ok && need.size() + in_air >= (size_t) pipe_min))) {
+            for (Act* a : need) { a->inflight = true; pipe_wait.push_back(a); }
+            need.clear();
+            const int nsl = m.pipe_slots();
+            const int vmax = std::max(1, m.verify_max());
+            static const int pipe_bs_env = [] {
+                const char* v = std::getenv("DS4_PIPE_BS");
+                return v != nullptr ? std::atoi(v) : 8;
+            }();
+            const size_t bs_cap = (size_t) std::clamp(pipe_bs_env > 0 ? pipe_bs_env : vmax, 1, vmax);
+            const bool cold_fill = pipe_q.empty() && pipe_wait.size() <= (size_t) nsl * bs_cap;
+            const size_t target_bs = cold_fill ? std::max<size_t>(1, (pipe_wait.size() + (size_t) nsl - 1) / (size_t) nsl) : bs_cap;
+            while ((int) pipe_q.size() < nsl && !pipe_wait.empty()) {
+                const size_t bs = std::min<size_t>(std::min<size_t>(bs_cap, target_bs), pipe_wait.size());
+                std::vector<Act*> grp;
+                grp.reserve(bs);
+                for (size_t i = 0; i < bs; ++i) {
+                    grp.push_back(pipe_wait.front());
+                    pipe_wait.pop_front();
+                }
+                if (!pipe_put(std::move(grp))) { pipe_drain(); return; }
+            }
+            if (!pipe_q.empty()) pipe_take();
+            return;
+        }
+        if (!pipe_q.empty() || !pipe_wait.empty()) pipe_drain();
         if (need.size() == 1) {   // alone (or the last of several still running): its rounds, as with one conversation
             Act& a = *need[0];
             bind(a.seq);
@@ -1777,12 +1875,13 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 a.tok = a.got.back();
                 a.got.pop_back();
             }
-        } else if (need.size() > 1) {   // several: a round of each through the model together
-            // each one's drafts (DSpark, in one drafter pass where they fit one, else a conversation at a time: its
-            // own drafter rings) while their confidence holds, its share of a window at most; then every one's token
-            // and drafts through the model at once (step_multi_spec) and each its verdict (verify_multi).  No drafts
-            // this round: a token of each
-            const int nn = (int) need.size(), share = m.verify_max() / nn;
+        } else if (need.size() > 1) {   // several: slice into batches <= verify_max() so --parallel > kWin runs cleanly
+            const std::vector<Act*> need_all = std::move(need);
+            const int vmax = std::max(1, m.verify_max());
+            for (size_t b0 = 0; b0 < need_all.size(); b0 += (size_t) vmax) {
+            const size_t b1 = std::min(need_all.size(), b0 + (size_t) vmax);
+            std::vector<Act*> need(need_all.begin() + (ptrdiff_t) b0, need_all.begin() + (ptrdiff_t) b1);
+            const int nn = (int) need.size(), share = vmax / nn;
             const auto cancel_all = [&] {
                 std::fprintf(stderr, "ds4: %s\n", err.c_str());
                 for (Act* a : need) {
@@ -1888,6 +1987,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         a.got.pop_back();
                     }
             }
+            }   // end batch slice loop
         }
         };
         // its prompt read: its first token picked, and it writes from the next turn on
@@ -1963,6 +2063,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 waiting.push_front(ln);
                 return;
             }
+            pipe_drain();
             bind(best);
             seq_used[(size_t) best] = ++use_clock;
             if (acts.empty()) m.begin_request();   // (DISK_SKIP_AUTO: between requests only - none runs now)
@@ -2010,6 +2111,88 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // Alone - no other prompt read, no answer running - the rest of it in one run, the pipeline full throughout,
         // until a line comes (a request: the run ends at the next chunk all stages reach, and pieces again)
         const auto read_turn_next = [&](bool answering) {
+            pipe_drain();
+            static const bool pipe_pf_on = std::getenv("DS4_PIPE_PREFILL") == nullptr || std::atoi(std::getenv("DS4_PIPE_PREFILL")) != 0;
+            static const int pipe_pf_bs = std::getenv("DS4_PIPE_FEED_BS") ? std::clamp(std::atoi(std::getenv("DS4_PIPE_FEED_BS")), 1, 16) : 16;
+            if (pipe_pf_on && m.pipe_ready() && read_line.size() >= 2) {
+                std::deque<Act*> elig;
+                std::deque<Act*> rest;
+                while (!read_line.empty()) {
+                    Act* x = read_line.front();
+                    read_line.pop_front();
+                    const bool no_pen = x->r.pen_n == 0 || (x->r.pen_repeat == 1.0f && x->r.pen_freq == 0.0f && x->r.pen_present == 0.0f);
+                    const bool ok_e = !x->done && x->reading && x->P.pics.empty() && x->P.cuts.empty() && no_pen &&
+                                      (x->r.ids.size() > x->P.done) && (x->r.ids.size() - x->P.done <= 256);
+                    if (ok_e) elig.push_back(x);
+                    else rest.push_back(x);
+                }
+                if (elig.size() >= 2) {
+                    const int nsl = std::min(8, m.pipe_slots());
+                    const int wmax = std::min(pipe_pf_bs, std::max(1, m.verify_max()));
+                    struct PfSlot { int slot = 0; Act* act = nullptr; int n = 0; bool last = false; };
+                    std::deque<PfSlot> pq;
+                    bool used[8] = {};
+                    const auto pf_take = [&]() {
+                        if (pq.empty()) return;
+                        PfSlot ps = pq.front();
+                        pq.pop_front();
+                        used[ps.slot] = false;
+                        int tok = -1;
+                        std::string perr;
+                        const bool ok = m.pipe_feed_complete(ps.slot, ps.last ? &tok : nullptr, perr);
+                        Act* x = ps.act;
+                        if (!ok) {
+                            std::fprintf(stderr, "ds4: %s\n", perr.c_str());
+                            x->finish = "cancel";
+                            x->done = true;
+                            return;
+                        }
+                        x->P.done += (size_t) ps.n;
+                        if (ps.last) {
+                            prompt_end(x->P);
+                            x->reading = false;
+                            x->t1 = now_ms();
+                            x->limit = x->r.max_new > 0 ? x->r.max_new : m.max_context() - (long long) x->r.ids.size();
+                            x->tok = tok;
+                        } else {
+                            elig.push_back(x);
+                        }
+                    };
+                    while (!elig.empty() || !pq.empty()) {
+                        while ((int) pq.size() < nsl && !elig.empty()) {
+                            Act* x = elig.front();
+                            elig.pop_front();
+                            if (in.stopped(x->r.rid)) {
+                                x->finish = "cancel";
+                                x->done = true;
+                                continue;
+                            }
+                            int sl = -1;
+                            for (int k = 0; k < nsl; ++k) if (!used[k]) { sl = k; break; }
+                            if (sl < 0) { elig.push_front(x); break; }
+                            const size_t rem = x->r.ids.size() - x->P.done;
+                            const int n = (int) std::min<size_t>((size_t) wmax, rem);
+                            const bool last = (x->P.done + (size_t) n == x->r.ids.size());
+                            std::string perr;
+                            const uint64_t ctr = last ? x->counter++ : 0;
+                            if (!m.pipe_feed_submit(sl, x->seq, x->r.ids.data() + x->P.done, n, last,
+                                                    x->r.temperature, x->r.top_p, x->r.top_k, x->r.min_p, x->r.seed, ctr, perr)) {
+                                std::fprintf(stderr, "ds4: %s\n", perr.c_str());
+                                x->finish = "cancel";
+                                x->done = true;
+                                continue;
+                            }
+                            used[sl] = true;
+                            pq.push_back({sl, x, n, last});
+                        }
+                        if (!pq.empty()) pf_take();
+                    }
+                    read_line = std::move(rest);
+                    return;
+                }
+                for (Act* x : elig) rest.push_front(x);
+                read_line = std::move(rest);
+            }
             Act* a = read_line.front();
             read_line.pop_front();
             const bool alone = read_line.empty() && !answering;
@@ -2073,6 +2256,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         const auto on_line = [&](const std::string& ln) {
             ++lines_taken;
             if (ln == "QUIT") {
+                pipe_drain();
                 quit = true;
                 in.stop_all.store(true);
             } else if (ln.rfind("GEN ", 0) == 0 || ln.rfind("GENI ", 0) == 0) {
@@ -2733,8 +2917,8 @@ int main(int argc, char** argv) {
         else if (a == "--serve") serve_mode = true;
         else if (a == "--parallel") {   // (--serve: conversations at once)
             o.seqs = std::atoi(val("--parallel").c_str());
-            if (o.seqs < 1 || o.seqs > 8) {
-                std::fprintf(stderr, "--parallel takes 1 to 8\n");
+            if (o.seqs < 1 || o.seqs > 256) {
+                std::fprintf(stderr, "--parallel takes 1 to 256\n");
                 return 2;
             }
         }

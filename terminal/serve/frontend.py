@@ -125,7 +125,7 @@ class ChatTemplate:
                                                       and not _text_of(m.get("content")).strip()
                                                       and not m.get("content_blocks")
                                                       and not _has_image(m.get("content")) and not m.get("tool_calls")
-                                                      and not (self._is_nemochonk and (m.get("reasoning_content") or m.get("thinking"))))]     # (NemoChonk: a turn of reasoning only is a turn, `[THINK]..[/THINK]</s>`)
+                                                      and not ((self._is_nemochonk or self._is_dsml) and (m.get("reasoning_content") or m.get("thinking"))))]     # (NemoChonk: a turn of reasoning only is a turn, `[THINK]..[/THINK]</s>`)
         if self._is_hy4 and kwargs:
             from serve import hy4_dialect
             kwargs = hy4_dialect.template_kwargs(kwargs)
@@ -158,6 +158,8 @@ class ChatTemplate:
                     self._muse_flat_warned = True
                     LOGGER.warning("Muse flat-tool template adaptation did not match the pack template; "
                                    "keeping its qualified examples (the model may repeat the namespace)")
+        if self._is_dsml and "drop_thinking" not in kwargs:
+            kwargs = dict(kwargs, drop_thinking=False)
         return template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                **kwargs)
 
@@ -478,10 +480,14 @@ def preserve_kwargs(chat_template_kwargs) -> dict:
     is also the standard default, so this only ever narrows."""
     if not isinstance(chat_template_kwargs, dict):
         return {}
+    if "drop_thinking" in chat_template_kwargs:
+        drop = _flag(chat_template_kwargs["drop_thinking"])
+        keep = not drop
+        return {"preserve_thinking": keep, "preserve_reasoning": keep, "drop_thinking": drop}
     for key in ("preserve_reasoning", "preserve_thinking"):
         if key in chat_template_kwargs:
             keep = _flag(chat_template_kwargs[key])
-            return {"preserve_thinking": keep, "preserve_reasoning": keep}
+            return {"preserve_thinking": keep, "preserve_reasoning": keep, "drop_thinking": not keep}
     return {}
 
 
@@ -1023,8 +1029,11 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
         out = {"role": role, "content": _parts_of(content) if images else _text_of(content)}
         if role == "tool":
             out["_call_id"] = m.get("tool_call_id")
-        if m.get("reasoning_content"):
-            out["reasoning_content"] = m["reasoning_content"]
+        _rc = m.get("reasoning_content")
+        if not _rc:
+            _rc = m.get("reasoning") or m.get("thinking")
+        if _rc:
+            out["reasoning_content"] = _rc
         if m.get("tool_calls"):
             calls = []
             for c in _object_list(m["tool_calls"], "tool_calls"):

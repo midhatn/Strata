@@ -125,8 +125,9 @@ __device__ __forceinline__ int2 tab16(uint32_t q4, const uint32_t* t) {   // vec
 // values as int8 codes 8 (n - 1) + 1, or - 1 when the group's delta is negative: ggml's weight dl ((n - 1) +- 0.125), whose
 // dl (2 sc + 1) / 8 is this kernel's per-sub-block scale, is then d * (s0 lo + s1 hi) exactly
 __device__ __forceinline__ uint32_t iq1_codes(uint32_t n, bool neg) {
-    const uint32_t c = (uint32_t) __vsub4((int) (n * 8u), 0x07070707);   // (n * 8 - 7) in each byte: no carry (n <= 15)
-    return neg ? (uint32_t) __vsub4((int) c, 0x02020202) : c;
+    // Bit-exact 3-inst SWAR (zero __vsub4 emulation on sm_70): n in [0..15] => n*8 <= 120 < 128; bit 7 guards borrow
+    const uint32_t bias = neg ? 0x09090909u : 0x07070707u;
+    return (((n * 8u) | 0x80808080u) - bias) ^ 0x80808080u;
 }
 // IQ1_M has no d field: its F16 scale is the top nibbles of its four u16 scales (ggml's dequantize_row_iq1_m)
 __device__ __forceinline__ uint16_t iq1m_d(const uint8_t* b) {
@@ -333,7 +334,7 @@ __device__ __forceinline__ void decode_b(const uint8_t* __restrict__ b, int ib, 
 #pragma unroll
         for (int t = 0; t < 8; ++t) {
             const uint32_t x = ((ld2(ql + 4 * t) >> sh) & 0x0f0f0f0fu) | (((ld2(qh + 4 * t) >> (2 * quarter)) & 0x03030303u) << 4);
-            s.q[t] = (int) __vsub4(x, 0x20202020u);
+            s.q[t] = (int) ((((x) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
         }
         const int8_t* scl = (const int8_t*) (b + 192) + 8 * h + 2 * quarter;
         s.s0 = scl[0];
@@ -919,14 +920,18 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
             for (int j = 0; j < 8; ++j) dst[j] = __float2half_rn(w8[j]);
         }
         const int sr = src[tr];
+        if (sr >= 0) {
+            const size_t at = (size_t) sr * a.ldx + (size_t) kb * 32 + tq * 8;
+            if (GATE_UP && a.xf16 != nullptr) {
+                *(uint4*) &Tl.x[tr][tq * 8] = *(const uint4*) (a.xf16 + at);
+            } else if (!GATE_UP) {
+                *(uint4*) &Tl.x[tr][tq * 8] = *(const uint4*) (a.xh + at);
+            } else {
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            __half v = __float2half_rn(0.0f);
-            if (sr >= 0) {
-                const size_t at = (size_t) sr * a.ldx + (size_t) kb * 32 + tq * 8 + j;
-                v = GATE_UP ? __float2half_rn(a.xf[at]) : __ushort_as_half(a.xh[at]);
+                for (int j = 0; j < 8; ++j) Tl.x[tr][tq * 8 + j] = __float2half_rn(a.xf[at + j]);
             }
-            Tl.x[tr][tq * 8 + j] = v;
+        } else {
+            *(uint4*) &Tl.x[tr][tq * 8] = make_uint4(0u, 0u, 0u, 0u);
         }
         __syncthreads();
 #pragma unroll

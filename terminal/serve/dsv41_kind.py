@@ -90,6 +90,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     mine = user_args.capture(cfg)
     if mine:
         args = user_args.merge(args, mine)
+    # #11095/#11110: strata-dsv41 does not accept --prompt-cache-spread; strip it even from saved presets
+    args = [a for a in args if a != "--prompt-cache-spread"]
 
     mpath = model_path(cfg)
 
