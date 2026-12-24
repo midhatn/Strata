@@ -2299,13 +2299,14 @@ class StrataEngine:
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
 
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None,
-                      arrival=None):
+                      arrival=None, text_ids=None):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
-        `new`: the request's first admission, including retries with the original `arrival` until it gets a slot."""
+        `new`: the request's first admission, including retries with the original `arrival` until it gets a slot.
+        `text_ids`: the prompt when a slot's K/V can serve its start (None: read whole, `_waiter_reads`)."""
         # A read returning after a give-way keeps its slot. A retry after finding no slot does not.
         parked = after_epoch is not None
-        entry = [plen, time.monotonic() if arrival is None else arrival, new, prompt, cancel, parked]
+        entry = [plen, time.monotonic() if arrival is None else arrival, new, prompt, cancel, parked, text_ids]
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
@@ -2572,13 +2573,35 @@ class StrataEngine:
                                                     self.slot_used[b]))
             return 0
 
-    def _shorter_waiting(self, plen: int) -> bool:
-        """Give way to a prompt at most half as long that can use a slot (#656, #9741)."""
+    def _reads_in_slot(self, slot: int, ids: list[int]) -> int:
+        """The tokens of `ids` a BGEN into this slot reads: all but the start it holds (the caller holds slot_cv)."""
+        if getattr(self, "muse_engine", False) or getattr(self, "glimmer_engine", False):
+            return len(ids)
+        return len(ids) - self._slot_prefix(slot, ids, {})
+
+    def _waiter_reads(self, entry, reader=None) -> int:
+        """The prompt tokens a waiting request would read if let in now (caller holds slot_cv)."""
+        length, _, _, _, request, parked, ids = entry
+        if ids is None or parked or getattr(request, "_strata_preslot", None) is not None:
+            return length
+        first = self.pick_slot(reader) if reader is not None else None
+        if reader is not None and first is None:
+            return length
+        if first is not None:
+            self.slot_busy[first] = True
+        try:
+            slot = self.pick_slot(ids)
+            return length if slot is None else self._reads_in_slot(slot, ids)
+        finally:
+            if first is not None:
+                self.slot_busy[first] = False
+
+    def _shorter_waiting(self, plen: int, reader=None) -> bool:
+        """Give way to a waiting request reading at most half as many tokens as this one (`plen`) and able to use a slot."""
         with self.slot_cv:
-            # Parking this read won't free a slot. A coalesced follower can be assigned one while waiting.
             free = not all(self.slot_busy)
-            return any(length * 2 <= plen and (free or parked or getattr(request, "_strata_preslot", None) is not None)
-                       for length, _, _, _, request, parked in self.wait_lens)
+            return any((free or e[5] or getattr(e[4], "_strata_preslot", None) is not None)
+                       and (e[0] * 2 <= plen or self._waiter_reads(e, reader) * 2 <= plen) for e in self.wait_lens)
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
@@ -2630,7 +2653,8 @@ class StrataEngine:
         yielded_legs = []    # prompt reads that gave way before producing output
         arrival = time.monotonic() if ADMIT_SHORT_FIRST > 0 else None
         ok = yield from self._take_control(cancel, len(prompt), new=True, arrival=arrival,
-                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings and not getattr(self, "muse_engine", False)) else None)
+                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings and not getattr(self, "muse_engine", False)) else None,
+                                           text_ids=None if embeddings else prompt)
         if not ok:
             self._release_preslot(cancel)
             return
@@ -2639,6 +2663,7 @@ class StrataEngine:
         #                                                 of the old process must never read (or answer on) the new ones
         btrace("ctl acquired")
         slot, gen0, reserved = None, None, None
+        reads = len(prompt)     # the tokens its read is worth when others wait (`_shorter_waiting`)
         pre = getattr(cancel, "_strata_preslot", None)
         if pre is not None:                             # STRATA_COALESCE_PREFILL: a request before this one read the prompt into this slot
             slot, cancel._strata_preslot = pre, None
@@ -2652,7 +2677,7 @@ class StrataEngine:
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
-                    ok = yield from self._take_control(cancel, len(prompt))
+                    ok = yield from self._take_control(cancel, len(prompt), text_ids=None if embeddings else prompt)
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -2722,7 +2747,7 @@ class StrataEngine:
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved
                         if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(len(prompt))):
+                                self._shorter_waiting(len(prompt), reader=prompt)):
                             with self.slot_cv:          # the slot the part read will wait in
                                 reserved = self.pick_slot(prompt)
                                 if reserved is not None:
@@ -2793,6 +2818,7 @@ class StrataEngine:
                             with self.slot_cv:
                                 slot = self.pick_slot(prompt, patience_until=patience)
                                 if slot is not None:
+                                    reads = len(prompt) if embeddings else self._reads_in_slot(slot, prompt)
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
                                     if admit_wait:
@@ -2830,7 +2856,8 @@ class StrataEngine:
                             if cancel.is_set():
                                 return
                             if not holding:
-                                ok = yield from self._take_control(cancel, len(prompt), new=arrival is not None, arrival=arrival)
+                                ok = yield from self._take_control(cancel, len(prompt), new=arrival is not None, arrival=arrival,
+                                                                   text_ids=None if embeddings else prompt)
                                 if not ok:
                                     return
                                 holding, born = True, self.gen
@@ -2902,7 +2929,7 @@ class StrataEngine:
                     def ask():        # as give_way above, for the slot this admission reads into
                         nonlocal asked
                         if (not asked and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(len(prompt))):
+                                self._shorter_waiting(reads)):
                             self._send_for(born, f"BYIELD {slot}")
                             asked = True
 
@@ -5517,6 +5544,7 @@ class Service:
         # the thinking of the latest replies, by their answer's text, each beside the end of the prompt it answered
         # (_restore_reasoning)
         self.recent_reasoning: collections.OrderedDict[str, list[tuple[str, str]]] = collections.OrderedDict()
+        self.turn_reasoning: collections.OrderedDict[bytes, str] = collections.OrderedDict()    # the same by _turn_digests
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
@@ -7240,7 +7268,9 @@ class Service:
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         fetched = self._note_unreadable_tool_images(messages, cancel, retained)
-        self._restore_reasoning(messages, log=kwargs.get("enable_thinking") is not False)
+        thread = self._restore_reasoning(messages, log=kwargs.get("enable_thinking") is not False)
+        if cancel is not None:
+            cancel._strata_thread = thread      # for _remember_reasoning, when this request's reply is finished
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
@@ -7641,12 +7671,46 @@ class Service:
             norm.append([name, args])
         return text + ("\n\0" + json.dumps(norm, sort_keys=True, ensure_ascii=False) if norm else "")
 
-    def _remember_reasoning(self, ids, thinking, content, calls, reasoning):
-        """A finished reply's thinking, kept by its answer for _restore_reasoning, with the decoded end of its prompt."""
+    @classmethod
+    def _turn_digests(cls, messages) -> list[bytes]:
+        """For each message, a digest of the conversation up to and with it, without system messages (a date in them may
+        change) and without thinking: the same whether a client sends the thinking back or not."""
+        h, out = hashlib.blake2b(digest_size=16), []
+        for m in messages:
+            role, content = m.get("role"), m.get("content")
+            if role == "assistant":
+                content = cls._answer_key(content, m.get("tool_calls"))
+            elif isinstance(content, list):
+                text = [p.get("text") or "" if isinstance(p, dict) and p.get("type") == "text" else json.dumps(p, sort_keys=True, default=str)
+                        for p in content]
+                content = "\0".join(text)
+            if role not in ("system", "developer"):
+                data = f"{role}\0{content or ''}".encode("utf-8", "surrogatepass")
+                h.update(len(data).to_bytes(8, "little") + data)
+            out.append(h.digest())
+        return out
+
+    @staticmethod
+    def _turn_key(before: bytes, answer: str) -> bytes:
+        return hashlib.blake2b(before + answer.encode("utf-8", "surrogatepass"), digest_size=16).digest()
+
+    TURN_REASONING_MAX = 16384      # turns whose thinking is kept by digest (about 2 KB each)
+
+    def _remember_reasoning(self, ids, thinking, content, calls, reasoning, thread=None):
+        """A finished reply's thinking, kept for _restore_reasoning: by the conversation it answered (`thread`, the digest of
+        its request's messages) and by its answer, with the decoded end of its prompt."""
         key = self._answer_key(content, calls)
         if key and not reasoning and thinking:
             print(f"[strata] reasoning not remembered: the reply ({len(key)} chars) had no thinking", flush=True)
-        if not key or not reasoning:
+        if not key:
+            return
+        if isinstance(thread, bytes):      # (also that it had none: then no other reply's is put there)
+            turn = self._turn_key(thread, key)
+            self.turn_reasoning[turn] = reasoning
+            self.turn_reasoning.move_to_end(turn)
+            while len(self.turn_reasoning) > self.TURN_REASONING_MAX:
+                self.turn_reasoning.popitem(last=False)
+        if not reasoning:
             return
         written = self.recent_reasoning.setdefault(key, [])
         written.append((self.tok.decode(ids[-160:]), reasoning))
@@ -7659,27 +7723,36 @@ class Service:
 
     def _restore_reasoning(self, messages, log=True):
         """An assistant turn sent back without its thinking (OpenAI chat clients drop reasoning_content) gets the
-        thinking this server wrote for that answer.  The template keeps a turn's thinking (preserve_thinking), so
-        without it the prompt left the conversation cache at that turn and the whole answer was read again (~800
-        tokens, 3-4 s on a streamed arena); with it the prompt is what the model wrote."""
-        if not self.recent_reasoning:
-            return
+        thinking this server wrote for that answer.  The reply is found by the whole conversation before it.
+        Only when there is none (the client changed an earlier message), by its answer and the message it follows."""
+        digests = self._turn_digests(messages)
+        thread = digests[-1] if digests else None
+        if not self.recent_reasoning and not self.turn_reasoning:
+            return thread
         for i, m in enumerate(messages):
             if m.get("role") != "assistant" or (m.get("reasoning_content") or "").strip():
                 continue
             key = self._answer_key(m.get("content"), m.get("tool_calls"))
-            r = self._reasoning_for(self.recent_reasoning.get(key), messages[i - 1] if i else None)
+            turn = self._turn_key(digests[i - 1], key) if i and key else None
+            r = self.turn_reasoning.get(turn)
+            if r is not None:
+                self.turn_reasoning.move_to_end(turn)
+            else:
+                r = self._reasoning_for(self.recent_reasoning.get(key), messages[i - 1] if i else None)
             if r:
                 m["reasoning_content"] = r
-                self.recent_reasoning.move_to_end(key)   # a conversation in use keeps its turns' thinking
-            elif log and key and m is messages[-2 if len(messages) > 1 else -1]:
+                if key in self.recent_reasoning:
+                    self.recent_reasoning.move_to_end(key)   # a conversation in use keeps its turns' thinking
+            elif r is None and log and key and m is messages[-2 if len(messages) > 1 else -1]:
                 # only the turn before the new message is reported; a request with thinking off is quiet (its replies
                 # have no thinking to restore)
-                best = max(self.recent_reasoning, key=lambda k: len(os.path.commonprefix([k, key])))
-                n = len(os.path.commonprefix([best, key]))
-                print(f"[strata] reasoning not restored: the previous answer ({len(key)} chars) matches none of the "
-                      f"last {len(self.recent_reasoning)}; nearest ({len(best)} chars) differs at char {n}: "
-                      f"sent {key[n:n + 40]!r}, written {best[n:n + 40]!r}", flush=True)
+                if self.recent_reasoning:
+                    best = max(self.recent_reasoning, key=lambda k: len(os.path.commonprefix([k, key])))
+                    n = len(os.path.commonprefix([best, key]))
+                    print(f"[strata] reasoning not restored: the previous answer ({len(key)} chars) matches none of the "
+                          f"last {len(self.recent_reasoning)}; nearest ({len(best)} chars) differs at char {n}: "
+                          f"sent {key[n:n + 40]!r}, written {best[n:n + 40]!r}", flush=True)
+        return thread
 
     @staticmethod
     def _reasoning_for(written, before):
@@ -7724,7 +7797,8 @@ class Service:
                 elif item[0] == "event" and item[1].kind == "tool_call" and item[1].call is not None:
                     calls.append(item[1].call)
                 elif item[0] == "done":
-                    self._remember_reasoning(ids, thinking, "".join(content), calls, "".join(reasoning).strip())
+                    self._remember_reasoning(ids, thinking, "".join(content), calls, "".join(reasoning).strip(),
+                                             getattr(cancel, "_strata_thread", None))
                 yield item
         finally:
             if counted:

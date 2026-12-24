@@ -6303,7 +6303,6 @@ struct Model::Impl {
                     const size_t mb = rm ? (size_t) std::atoi(rm) : ring_mb_auto();
                     c.ring_n = std::max(Chunk::kParts, (int) ((mb << 20) / stride) / Chunk::kParts * Chunk::kParts);
                 }
-                if (!ball && !dalloc(d, c.ring, (size_t) c.ring_n * stride, err)) return false;
             }
             CK(cudaStreamCreateWithFlags(&c.cs, cudaStreamNonBlocking));
             for (int i = 0; i < Chunk::kParts; ++i) {
@@ -6338,6 +6337,35 @@ struct Model::Impl {
                 if (has_eg && !halloc(c.eg_host[sl], C * pk.eg_layers * (size_t) cols * (eg_rb + ehd / 32), err)) return false;
                 CK(cudaEventCreateWithFlags(&c.emb_ev[sl], cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&c.eg_ev[sl], cudaEventDisableTiming));
+            }
+        }
+        // Equalize prompt staging ring capacity across members of each TP group (Project Maya #1999)
+        // so every rank produces identical streamed batch counts without uneven-split divergence.
+        {
+            const bool ball = borrow_all_on();
+            for (const Group& G : groups) {
+                if (G.mem.size() <= 1) continue;
+                int min_rn = 0;
+                for (int di : G.mem) {
+                    const Chunk* cp = chunks[(size_t) di].get();
+                    if (cp != nullptr && cp->ring_stride > 0 && cp->ring_n > 0)
+                        min_rn = min_rn == 0 ? cp->ring_n : std::min(min_rn, cp->ring_n);
+                }
+                if (min_rn > 0) {
+                    for (int di : G.mem) {
+                        Chunk* cp = chunks[(size_t) di].get();
+                        if (cp != nullptr && cp->ring_stride > 0) cp->ring_n = min_rn;
+                    }
+                }
+            }
+            if (!ball) {
+                for (size_t di = 0; di < devs.size(); ++di) {
+                    Chunk* cp = chunks[di].get();
+                    if (cp == nullptr || cp->ring_stride == 0 || cp->ring_n <= 0) continue;
+                    Dev& d = devs[di];
+                    cudaSetDevice(d.id);
+                    if (!dalloc(d, cp->ring, (size_t) cp->ring_n * cp->ring_stride, err)) return false;
+                }
             }
         }
         return true;

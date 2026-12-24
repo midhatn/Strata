@@ -1153,6 +1153,15 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 return false;
             }
         }
+        // Refuse over-context prompts before touching/resetting state (Project Maya #2088);
+        // compare without signed overflow and emit DONE so strict waiters never hang.
+        if (std::max(0LL, r.max_new) > (long long) m.max_context() - (long long) r.ids.size()) {
+            std::printf("ERR%s the prompt (%zu tokens) and max_new %lld are more than the context %lld\n",
+                        tag.c_str(), r.ids.size(), r.max_new, (long long) m.max_context());
+            std::printf("DONE%s 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", tag.c_str(), r.ids.size());
+            std::fflush(stdout);
+            return false;
+        }
         if (!reuse) {   // (STRATA_DS4_REUSE=0, for A/Bs and tests: every request is a fresh read of its whole prompt)
             m.reset();
             held.clear();
@@ -1254,12 +1263,6 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
         if (took || from == 0) held.clear();   // (a slot is text only: the state that comes back holds no pictures)
         if (took || !continued || from == 0) g_suffix.reset_seq(m.seq_count() > 0 ? m.seq_bound() : 0);
-        if ((int64_t) r.ids.size() + std::max(0LL, r.max_new) > m.max_context()) {
-            std::printf("ERR%s the prompt (%zu tokens) and max_new %lld are more than the context %lld\n", tag.c_str(),
-                        r.ids.size(), r.max_new, (long long) m.max_context());
-            std::fflush(stdout);
-            return false;
-        }
         std::string err;
         bool ok = true;
         // the pictures whose spans the prompt reads (the rest the state holds): encoded (or the cache's), checked

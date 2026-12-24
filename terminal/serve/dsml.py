@@ -56,6 +56,7 @@ class DsmlTranslator:
         self.state = "text"        # text | calls (inside the block) | invoke | param (inside a value)
         self.tool = None
         self.on_param = on_param
+        self._pv = None            # quoted nested <｜DSML｜ invoke> decision state inside a parameter value
 
     @property
     def held(self) -> str:
@@ -70,10 +71,163 @@ class DsmlTranslator:
         """The end of the output: whatever is held is text."""
         return self._run(final=True)
 
+    _OP_INVOKE = "<" + DSML + " invoke"
+    _CL_INVOKE = "</" + DSML + " invoke>"
+    _OP_PARAM = "<" + DSML + " parameter"
+    _CL_PARAM = "</" + DSML + " parameter>"
+
+    @staticmethod
+    def _find_tag(s: str, tag: str, start: int = 0) -> int:
+        i = s.find(tag, start)
+        while i >= 0:
+            nxt = s[i + len(tag):i + len(tag) + 1]
+            if nxt and not (nxt.isspace() or nxt == ">"):
+                i = s.find(tag, i + 1)
+                continue
+            return i
+        return -1
+
+    def _count_region(self, s: str):
+        opens, closes = [], []
+        p = self._find_tag(s, self._OP_PARAM)
+        while p >= 0:
+            opens.append(p)
+            p = self._find_tag(s, self._OP_PARAM, p + 1)
+        c = s.find(self._CL_PARAM)
+        while c >= 0:
+            closes.append(c)
+            c = s.find(self._CL_PARAM, c + len(self._CL_PARAM))
+        return opens, closes
+
+    def _hold_param_tail(self, buf: str) -> int:
+        k = buf.rfind("<")
+        while k >= 0:
+            tail = buf[k:]
+            if ">" not in tail and (self._CL_PARAM.startswith(tail) or self._OP_INVOKE.startswith(tail)
+                                    or tail.startswith(_OPEN) or tail.startswith(_CLOSE)):
+                return len(tail)
+            k = buf.rfind("<", 0, k)
+        return 0
+
+    def _param_step(self, out: list[str], final: bool) -> bool:
+        """Keep balanced quoted <｜DSML｜ invoke>...</｜DSML｜ invoke> inside parameter values as literal data."""
+        buf = self.buf
+        if self._pv is None:
+            inv = self._find_tag(buf, self._OP_INVOKE)
+            c1 = buf.find(self._CL_PARAM)
+            if inv >= 0 and (c1 < 0 or inv < c1):
+                self._pv = {"held": False, "opens": 0}
+                return self._param_step(out, final)
+            if c1 >= 0:
+                if c1:
+                    out.append(buf[:c1])
+                self.buf = buf[c1 + len(self._CL_PARAM):]
+                self.state = "invoke"
+                out.append("\n</parameter>\n")
+                return True
+            if final:
+                out.append(buf)
+                self.buf = ""
+                return True
+            hold = self._hold_param_tail(buf)
+            if len(buf) > hold:
+                out.append(buf[:len(buf) - hold])
+                self.buf = buf[len(buf) - hold:]
+                return True
+            return False
+        if not self._pv["held"]:
+            c1 = buf.find(self._CL_PARAM)
+            if c1 >= 0:
+                head = buf[:c1]
+                opens, _ = self._count_region(head)
+                self._pv["opens"] += len(opens)
+                self.buf = buf[c1:]
+                self._pv["held"] = True
+                if head:
+                    out.append(head)
+                return True
+            if final:
+                out.append(buf)
+                self.buf = ""
+                self._pv = None
+                return True
+            hold = self._hold_param_tail(buf)
+            if len(buf) > hold:
+                emit = buf[:len(buf) - hold]
+                opens, _ = self._count_region(emit)
+                self._pv["opens"] += len(opens)
+                self.buf = buf[len(buf) - hold:]
+                out.append(emit)
+                return True
+            return False
+        q = buf.find(self._CL_INVOKE)
+        if q < 0:
+            if final and buf.startswith(self._CL_PARAM):
+                self.buf = buf[len(self._CL_PARAM):]
+                self._pv = None
+                self.state = "invoke"
+                out.append("\n</parameter>\n")
+                return True
+            if final:
+                out.append(buf)
+                self.buf = ""
+                self._pv = None
+                return True
+            return False
+        extra_opens, extra_closes = self._count_region(buf[:q])
+        opens = self._pv["opens"] + len(extra_opens)
+        closes = len(extra_closes)
+        q_end = q + len(self._CL_INVOKE)
+        post = buf.find(self._CL_PARAM, q_end)
+        if closes <= opens and post < 0:
+            if not final:
+                return False
+            # Stream ended right after balanced quoted invoke without outer closer
+            if not self._pv["opens"] and buf.startswith(self._CL_PARAM):
+                self.buf = buf[len(self._CL_PARAM):]
+                self._pv = None
+                self.state = "invoke"
+                out.append("\n</parameter>\n")
+                return True
+            out.append(buf[:q_end])
+            self.buf = buf[q_end:]
+            self._pv = None
+            return True
+        if closes <= opens and post >= 0:
+            out.append(buf[:q_end])
+            self.buf = buf[q_end:]
+            self._pv = None
+            return True
+        if self._pv["opens"] == 0:
+            self.buf = buf[len(self._CL_PARAM):]
+            self._pv = None
+            self.state = "invoke"
+            out.append("\n</parameter>\n")
+            return True
+        depth = self._pv["opens"] - 1
+        for c in extra_closes:
+            if depth == 0:
+                if c:
+                    out.append(buf[:c])
+                self.buf = buf[c + len(self._CL_PARAM):]
+                self._pv = None
+                self.state = "invoke"
+                out.append("\n</parameter>\n")
+                return True
+            depth -= 1
+        out.append(buf[:q_end])
+        self.buf = buf[q_end:]
+        self._pv = None
+        return True
+
     # ------------------------------------------------------------------------------------------------
     def _run(self, final: bool) -> str:
         out: list[str] = []
         while self.buf:
+            if self.state == "param":
+                if not self._param_step(out, final):
+                    break
+                continue
             lt = self.buf.find("<")
             if lt < 0:
                 self._text(self.buf, out)
@@ -117,6 +271,9 @@ class DsmlTranslator:
                 self.buf = s[gt + 1:]
                 self.state = "invoke"
                 out("\n</parameter>\n")
+                return True
+            if self.state in ("calls", "invoke"):
+                self.buf = s[gt + 1:]           # drop stray </｜DSML｜ parameter> closer outside a value
                 return True
             return None
         m = _INVOKE_END.fullmatch(head) or _CALLS_END.fullmatch(head)
@@ -197,6 +354,13 @@ class DsmlOutputParser(OutputParser):
             self.sdeclared[name] = "string"
 
     def feed(self, delta: str):
+        if self.state == "reasoning":
+            evs = self._watch(super().feed(delta))
+            if self.state != "reasoning" and self.buf:
+                # Transitioned out of </think>: translate buffered answer text through DSML now
+                rem, self.buf = self.buf, ""
+                evs += self._watch(super().feed(self.dsml.feed(rem)))
+            return evs
         return self._watch(super().feed(self.dsml.feed(delta)))
 
     def finish(self, reason: str | None = None):
@@ -204,6 +368,18 @@ class DsmlOutputParser(OutputParser):
         out = self._watch(super().feed(rest) if rest else [])
         out += self._watch(super().finish(reason))
         text = "".join(self._reasoning).strip()
+        if text and not self._answered:
+            # Salvage the last complete DSML tool call written inside reasoning when no answer/call was emitted
+            ci = text.rfind("</" + DSML + " invoke>")
+            oi = text.rfind("<" + DSML + " invoke")
+            if ci > oi >= 0:
+                salvage = DsmlOutputParser(thinking=False, tools=list(self.schemas.values()))
+                sev = salvage.feed(text) + salvage.finish("stop")
+                scalls = [ev for ev in sev if ev.kind == "tool_call" and ev.call is not None]
+                if scalls:
+                    self._answered = True
+                    out.append(scalls[-1])
+                    return out
         if reason in (None, "stop") and text and not self._answered:
             self._answered = True
             out.append(Event("content", text))

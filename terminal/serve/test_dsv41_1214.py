@@ -118,6 +118,48 @@ class Official1214TemplateAndDsml(unittest.TestCase):
         self.assertEqual(calls[1].name, "get_time")
         self.assertEqual(calls[1].arguments, {"tz": "CET"})
 
+    def test_dsml_quoted_nested_invoke_and_reasoning_salvage(self):
+        tools = [
+            {"name": "write_file",
+             "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}},
+            {"name": "get_weather",
+             "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
+        ]
+        # 1. Balanced nested DSML invoke quoted inside a parameter value stays literal data
+        quoted = (
+            '<｜DSML｜ invoke name="get_weather">\n'
+            '<｜DSML｜ parameter name="city" string="true">Rome</｜DSML｜ parameter>\n'
+            '</｜DSML｜ invoke>'
+        )
+        stream = (
+            "Drafting file.\n</think>\n"
+            '<｜DSML｜ calls>\n'
+            '<｜DSML｜ invoke name="write_file">\n'
+            '<｜DSML｜ parameter name="path" string="true">example.txt</｜DSML｜ parameter>\n'
+            f'<｜DSML｜ parameter name="content" string="true">Example:\n{quoted}\nDone.</｜DSML｜ parameter>\n'
+            '</｜DSML｜ invoke>\n'
+            '</｜DSML｜ calls>'
+        )
+        p = dsml.DsmlOutputParser(thinking=True, tools=tools)
+        evs = []
+        for i in range(0, len(stream), 5):
+            evs.extend(p.feed(stream[i:i + 5]))
+        evs.extend(p.finish("stop"))
+        calls = [ev.call for ev in evs if ev.kind == "tool_call"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].name, "write_file")
+        self.assertEqual(calls[0].arguments["path"], "example.txt")
+        self.assertIn(quoted, calls[0].arguments["content"])
+
+        # 2. Salvage last complete DSML tool call written inside reasoning when turn emits no answer
+        p2 = dsml.DsmlOutputParser(thinking=True, tools=tools)
+        evs2 = p2.feed("Thinking... let me draft a call:\n" + quoted + "\nActually wait, hit budget")
+        evs2.extend(p2.finish("length"))
+        calls2 = [ev.call for ev in evs2 if ev.kind == "tool_call"]
+        self.assertEqual(len(calls2), 1)
+        self.assertEqual(calls2[0].name, "get_weather")
+        self.assertEqual(calls2[0].arguments, {"city": "Rome"})
+
 
 class Dsv41SamplingKindAndVision(unittest.TestCase):
     def test_official_sampling_defaults(self):
