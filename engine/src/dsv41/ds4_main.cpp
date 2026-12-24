@@ -1714,8 +1714,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::vector<Act*> acts;
         };
         std::deque<PipeGroup> pipe_q;
+        std::deque<PipeGroup> pipe_p0;
         std::deque<Act*> pipe_wait;
         bool pipe_slot_used[8] = {};
+        const bool pipe_wf = (m.pipe_max_passes() == 2) &&
+                             (std::getenv("DS4_PIPE_WAVEFRONT") == nullptr || std::atoi(std::getenv("DS4_PIPE_WAVEFRONT")) != 0);
         const int pipe_min = std::getenv("DS4_PIPE_MIN") ? std::max(2, std::atoi(std::getenv("DS4_PIPE_MIN"))) : 8;
         const bool pipe_pf_on = std::getenv("DS4_PIPE_PREFILL") == nullptr || std::atoi(std::getenv("DS4_PIPE_PREFILL")) != 0;
         const int pipe_pf_vmax = std::max(1, m.verify_max());
@@ -1749,6 +1752,47 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             pipe_slot_used[sl] = true;
             pipe_q.push_back({sl, std::move(grp)});
+            return true;
+        };
+        const auto pipe_put_p0 = [&](std::vector<Act*> grp) -> bool {
+            int sl = -1;
+            const int nsl = std::min(8, m.pipe_slots());
+            for (int k = 0; k < nsl; ++k) if (!pipe_slot_used[k]) { sl = k; break; }
+            if (sl < 0 || grp.empty()) return false;
+            const int nn = (int) grp.size();
+            std::vector<int> sv(nn), tv(nn), tks(nn);
+            std::vector<float> temps(nn), tps(nn), mps(nn);
+            std::vector<uint64_t> seeds(nn), ctrs(nn);
+            for (int i = 0; i < nn; ++i) {
+                Act& a = *grp[(size_t) i];
+                sv[i] = a.seq; tv[i] = a.tok;
+                temps[i] = a.r.temperature; tps[i] = a.r.top_p; tks[i] = a.r.top_k; mps[i] = a.r.min_p;
+                seeds[i] = a.r.seed; ctrs[i] = a.counter++;
+            }
+            std::string perr;
+            if (!m.pipe_submit_pass0(sl, sv.data(), tv.data(), nn, temps.data(), tps.data(), tks.data(), mps.data(),
+                                     seeds.data(), ctrs.data(), perr)) {
+                std::fprintf(stderr, "ds4: %s\n", perr.c_str());
+                for (Act* a : grp) { a->inflight = false; a->finish = "cancel"; a->done = true; }
+                return false;
+            }
+            pipe_slot_used[sl] = true;
+            pipe_p0.push_back({sl, std::move(grp)});
+            return true;
+        };
+        const auto pipe_flush_p0 = [&]() -> bool {
+            while (!pipe_p0.empty()) {
+                PipeGroup pg = std::move(pipe_p0.front());
+                pipe_p0.pop_front();
+                std::string perr;
+                if (!m.pipe_submit_pass1(pg.slot, perr)) {
+                    std::fprintf(stderr, "ds4: %s\n", perr.c_str());
+                    pipe_slot_used[pg.slot] = false;
+                    for (Act* a : pg.acts) { a->inflight = false; a->finish = "cancel"; a->done = true; }
+                    return false;
+                }
+                pipe_q.push_back(std::move(pg));
+            }
             return true;
         };
         const auto pipe_take = [&]() {
@@ -1902,6 +1946,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
         };
         const auto pipe_drain = [&]() {
+            (void) pipe_flush_p0();
             while (!pipe_q.empty()) pipe_take();
             while (!pipe_wait.empty()) {
                 const int vmax = std::max(1, m.verify_max());
@@ -2034,6 +2079,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         std::fflush(stdout);
         size_t in_air = pipe_wait.size();
         for (const PipeGroup& pg : pipe_q) in_air += pg.acts.size();
+        for (const PipeGroup& pg : pipe_p0) in_air += pg.acts.size();
         static const int pipe_spec_off_at = [] {
             const char* v = std::getenv("DS4_PIPE_SPEC_OFF_AT");
             if (v == nullptr) v = std::getenv("STRATA_DS4_PIPE_SPEC_OFF_AT");
@@ -2046,7 +2092,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const bool has_pen = a->r.pen_n != 0 && (a->r.pen_repeat != 1.0f || a->r.pen_freq != 0.0f || a->r.pen_present != 0.0f);
             if (want_s || has_pen) { all_pipe_ok = false; break; }
         }
-        if (m.pipe_ready() && spipe_q.empty() && ((!pipe_q.empty() || !pipe_wait.empty()) || (all_pipe_ok && need.size() + in_air >= (size_t) pipe_min))) {
+        if (m.pipe_ready() && spipe_q.empty() && ((!pipe_q.empty() || !pipe_p0.empty() || !pipe_wait.empty()) || (all_pipe_ok && need.size() + in_air >= (size_t) pipe_min))) {
             if (m.pipe_tick_due()) {
                 pipe_drain();
                 m.pipe_tick();
@@ -2062,7 +2108,25 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const size_t bs_cap = (size_t) std::clamp(pipe_bs_env > 0 ? pipe_bs_env : vmax, 1, vmax);
             size_t n_active = pipe_wait.size();
             for (const PipeGroup& pg : pipe_q) n_active += pg.acts.size();
+            for (const PipeGroup& pg : pipe_p0) n_active += pg.acts.size();
             const size_t bs_eff = std::max<size_t>(1, std::min<size_t>(bs_cap, (n_active + (size_t) nsl - 1) / (size_t) nsl));
+            if (pipe_wf) {
+                while ((int) (pipe_q.size() + pipe_p0.size()) < nsl && !pipe_wait.empty()) {
+                    const size_t bs = std::min<size_t>(bs_eff, pipe_wait.size());
+                    std::vector<Act*> grp;
+                    grp.reserve(bs);
+                    for (size_t i = 0; i < bs; ++i) {
+                        grp.push_back(pipe_wait.front());
+                        pipe_wait.pop_front();
+                    }
+                    if (!pipe_put_p0(std::move(grp))) { pipe_drain(); return; }
+                }
+                if (pipe_q.empty() && !pipe_p0.empty()) {
+                    if (!pipe_flush_p0()) { pipe_drain(); return; }
+                }
+                if (!pipe_q.empty()) pipe_take();
+                return;
+            }
             while ((int) pipe_q.size() < nsl && !pipe_wait.empty()) {
                 const size_t bs = std::min<size_t>(bs_eff, pipe_wait.size());
                 std::vector<Act*> grp;
@@ -2076,7 +2140,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             if (!pipe_q.empty()) pipe_take();
             return;
         }
-        if (!pipe_q.empty() || !pipe_wait.empty()) pipe_drain();
+        if (!pipe_q.empty() || !pipe_p0.empty() || !pipe_wait.empty()) pipe_drain();
         size_t sin_air = 0;
         for (const SpecPipeGroup& pg : spipe_q) sin_air += pg.acts.size();
         const int spipe_nsl = m.pipe_spec_ready() ? std::min(8, m.pipe_spec_slots()) : 0;
@@ -2583,10 +2647,28 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     struct PfSeg { Act* act = nullptr; int n = 0; bool last = false; bool hit_cut = false; };
                     struct PfSlot { int slot = 0; std::vector<PfSeg> segs; int n_samp = 0; };
                     std::deque<PfSlot> pq;
+                    std::deque<PfSlot> pq_p0;
                     std::deque<Act*> short_q;   // coalesces short continuation tails (<= wmax/2) so 4x12-tok tails pack into T=48..60 WMMA slots
                     std::vector<Act*> pf_done;
                     std::vector<Act*> pf_cut;
                     bool used[8] = {};
+                    const auto pf_flush_p0 = [&]() {
+                        while (!pq_p0.empty()) {
+                            PfSlot ps = std::move(pq_p0.front());
+                            pq_p0.pop_front();
+                            std::string perr;
+                            if (!m.pipe_feed_pass1(ps.slot, perr)) {
+                                std::fprintf(stderr, "ds4: %s\n", perr.c_str());
+                                used[ps.slot] = false;
+                                for (const PfSeg& sg : ps.segs) {
+                                    sg.act->finish = "cancel";
+                                    sg.act->done = true;
+                                }
+                                continue;
+                            }
+                            pq.push_back(std::move(ps));
+                        }
+                    };
                     const auto rem_to_stop = [](Act* x) -> size_t {
                         while (x->P.next_cut < x->P.cuts.size() && (size_t) x->P.cuts[x->P.next_cut].pos <= x->P.done)
                             ++x->P.next_cut;
@@ -2637,9 +2719,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         }
                         for (auto it = cont.rbegin(); it != cont.rend(); ++it) elig.push_front(*it);
                     };
-                    while (!elig.empty() || !short_q.empty() || !pq.empty() || !pf_cut.empty()) {
-                        while (!elig.empty() || !short_q.empty() || !pq.empty()) {
-                            while ((int) pq.size() < nsl && (!elig.empty() || !short_q.empty())) {
+                    while (!elig.empty() || !short_q.empty() || !pq.empty() || !pq_p0.empty() || !pf_cut.empty()) {
+                        while (!elig.empty() || !short_q.empty() || !pq.empty() || !pq_p0.empty()) {
+                            while ((int) (pq.size() + pq_p0.size()) < nsl && (!elig.empty() || !short_q.empty())) {
                                 int sl = -1;
                                 for (int k = 0; k < nsl; ++k) if (!used[k]) { sl = k; break; }
                                 if (sl < 0) break;
@@ -2651,7 +2733,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                 // (e.g. 128 x 1-tok suffixes split 32+32+32+32 across all 4 stages!).
                                 int slot_cap = wmax;
                                 if (batch_sfx_on && src_q.size() >= 2) {
-                                    const int free_slots = std::max(1, nsl - (int) pq.size());
+                                    const int free_slots = std::max(1, nsl - (int) (pq.size() + pq_p0.size()));
                                     size_t sum_rem = 0;
                                     const size_t cap_scan = (size_t) free_slots * (size_t) wmax;
                                     for (Act* cand : src_q) {
@@ -2729,7 +2811,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                     const uint64_t ctr = sg.last ? sg.act->counter++ : 0;
                                     ok_sub = m.pipe_feed_submit(sl, sg.act->seq, sg.act->r.ids.data() + sg.act->P.done, sg.n,
                                                                 sg.last, sg.act->r.temperature, sg.act->r.top_p,
-                                                                sg.act->r.top_k, sg.act->r.min_p, sg.act->r.seed, ctr, perr);
+                                                                sg.act->r.top_k, sg.act->r.min_p, sg.act->r.seed, ctr, perr,
+                                                                pipe_wf);
                                 } else {
                                     const int ns = (int) segs.size();
                                     std::vector<int> sv(ns), lens(ns), tks_k(ns);
@@ -2754,7 +2837,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                     }
                                     ok_sub = m.pipe_feed_multi_submit(sl, sv.data(), tps.data(), lens.data(), ws_b.get(), ns,
                                                                       temps.data(), tps_f.data(), tks_k.data(), mps_f.data(),
-                                                                      seeds.data(), ctrs.data(), perr);
+                                                                      seeds.data(), ctrs.data(), perr, pipe_wf);
                                 }
                                 if (!ok_sub) {
                                     std::fprintf(stderr, "ds4: %s\n", perr.c_str());
@@ -2765,8 +2848,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                     continue;
                                 }
                                 used[sl] = true;
-                                pq.push_back({sl, std::move(segs), n_samp});
+                                if (pipe_wf) pq_p0.push_back({sl, std::move(segs), n_samp});
+                                else pq.push_back({sl, std::move(segs), n_samp});
                             }
+                            if (pq.empty() && !pq_p0.empty()) pf_flush_p0();
                             if (!pq.empty()) pf_take();
                         }
                         // pq is empty -> pipe_live_n == 0 (unparked): safe to bind() & snapshot interior marks before continuing.

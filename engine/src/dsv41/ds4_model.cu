@@ -1602,7 +1602,15 @@ struct Model::Impl {
         cudaEvent_t ev_head = nullptr;
         WinPlan wp;
         std::vector<int> sv;
+        std::vector<float> temps, top_ps, min_ps;
+        std::vector<int> top_ks;
+        std::vector<uint64_t> seeds, counters;
+        std::vector<int> feed_lrows;
+        int feed_T = 0;
+        int feed_n_logits = 0;
+        bool feed_all_greedy_1to1 = false;
         int T = 0;
+        int pass_done = -1;
         bool live = false;
     };
     PipeSlot pslot[kPipeSlots];
@@ -19676,7 +19684,12 @@ struct Model::Impl {
         int skip = std::min(n - 1, n + after - keep);   // (at least the last row through every layer)
         if (inner != nullptr && !inner->empty()) skip = std::min(skip, (int) (inner->front().first - pos) - keep);
         const int a = yl > 0 && skip >= kYocoMin ? skip : 0;
-        const int nc = (n + chunk - 1) / chunk, per = (n + nc - 1) / nc;
+        static const int sub2p = [] {
+            const char* e = std::getenv("DS4_2PASS_SUBCHUNK");
+            return e != nullptr ? std::atoi(e) : 1024;
+        }();
+        const int eff_chunk = (max_passes > 1 && sub2p >= 512 && sub2p < chunk && n <= 16384) ? sub2p : chunk;
+        const int nc = (n + eff_chunk - 1) / eff_chunk, per = (n + nc - 1) / nc;
         if (std::getenv("DS4_CHUNK_LOG") != nullptr) std::fprintf(stderr, "forward_chunks n %d nc %d per %d yoco %d keep %d skip_rows %d (after %d, first point at row %d)\n", n, nc, per, yl, keep, a,
                                                        after, inner != nullptr && !inner->empty() ? (int) (inner->front().first - pos) : -1);
         Run run;
@@ -20259,8 +20272,8 @@ struct Model::Impl {
 
     // threads: each device's thread enqueues its layers (a group's members each their share) at once, the
     // devices waiting on each other through host-mapped flags (the window's seq)
-    bool forward_par_wp(int64_t p0, int T, WinPlan& wp, std::string& err) {
-        if (kv_pool_on) {
+    bool forward_par_wp(int64_t p0, int T, WinPlan& wp, std::string& err, int pass_filter = -1, bool reuse_win = false) {
+        if (kv_pool_on && !reuse_win) {
             if (wp.nrow > 0) {
                 SeqMask amask;
                 int64_t mpos[256] = {};
@@ -20277,12 +20290,12 @@ struct Model::Impl {
                 return false;
             }
         }
-        wp.win = ++win_seq;
+        if (!reuse_win) wp.win = ++win_seq;
         std::vector<std::string> errs(devs.size());
         for (size_t di = 0; di < devs.size(); ++di)
-            workers[di]->submit([this, di, p0, T, &wp, &errs] {
+            workers[di]->submit([this, di, p0, T, &wp, &errs, pass_filter] {
                 std::string e;
-                if (!run_dev((int) di, p0, T, wp, e)) {
+                if (!run_dev((int) di, p0, T, wp, e, pass_filter)) {
                     errs[di] = e.empty() ? "a device's thread failed" : e;
                     std::fprintf(stderr, "ds4: forward_par_wp worker CUDA%d failed: %s\n", devs[di].id, errs[di].c_str());
                 }
@@ -20350,7 +20363,7 @@ struct Model::Impl {
         return x;
     }
 
-    bool run_dev(int di, int64_t p0, int T, const WinPlan& wp, std::string& err) {
+    bool run_dev(int di, int64_t p0, int T, const WinPlan& wp, std::string& err, int pass_filter = -1) {
         Dev& d = devs[(size_t) di];
         cudaSetDevice(d.id);
         cudaStream_t s = d.st;
@@ -20359,6 +20372,7 @@ struct Model::Impl {
         std::vector<char> got(srcs.size(), 0);
         for (int il = 0; il < g.nl; ++il) {
             Layer& L0 = L[(size_t) il];
+            if (pass_filter >= 0 && L0.pass != pass_filter) continue;
             int mi = -1;
             for (int m = 0; m < L0.nm; ++m)
                 if (member(L0, m).dev == di) mi = m;
@@ -20416,7 +20430,8 @@ struct Model::Impl {
             if (last && mi == 0 && il + 1 < g.nl)
                 xfer_put(hand_xfer(d.hand[L0.pass], d, T, true), d.hand_flag[L0.pass], wp.win, d.xcnt, s);
         }
-        if (d.grp == devs[(size_t) head_dev].grp) return head_rows_dev(di, T, err);
+        if (d.grp == devs[(size_t) head_dev].grp && (pass_filter < 0 || pass_filter == max_passes - 1))
+            return head_rows_dev(di, T, err);
         return true;
     }
 
@@ -22170,7 +22185,152 @@ struct Model::Impl {
             return false;
         }
         p.live = true;
+        p.pass_done = max_passes - 1;
         ++pipe_live_n;
+        return true;
+    }
+    bool pipe_submit_pass0(int s, const int* sv, const int* tk, int n,
+                           const float* temps, const float* top_ps, const int* top_ks, const float* min_ps,
+                           const uint64_t* seeds, const uint64_t* counters, std::string& err) {
+        if (max_passes != 2) return pipe_submit(s, sv, tk, n, temps, top_ps, top_ks, min_ps, seeds, counters, err);
+        if (!pipe_ready()) { err = "DS4_PIPE not ready"; return false; }
+        if (!pipe_make(err)) return false;
+        if (s < 0 || s >= kPipeSlots || pslot[s].live) { err = "pipe_submit_pass0: bad or busy slot"; return false; }
+        if (n < 1 || n > kWin) { err = "pipe_submit_pass0: bad n"; return false; }
+        for (int i = 0; i < n; ++i) {
+            if (sv[i] < 0 || sv[i] >= (int) sqs.size()) { err = "pipe_submit_pass0: seq out of range"; return false; }
+            if (tk[i] < 0 || tk[i] >= g.vocab) { err = "pipe_submit_pass0: token out of range"; return false; }
+            if (seq_pos(sv[i]) + 1 > o.max_context) { err = "the context is full"; return false; }
+        }
+        if (pipe_live_n == 0) seq_park();
+        if (kv_pool_on) {
+            SeqMask amask;
+            for (int k = 0; k < kPipeSlots; ++k)
+                if (pslot[k].live)
+                    for (int sq : pslot[k].sv) amask.set(sq);
+            for (int i = 0; i < n; ++i) amask.set(sv[i]);
+            for (int i = 0; i < n; ++i)
+                if (!kv_ensure(sv[i], sqs[(size_t) sv[i]].pos + 1 + kWin, amask, /*parked=*/true, err)) {
+                    if (pipe_live_n == 0) seq_unpark();
+                    return false;
+                }
+        }
+        PipeSlot& p = pslot[s];
+        WinPlan& wp = p.wp;
+        wp.nrow = n;
+        p.sv.assign(sv, sv + n);
+        p.temps.assign(temps, temps + n);
+        p.top_ps.assign(top_ps, top_ps + n);
+        p.top_ks.assign(top_ks, top_ks + n);
+        p.min_ps.assign(min_ps, min_ps + n);
+        p.seeds.assign(seeds, seeds + n);
+        p.counters.assign(counters, counters + n);
+        p.T = n;
+        for (int i = 0; i < n; ++i) {
+            SeqState& q = sqs[(size_t) sv[i]];
+            q.slot_held = false;
+            wp.rseq[i] = sv[i];
+            wp.rpos[i] = q.pos;
+            q.toks.push_back(tk[i]);
+            q.ctoks.push_back(tk[i] < pk.eg_vocab ? pk.eg_map[(size_t) tk[i]] : 0);
+            q.pos += 1;
+        }
+        pipe_point(s);
+        if (s != 0) std::swap(eg_win, p.eg_win);
+        for (int li = 0; li < pk.eg_layers; ++li) {
+            EgBatch& b = *eg_win[(size_t) li];
+            if (b.live) eg_finish(b);
+            eg_issue(0, n, li, nullptr, b, &wp);
+        }
+        const int D = g.dim;
+        for (int t = 0; t < n; ++t)
+            std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tk[t] * D, (size_t) D * 2);
+        plan_window(0, n, wp);
+        prof_window = false;
+        n_logits = n;
+        logits_all = false;
+        spec_win = false;
+        pipe_skip_tap = true;
+        const bool ok = forward_par_wp(0, n, wp, err, /*pass_filter=*/0, /*reuse_win=*/false);
+        pipe_skip_tap = false;
+        for (auto& b : eg_win)
+            if (b->live) eg_finish(*b);
+        if (s != 0) std::swap(eg_win, p.eg_win);
+        pipe_point(0);
+        if (!ok) {
+            for (int i = 0; i < n; ++i) {
+                SeqState& q = sqs[(size_t) sv[i]];
+                q.pos -= 1;
+                if ((int64_t) q.toks.size() > q.pos) q.toks.resize((size_t) q.pos);
+                if ((int64_t) q.ctoks.size() > q.pos) q.ctoks.resize((size_t) q.pos);
+            }
+            p.sv.clear();
+            p.T = 0;
+            p.pass_done = -1;
+            if (pipe_live_n == 0) seq_unpark();
+            return false;
+        }
+        p.live = true;
+        p.pass_done = 0;
+        ++pipe_live_n;
+        return true;
+    }
+    bool pipe_submit_pass1(int s, std::string& err) {
+        if (s < 0 || s >= kPipeSlots || !pslot[s].live) { err = "pipe_submit_pass1: bad or idle slot"; return false; }
+        PipeSlot& p = pslot[s];
+        if (p.pass_done >= max_passes - 1) return true;
+        const int n = p.T;
+        pipe_point(s);
+        if (s != 0) std::swap(eg_win, p.eg_win);
+        prof_window = false;
+        n_logits = n;
+        logits_all = false;
+        spec_win = false;
+        pipe_skip_tap = true;
+        bool ok = forward_par_wp(0, n, p.wp, err, /*pass_filter=*/1, /*reuse_win=*/true);
+        pipe_skip_tap = false;
+        if (s != 0) std::swap(eg_win, p.eg_win);
+        if (ok) {
+            Dev& hd = devs[(size_t) head_dev];
+            cudaSetDevice(hd.id);
+            bool all_greedy = (n > 1);
+            for (int r = 0; r < n && all_greedy; ++r)
+                if (p.temps[(size_t) r] > 0.0f) all_greedy = false;
+            if (all_greedy) {
+                strata::dsv41k::SamplerParams sp;
+                sp.greedy = true;
+                sp.temperature = 0.0f;
+                strata::dsv41k::sample_tokens(hd.logits, n, g.vocab, nullptr, 0, sp, hd.tok, hd.st);
+            } else {
+                for (int r = 0; r < n; ++r) {
+                    strata::dsv41k::SamplerParams sp;
+                    sp.temperature = p.temps[(size_t) r];
+                    sp.greedy = p.temps[(size_t) r] <= 0.0f;
+                    sp.top_p = p.top_ps[(size_t) r];
+                    sp.top_k = p.top_ks[(size_t) r];
+                    sp.min_p = p.min_ps[(size_t) r];
+                    sp.seed = p.seeds[(size_t) r];
+                    sp.counter = p.counters[(size_t) r];
+                    strata::dsv41k::sample_tokens(hd.logits + (size_t) r * g.vocab, 1, g.vocab, nullptr, 0, sp, hd.tok + r, hd.st);
+                }
+            }
+            if (cudaMemcpyAsync(p.h_tok, hd.tok, (size_t) n * sizeof(int), cudaMemcpyDeviceToHost, hd.st) != cudaSuccess ||
+                cudaEventRecord(p.ev_head, hd.st) != cudaSuccess) {
+                err = "pipe_submit_pass1: sample D2H/event failed";
+                ok = false;
+            }
+        }
+        pipe_point(0);
+        if (!ok) {
+            p.live = false;
+            p.pass_done = -1;
+            --pipe_live_n;
+            p.sv.clear();
+            p.T = 0;
+            if (pipe_live_n == 0) seq_unpark();
+            return false;
+        }
+        p.pass_done = 1;
         return true;
     }
     bool pipe_complete(int s, int* out_tokens, std::string& err) {
@@ -22178,6 +22338,7 @@ struct Model::Impl {
         PipeSlot& p = pslot[s];
         if (!p.live) return true;
         p.live = false;
+        p.pass_done = -1;
         --pipe_live_n;
         const cudaError_t ce = cudaEventSynchronize(p.ev_head);
         if (ce != cudaSuccess) {
@@ -22215,7 +22376,7 @@ struct Model::Impl {
 
     bool pipe_feed_submit(int s, int seq, const int* tk, int n, bool want_sample,
                           float temp, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter,
-                          std::string& err) {
+                          std::string& err, bool pass0_only = false) {
         if (!pipe_ready()) { err = "DS4_PIPE not ready"; return false; }
         if (!pipe_make(err)) return false;
         if (s < 0 || s >= kPipeSlots || pslot[s].live) { err = "pipe_feed_submit: bad or busy slot"; return false; }
@@ -22262,17 +22423,29 @@ struct Model::Impl {
         for (int t = 0; t < n; ++t)
             std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tk[t] * D, (size_t) D * 2);
         plan_window(0, n, wp);
+        const bool p0_only = pass0_only && max_passes == 2;
         prof_window = false;
         n_logits = want_sample ? 1 : 0;
         logits_all = false;
         spec_win = false;
         pipe_skip_tap = true;
-        bool ok = forward_par_wp(0, n, wp, err);
+        bool ok = forward_par_wp(0, n, wp, err, p0_only ? 0 : -1, /*reuse_win=*/false);
         pipe_skip_tap = false;
         for (auto& b : eg_win)
             if (b->live) eg_finish(*b);
         if (s != 0) std::swap(eg_win, p.eg_win);
-        if (ok) {
+        if (ok && p0_only) {
+            p.feed_T = n;
+            p.feed_n_logits = want_sample ? 1 : 0;
+            p.feed_all_greedy_1to1 = false;
+            p.feed_lrows.clear();
+            p.temps.clear(); p.top_ps.clear(); p.top_ks.clear(); p.min_ps.clear(); p.seeds.clear(); p.counters.clear();
+            if (want_sample) {
+                p.feed_lrows.push_back(0);
+                p.temps.push_back(temp); p.top_ps.push_back(top_p); p.top_ks.push_back(top_k);
+                p.min_ps.push_back(min_p); p.seeds.push_back(seed); p.counters.push_back(counter);
+            }
+        } else if (ok) {
             Dev& hd = devs[(size_t) head_dev];
             cudaSetDevice(hd.id);
             if (want_sample) {
@@ -22302,10 +22475,12 @@ struct Model::Impl {
             if ((int64_t) q.ctoks.size() > pos0) q.ctoks.resize((size_t) pos0);
             p.sv.clear();
             p.T = 0;
+            p.pass_done = -1;
             if (pipe_live_n == 0) seq_unpark();
             return false;
         }
         p.live = true;
+        p.pass_done = p0_only ? 0 : (max_passes - 1);
         ++pipe_live_n;
         return true;
     }
@@ -22335,7 +22510,8 @@ struct Model::Impl {
     bool pipe_feed_multi_submit(int s, const int* sv, const int* const* tks, const int* lens,
                                 const bool* want_sample, int n_segs,
                                 const float* temps, const float* top_ps, const int* top_ks, const float* min_ps,
-                                const uint64_t* seeds, const uint64_t* counters, std::string& err) {
+                                const uint64_t* seeds, const uint64_t* counters, std::string& err,
+                                bool pass0_only = false) {
         if (!pipe_ready()) { err = "DS4_PIPE not ready"; return false; }
         if (!pipe_make(err)) return false;
         if (s < 0 || s >= kPipeSlots || pslot[s].live) { err = "pipe_feed_multi_submit: bad or busy slot"; return false; }
@@ -22406,17 +22582,34 @@ struct Model::Impl {
         int r_first_samp = T;
         for (int i = 0; i < n_segs; ++i)
             if (want_sample[i]) { r_first_samp = r0[i] + lens[i] - 1; break; }
+        const bool p0_only = pass0_only && max_passes == 2;
         const int logits_t0 = n_samp == 0 ? T : r_first_samp;
-        n_logits = n_samp == 0 ? 0 : (T - logits_t0);
+        const int nl_eff = n_samp == 0 ? 0 : (T - logits_t0);
+        n_logits = nl_eff;
         logits_all = false;
         spec_win = false;
         pipe_skip_tap = true;
-        bool ok = forward_par_wp(0, T, wp, err);
+        bool ok = forward_par_wp(0, T, wp, err, p0_only ? 0 : -1, /*reuse_win=*/false);
         pipe_skip_tap = false;
         for (auto& b : eg_win)
             if (b->live) eg_finish(*b);
         if (s != 0) std::swap(eg_win, p.eg_win);
-        if (ok) {
+        if (ok && p0_only) {
+            p.feed_T = T;
+            p.feed_n_logits = nl_eff;
+            bool ag1 = (n_segs == T && n_samp == T && T > 1);
+            for (int i = 0; i < n_segs && ag1; ++i)
+                if (temps[i] > 0.0f) ag1 = false;
+            p.feed_all_greedy_1to1 = ag1;
+            p.feed_lrows.clear();
+            p.temps.clear(); p.top_ps.clear(); p.top_ks.clear(); p.min_ps.clear(); p.seeds.clear(); p.counters.clear();
+            for (int i = 0; i < n_segs; ++i) {
+                if (!want_sample[i]) continue;
+                p.feed_lrows.push_back((r0[i] + lens[i] - 1) - logits_t0);
+                p.temps.push_back(temps[i]); p.top_ps.push_back(top_ps[i]); p.top_ks.push_back(top_ks[i]);
+                p.min_ps.push_back(min_ps[i]); p.seeds.push_back(seeds[i]); p.counters.push_back(counters[i]);
+            }
+        } else if (ok) {
             Dev& hd = devs[(size_t) head_dev];
             cudaSetDevice(hd.id);
             if (n_samp > 0) {
@@ -22466,11 +22659,76 @@ struct Model::Impl {
             }
             p.sv.clear();
             p.T = 0;
+            p.pass_done = -1;
             if (pipe_live_n == 0) seq_unpark();
             return false;
         }
         p.live = true;
+        p.pass_done = p0_only ? 0 : (max_passes - 1);
         ++pipe_live_n;
+        return true;
+    }
+    bool pipe_feed_pass1(int s, std::string& err) {
+        if (s < 0 || s >= kPipeSlots || !pslot[s].live) { err = "pipe_feed_pass1: bad or idle slot"; return false; }
+        PipeSlot& p = pslot[s];
+        if (p.pass_done >= max_passes - 1) return true;
+        const int T = p.feed_T;
+        const int n_samp = (int) p.feed_lrows.size();
+        pipe_point(s);
+        if (s != 0) std::swap(eg_win, p.eg_win);
+        prof_window = false;
+        n_logits = p.feed_n_logits;
+        logits_all = false;
+        spec_win = false;
+        pipe_skip_tap = true;
+        bool ok = forward_par_wp(0, T, p.wp, err, /*pass_filter=*/1, /*reuse_win=*/true);
+        pipe_skip_tap = false;
+        if (s != 0) std::swap(eg_win, p.eg_win);
+        if (ok) {
+            Dev& hd = devs[(size_t) head_dev];
+            cudaSetDevice(hd.id);
+            if (n_samp > 0) {
+                if (p.feed_all_greedy_1to1) {
+                    strata::dsv41k::SamplerParams sp;
+                    sp.greedy = true;
+                    sp.temperature = 0.0f;
+                    strata::dsv41k::sample_tokens(hd.logits, T, g.vocab, nullptr, 0, sp, hd.tok, hd.st);
+                } else {
+                    for (int k = 0; k < n_samp; ++k) {
+                        const int lrow = p.feed_lrows[(size_t) k];
+                        strata::dsv41k::SamplerParams sp;
+                        sp.temperature = p.temps[(size_t) k];
+                        sp.greedy = p.temps[(size_t) k] <= 0.0f;
+                        sp.top_p = p.top_ps[(size_t) k];
+                        sp.top_k = p.top_ks[(size_t) k];
+                        sp.min_p = p.min_ps[(size_t) k];
+                        sp.seed = p.seeds[(size_t) k];
+                        sp.counter = p.counters[(size_t) k];
+                        strata::dsv41k::sample_tokens(hd.logits + (size_t) lrow * g.vocab, 1, g.vocab, nullptr, 0, sp,
+                                                      hd.tok + k, hd.st);
+                    }
+                }
+                if (cudaMemcpyAsync(p.h_tok, hd.tok, (size_t) n_samp * sizeof(int), cudaMemcpyDeviceToHost, hd.st) != cudaSuccess) {
+                    err = "pipe_feed_pass1: sample D2H failed";
+                    ok = false;
+                }
+            }
+            if (ok && cudaEventRecord(p.ev_head, hd.st) != cudaSuccess) {
+                err = "pipe_feed_pass1: event record failed";
+                ok = false;
+            }
+        }
+        pipe_point(0);
+        if (!ok) {
+            p.live = false;
+            p.pass_done = -1;
+            --pipe_live_n;
+            p.sv.clear();
+            p.T = 0;
+            if (pipe_live_n == 0) seq_unpark();
+            return false;
+        }
+        p.pass_done = 1;
         return true;
     }
     bool pipe_feed_multi_complete(int s, int* out_tokens, int n_samp, std::string& err) {
@@ -23982,18 +24240,27 @@ void Model::seq_set_closed(int s, bool closed) { p_->seq_set_closed(s, closed); 
 bool Model::seq_is_closed(int s) const { return p_->seq_is_closed(s); }
 bool Model::pipe_ready() const { return p_->pipe_ready(); }
 int Model::pipe_slots() const { return p_->pipe_slots(); }
+int Model::pipe_max_passes() const { return p_->max_passes; }
 bool Model::pipe_submit(int slot, const int* seqs, const int* tokens, int n,
                         const float* temps, const float* top_ps, const int* top_ks, const float* min_ps,
                         const uint64_t* seeds, const uint64_t* counters, std::string& err) {
     return p_->pipe_submit(slot, seqs, tokens, n, temps, top_ps, top_ks, min_ps, seeds, counters, err);
+}
+bool Model::pipe_submit_pass0(int slot, const int* seqs, const int* tokens, int n,
+                              const float* temps, const float* top_ps, const int* top_ks, const float* min_ps,
+                              const uint64_t* seeds, const uint64_t* counters, std::string& err) {
+    return p_->pipe_submit_pass0(slot, seqs, tokens, n, temps, top_ps, top_ks, min_ps, seeds, counters, err);
+}
+bool Model::pipe_submit_pass1(int slot, std::string& err) {
+    return p_->pipe_submit_pass1(slot, err);
 }
 bool Model::pipe_complete(int slot, int* out_tokens, std::string& err) {
     return p_->pipe_complete(slot, out_tokens, err);
 }
 bool Model::pipe_feed_submit(int slot, int seq, const int* tokens, int n, bool want_sample,
                              float temp, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter,
-                             std::string& err) {
-    return p_->pipe_feed_submit(slot, seq, tokens, n, want_sample, temp, top_p, top_k, min_p, seed, counter, err);
+                             std::string& err, bool pass0_only) {
+    return p_->pipe_feed_submit(slot, seq, tokens, n, want_sample, temp, top_p, top_k, min_p, seed, counter, err, pass0_only);
 }
 bool Model::pipe_feed_complete(int slot, int* out_token, std::string& err) {
     return p_->pipe_feed_complete(slot, out_token, err);
@@ -24001,9 +24268,13 @@ bool Model::pipe_feed_complete(int slot, int* out_token, std::string& err) {
 bool Model::pipe_feed_multi_submit(int slot, const int* seqs, const int* const* tokens, const int* lens,
                                    const bool* want_sample, int n_segs,
                                    const float* temps, const float* top_ps, const int* top_ks, const float* min_ps,
-                                   const uint64_t* seeds, const uint64_t* counters, std::string& err) {
+                                   const uint64_t* seeds, const uint64_t* counters, std::string& err,
+                                   bool pass0_only) {
     return p_->pipe_feed_multi_submit(slot, seqs, tokens, lens, want_sample, n_segs,
-                                      temps, top_ps, top_ks, min_ps, seeds, counters, err);
+                                      temps, top_ps, top_ks, min_ps, seeds, counters, err, pass0_only);
+}
+bool Model::pipe_feed_pass1(int slot, std::string& err) {
+    return p_->pipe_feed_pass1(slot, err);
 }
 bool Model::pipe_feed_multi_complete(int slot, int* out_tokens, int n_samp, std::string& err) {
     return p_->pipe_feed_multi_complete(slot, out_tokens, n_samp, err);

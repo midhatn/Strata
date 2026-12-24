@@ -224,13 +224,18 @@ public:
     // Zero-VRAM N-stage concurrent decode pipeline across TP/layer-split groups (DS4_PIPE=1)
     bool pipe_ready() const;
     int pipe_slots() const;
+    int pipe_max_passes() const;
     bool pipe_submit(int slot, const int* seqs, const int* tokens, int n,
                      const float* temps, const float* top_ps, const int* top_ks, const float* min_ps,
                      const uint64_t* seeds, const uint64_t* counters, std::string& err);
+    bool pipe_submit_pass0(int slot, const int* seqs, const int* tokens, int n,
+                           const float* temps, const float* top_ps, const int* top_ks, const float* min_ps,
+                           const uint64_t* seeds, const uint64_t* counters, std::string& err);
+    bool pipe_submit_pass1(int slot, std::string& err);
     bool pipe_complete(int slot, int* out_tokens, std::string& err);
     bool pipe_feed_submit(int slot, int seq, const int* tokens, int n, bool want_sample,
                           float temp, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter,
-                          std::string& err);
+                          std::string& err, bool pass0_only = false);
     bool pipe_feed_complete(int slot, int* out_token, std::string& err);
     /// Multi-conversation packed pipelined prompt-suffix prefill (DS4_BATCH_SUFFIX=1 / DS4_FEED_MULTI_FAST=1):
     /// packs n_segs distinct conversations' prompt segments (sum(lens) <= verify_max()) into one pipeline slot,
@@ -238,7 +243,9 @@ public:
     bool pipe_feed_multi_submit(int slot, const int* seqs, const int* const* tokens, const int* lens,
                                 const bool* want_sample, int n_segs,
                                 const float* temps, const float* top_ps, const int* top_ks, const float* min_ps,
-                                const uint64_t* seeds, const uint64_t* counters, std::string& err);
+                                const uint64_t* seeds, const uint64_t* counters, std::string& err,
+                                bool pass0_only = false);
+    bool pipe_feed_pass1(int slot, std::string& err);
     bool pipe_feed_multi_complete(int slot, int* out_tokens, int n_samp, std::string& err);
     /// Periodic recent-slot / expert-cache tick hook for pipelined decode loops (non-blocking via kTabIn=4).
     bool pipe_tick_due() const;
