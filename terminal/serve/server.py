@@ -7347,7 +7347,11 @@ class Service:
                 return fetched[src] if src in fetched else Vision.download(src) \
                     if src.startswith(("http://", "https://")) else src
             images = [fetch(src) for src in images]
-            if isinstance(self.vision, (Hy4FlashPictures, ds_pictures.DsPictures)):
+            if isinstance(self.vision, ds_pictures.DsPictures):
+                ids, self.embeddings.path = self.vision.build_sources(ids, images, Vision.load)
+                images = []
+                gguf_images = True
+            elif isinstance(self.vision, Hy4FlashPictures):
                 ids, self.embeddings.path = self.vision.build(ids, [Vision.load(src) if isinstance(src, str) else src for src in images])
                 images = []
                 gguf_images = True

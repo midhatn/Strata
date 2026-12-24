@@ -5,10 +5,13 @@ with CPU (0 VRAM) default on < 22 GB discrete cards, GPU default on >= 24 GB / U
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+import hashlib
 import io
 import os
 import struct
 import tempfile
+import threading
 from pathlib import Path
 
 from strata_control import dsv41_family as fam
@@ -85,12 +88,20 @@ class DsPictures:
     elastic_mib = 0
 
     def __init__(self, image_token: int = fam.IMAGE_TOKEN_ID, max_tokens: int = MAX_TOKENS, min_pixels: int = MIN_PIXELS,
-                 tmp_dir=None, patch: int = PATCH, merge: int = MERGE):
+                 tmp_dir=None, patch: int = PATCH, merge: int = MERGE,
+                 cache_max_entries: int = 128, cache_max_bytes: int = 512 << 20):
         self.image_token = int(image_token)
         self.max_tokens = int(max_tokens)
         self.min_pixels = int(min_pixels)
         self.patch, self.merge = int(patch), int(merge)
         self.dir = Path(tmp_dir) if tmp_dir else Path(tempfile.gettempdir())
+        self._cache_lock = threading.Lock()
+        self._prep_cache: OrderedDict[tuple[bytes, int], tuple[int, int, bytes]] = OrderedDict()
+        self._prep_bytes = 0
+        self._prep_max_entries = max(0, int(cache_max_entries))
+        self._prep_max_bytes = max(0, int(cache_max_bytes))
+        self._src_cache: OrderedDict[tuple[bytes, int], tuple[bytes, int]] = OrderedDict()
+        self._src_max_entries = max(0, int(cache_max_entries) * 2)
 
     @classmethod
     def from_config(cls, cfg: dict, tmp_dir=None, image_token: int | None = None):
@@ -149,32 +160,95 @@ class DsPictures:
             return bg
         return im if im.mode == "RGB" else im.convert("RGB")
 
+    @staticmethod
+    def _bytes_key(data: bytes) -> tuple[bytes, int]:
+        return (hashlib.blake2b(data, digest_size=16).digest(), len(data))
+
+    def _cache_get(self, key: tuple[bytes, int]) -> tuple[int, int, bytes] | None:
+        if self._prep_max_entries <= 0 or self._prep_max_bytes <= 0:
+            return None
+        with self._cache_lock:
+            val = self._prep_cache.get(key)
+            if val is not None:
+                self._prep_cache.move_to_end(key)
+            return val
+
+    def _cache_put(self, key: tuple[bytes, int], val: tuple[int, int, bytes]) -> None:
+        if self._prep_max_entries <= 0 or self._prep_max_bytes <= 0:
+            return
+        nbytes = len(val[2])
+        if nbytes > self._prep_max_bytes:
+            return
+        with self._cache_lock:
+            old = self._prep_cache.pop(key, None)
+            if old is not None:
+                self._prep_bytes -= len(old[2])
+            while self._prep_cache and (
+                len(self._prep_cache) >= self._prep_max_entries
+                or self._prep_bytes + nbytes > self._prep_max_bytes
+            ):
+                _, ev = self._prep_cache.popitem(last=False)
+                self._prep_bytes -= len(ev[2])
+            self._prep_cache[key] = val
+            self._prep_bytes += nbytes
+
     def prepare(self, data: bytes) -> tuple[int, int, bytes]:
-        """-> (width, height, RGB bytes) of the picture at the size the tower takes."""
+        """-> (width, height, RGB bytes) of the picture at the size the tower takes (LRU-cached by content hash)."""
+        key = self._bytes_key(data)
+        cached = self._cache_get(key)
+        if cached is not None:
+            return cached
         im = self.decode(data)
         w, h = fit_size(im.width, im.height, self.max_tokens, self.min_pixels, self.patch, self.merge)
         if (w, h) != im.size:
             from PIL import Image
             im = im.resize((w, h), Image.LANCZOS)
-        return w, h, im.tobytes()
+        res = (w, h, im.tobytes())
+        self._cache_put(key, res)
+        return res
+
+    def prepare_source(self, source, loader=None) -> tuple[int, int, bytes]:
+        """Load (if needed) and prepare a picture source, caching data: URIs so base64+PIL are skipped on repeat turns."""
+        if isinstance(source, bytes):
+            return self.prepare(source)
+        if isinstance(source, str) and source.startswith("data:") and self._src_max_entries > 0:
+            skey = (hashlib.blake2b(source.encode("latin1", "ignore"), digest_size=16).digest(), len(source))
+            with self._cache_lock:
+                pkey = self._src_cache.get(skey)
+                if pkey is not None:
+                    self._src_cache.move_to_end(skey)
+            if pkey is not None:
+                cached = self._cache_get(pkey)
+                if cached is not None:
+                    return cached
+            if loader is None:
+                from serve.server import Vision
+                loader = Vision.load
+            data = loader(source)
+            pkey = self._bytes_key(data)
+            res = self.prepare(data)
+            with self._cache_lock:
+                self._src_cache[skey] = pkey
+                self._src_cache.move_to_end(skey)
+                while len(self._src_cache) > self._src_max_entries:
+                    self._src_cache.popitem(last=False)
+            return res
+        if loader is None:
+            from serve.server import Vision
+            loader = Vision.load
+        return self.prepare(loader(source))
 
     def encode(self, source) -> None:
-        data = source if isinstance(source, bytes) else None
-        if data is None:
-            from serve.server import Vision
-            data = Vision.load(source)
-        self.prepare(data)
+        self.prepare_source(source)
 
-    def build(self, ids: list[int], pictures: list[bytes]) -> tuple[list[int], str]:
-        """Expand each image placeholder to its span and write the DSI1 binary file for GENI."""
+    def _write_dsi(self, ids: list[int], prepared: list[tuple[int, int, bytes]]) -> tuple[list[int], str]:
         marks = [i for i, t in enumerate(ids) if t == self.image_token]
-        if len(marks) != len(pictures):
+        if len(marks) != len(prepared):
             raise ValueError("the prompt and its images do not match")
         out: list[int] = []
         entries = []
         last = 0
-        for pos, data in zip(marks, pictures):
-            w, h, rgb = self.prepare(data)
+        for pos, (w, h, rgb) in zip(marks, prepared):
             out += ids[last:pos]
             entries.append((len(out), w, h, rgb))
             out += [self.image_token] * span_length(w, h, self.patch, self.merge)
@@ -186,7 +260,8 @@ class DsPictures:
             with os.fdopen(fd, "wb") as f:
                 f.write(b"DSI1" + struct.pack("<i", len(entries)))
                 for start, w, h, rgb in entries:
-                    f.write(struct.pack("<qii", start, w, h) + rgb)
+                    f.write(struct.pack("<qii", start, w, h))
+                    f.write(rgb)
         except Exception:
             try:
                 os.unlink(path)
@@ -194,3 +269,11 @@ class DsPictures:
                 pass
             raise
         return out, path
+
+    def build(self, ids: list[int], pictures: list[bytes]) -> tuple[list[int], str]:
+        """Expand each image placeholder to its span and write the DSI1 binary file for GENI."""
+        return self._write_dsi(ids, [self.prepare(data) for data in pictures])
+
+    def build_sources(self, ids: list[int], sources: list, loader) -> tuple[list[int], str]:
+        """Expand image placeholders from raw sources (bytes, data: URI, or path), reusing cached prepared frames."""
+        return self._write_dsi(ids, [self.prepare_source(src, loader) for src in sources])
