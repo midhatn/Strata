@@ -6391,7 +6391,7 @@ struct Model::Impl {
             return true;
         }
         if (c.lt != nullptr && beta == 0.0f && rows >= 32 &&
-            (n <= 512 || (rows <= 512 && n >= 2048))) {
+            (n <= 2560 || rows <= 512)) {
             static const bool lt_on = [] {
                 const char* e = std::getenv("DS4_CUBLASLT");
                 if (e != nullptr && *e) return std::atoi(e) != 0;
