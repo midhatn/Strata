@@ -1757,6 +1757,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 break;
             }
             if (done - start >= piece) break;
+            if (done > start && yield_fn && yield_fn()) break;
             while (next_cut < cuts.size() && (size_t) cuts[next_cut].pos <= done) ++next_cut;
             size_t n = std::min<size_t>({(size_t) m.feed_unit(), total - done, piece - (done - start)});
             if (next_cut < cuts.size() && (size_t) cuts[next_cut].pos < done + n) n = (size_t) cuts[next_cut].pos - done;
@@ -1773,8 +1774,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                     cuts[0].shared && (size_t) cuts[0].pos >= prefix_min;
             const bool keep_start = !start_stop && prefix_max > 0 && from == 0 && next_cut == 0 && next_cut < cuts.size() &&
                                     cuts[0].shared && (size_t) cuts[0].pos >= prefix_min;
+            const auto& il_cfg = strata::ds4::s19::InterleaveCfg::get();
             if (next_cut < cuts.size() && !last_window && !start_kept && piece >= rest && rest <= (size_t) m.feed_unit() &&
-                (size_t) m.pos() == done) {
+                (size_t) m.pos() == done &&
+                strata::ds4::s20::allow_inner_marks_merge(rest, static_cast<bool>(yield_fn),
+                                                          il_cfg.enabled(), il_cfg.min_rem)) {
                 std::vector<int64_t> rel;
                 std::vector<std::pair<int64_t, bool>> cand_inner;
                 int64_t prev_pos = (int64_t) done;
@@ -3642,7 +3646,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 read_line.pop_front();
             }
             const bool alone = read_line.empty() && !answering;
-            if (!a->done) read_turn(*a, alone ? a->r.ids.size() : read_piece, alone);
+            const size_t a_rem = a->r.ids.size() > a->P.done ? a->r.ids.size() - a->P.done : 0u;
+            const auto rt_plan = strata::ds4::s20::plan_read_turn(
+                a->r.ids.size(), a_rem, read_piece, m.prompt_chunk(), alone,
+                interleave.cfg.enabled(), interleave.cfg.min_rem);
+            if (!a->done) read_turn(*a, rt_plan.piece, rt_plan.yield);
             if (a->reading && !a->done) read_line.push_back(a);
         };
         std::function<void()> settle;

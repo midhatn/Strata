@@ -2,6 +2,8 @@
 //   - S20-A: Hybrid selective REST-exits-DSpark + EMA D-cut batched spec (DS4_PIPE_SPEC_HYBRID=1)
 //   - S20-B: DS4_FULL_STAGE_GRAPH d_targets tap inclusion (DS4_FSG_TAPS) & multi-slot
 //            wp.nrow > 0 stage-graph replay policy (DS4_FSG_MULTI)
+//   - S20-C: Yield-safe long-prefill marks guard & short-prefill cut-through
+//            (DS4_INTERLEAVE_YIELD_MARKS, DS4_INTERLEAVE_ALONE_PIECE)
 #pragma once
 
 #include <algorithm>
@@ -256,6 +258,77 @@ inline int safe_perturb_token_id(int base_tok, int k, int special_floor = 128000
     if (k <= 0) return base_tok;
     const int safe_base = (base_tok >= 1000 && base_tok < special_floor - 512) ? base_tok : 2000;
     return safe_base + k;
+}
+
+// ============================================================================
+// S20-C: Yield-Safe Long-Prefill Marks Guard & Short-Prefill Cut-Through
+// ============================================================================
+struct PrefillCutCfg {
+    bool yield_over_marks = true;   // DS4_INTERLEAVE_YIELD_MARKS (1: keep yield_fn armed on long prefills)
+    int alone_piece_cap = 0;        // DS4_INTERLEAVE_ALONE_PIECE (0: full prompt w/ yield_fn; >0 caps alone piece)
+
+    static PrefillCutCfg from_env() {
+        PrefillCutCfg c;
+        c.yield_over_marks = env_int("DS4_INTERLEAVE_YIELD_MARKS", 1) != 0;
+        c.alone_piece_cap = std::max(0, env_int("DS4_INTERLEAVE_ALONE_PIECE", 0));
+        return c;
+    }
+
+    static const PrefillCutCfg& get() {
+        static const PrefillCutCfg cfg = from_env();
+        return cfg;
+    }
+};
+
+// Decide whether prompt_piece() may coalesce interior cuts into an unyielding feed_marks()
+// call. Because prompt_piece() clears yield_to=nullptr when inner marks are non-empty,
+// coalescing a long prefill (>= min_rem) silences yield_fn and blocks newly arrived short
+// interactive prompts until the entire long prefill finishes. Returning false keeps yield_fn
+// armed while preserving exact mark/prefix_keep handling at each cut boundary.
+inline bool allow_inner_marks_merge(size_t rest_toks,
+                                    bool has_yield_fn,
+                                    bool interleave_enabled,
+                                    int interleave_min_rem,
+                                    const PrefillCutCfg& cfg = PrefillCutCfg::get()) {
+    if (!cfg.yield_over_marks || !has_yield_fn || !interleave_enabled || interleave_min_rem <= 0) {
+        return true;
+    }
+    return rest_toks < static_cast<size_t>(interleave_min_rem);
+}
+
+struct ReadTurnPlan {
+    size_t piece = 0;
+    bool yield = false;
+};
+
+// Compute effective (piece, yield) for read_turn_next():
+// - Alone: run full prompt (or alone_piece_cap when explicitly configured) with yield=true
+//   so solo YOCO prefill throughput is preserved while newly arriving short prompts cut in.
+// - Non-alone: run read_piece, and also arm yield=true whenever read_piece spans >1 prompt
+//   chunk on a long prefill so short prompts arriving mid-piece cut through immediately.
+inline ReadTurnPlan plan_read_turn(size_t prompt_len,
+                                   size_t rem_toks,
+                                   size_t read_piece,
+                                   int prompt_chunk,
+                                   bool alone,
+                                   bool interleave_enabled,
+                                   int interleave_min_rem,
+                                   const PrefillCutCfg& cfg = PrefillCutCfg::get()) {
+    ReadTurnPlan p;
+    if (alone) {
+        p.piece = (interleave_enabled && cfg.alone_piece_cap > 0 &&
+                   interleave_min_rem > 0 && rem_toks >= static_cast<size_t>(interleave_min_rem))
+                      ? static_cast<size_t>(cfg.alone_piece_cap)
+                      : prompt_len;
+        p.yield = true;
+        return p;
+    }
+    p.piece = read_piece;
+    const bool multi_chunk = prompt_chunk > 0 && read_piece > static_cast<size_t>(prompt_chunk);
+    const bool long_rem = interleave_enabled && interleave_min_rem > 0 &&
+                          rem_toks >= static_cast<size_t>(interleave_min_rem);
+    p.yield = cfg.yield_over_marks && multi_chunk && long_rem;
+    return p;
 }
 
 }   // namespace strata::ds4::s20

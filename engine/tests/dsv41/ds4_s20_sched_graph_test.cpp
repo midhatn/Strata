@@ -1,5 +1,6 @@
 // Pure-CPU unit tests for Wave S20 Track 4 (DS4_PIPE_SPEC_HYBRID, DS4_FSG_TAPS,
 // DS4_FSG_MULTI, and safe prompt perturbation). Zero GPU required.
+#include "ds4_sched_s19.hpp"
 #include "ds4_sched_s20.hpp"
 #include "ds4_hold_s18.hpp"
 
@@ -145,9 +146,72 @@ void test_s20_b_fsg_taps_and_multi() {
 
 }   // namespace
 
+void test_s20_c_prefill_cut_through() {
+    using namespace strata::ds4::s20;
+    PrefillCutCfg def_cfg;
+    PrefillCutCfg off_cfg;
+    off_cfg.yield_over_marks = false;
+
+    // 64K prompt with yield_fn armed + interleaving on MUST NOT merge inner marks into unyielding feed_marks()
+    CHECK(!allow_inner_marks_merge(64188, true, true, 8192, def_cfg),
+          "long 64K prefill with yield_fn skips unyielding feed_marks merge");
+    CHECK(!allow_inner_marks_merge(8192, true, true, 8192, def_cfg),
+          "boundary min_rem=8192 with yield_fn skips unyielding feed_marks merge");
+    // Short prompts (< min_rem), non-yielding calls, disabled interleaving, or explicit rollback keep merge
+    CHECK(allow_inner_marks_merge(2941, true, true, 8192, def_cfg),
+          "short prompt (< min_rem) still merges inner marks");
+    CHECK(allow_inner_marks_merge(64188, false, true, 8192, def_cfg),
+          "non-yielding call still merges inner marks");
+    CHECK(allow_inner_marks_merge(64188, true, false, 8192, def_cfg),
+          "interleaving disabled preserves legacy inner marks merge");
+    CHECK(allow_inner_marks_merge(64188, true, true, 8192, off_cfg),
+          "DS4_INTERLEAVE_YIELD_MARKS=0 rolls back cleanly");
+
+    // read_turn_next planning: alone preserves full YOCO prompt + yield=true by default
+    {
+        const auto p = plan_read_turn(64215, 64188, 1024, 2048, true, true, 8192, def_cfg);
+        CHECK(p.piece == 64215 && p.yield, "alone long prefill uses full prompt with yield=true");
+    }
+    // Optional DS4_INTERLEAVE_ALONE_PIECE cap bounds alone piece for long prompts only
+    {
+        PrefillCutCfg cap_cfg;
+        cap_cfg.alone_piece_cap = 4096;
+        const auto pl = plan_read_turn(64215, 64188, 1024, 2048, true, true, 8192, cap_cfg);
+        CHECK(pl.piece == 4096 && pl.yield, "alone_piece_cap bounds long prefill");
+        const auto ps = plan_read_turn(2941, 23, 1024, 2048, true, true, 8192, cap_cfg);
+        CHECK(ps.piece == 2941 && ps.yield, "alone_piece_cap does not shrink short prompt");
+    }
+    // Non-alone: single-chunk read_piece=1024 <= chunk=2048 keeps yield=false; multi-chunk read_piece=8192 arms yield=true
+    {
+        const auto p1 = plan_read_turn(64215, 50000, 1024, 2048, false, true, 8192, def_cfg);
+        CHECK(p1.piece == 1024 && !p1.yield, "single-chunk read_piece=1024 needs no mid-piece yield");
+        const auto p2 = plan_read_turn(64215, 50000, 8192, 2048, false, true, 8192, def_cfg);
+        CHECK(p2.piece == 8192 && p2.yield, "multi-chunk read_piece=8192 arms yield for short cut-through");
+        const auto p3 = plan_read_turn(64215, 50000, 8192, 2048, false, true, 8192, off_cfg);
+        CHECK(p3.piece == 8192 && !p3.yield, "rollback disables non-alone multi-chunk yield");
+    }
+
+    // Verify S19 short-prompt cut-through works alongside S20-C once 64K yields
+    {
+        strata::ds4::s19::InterleaveCfg ic;
+        ic.min_rem = 8192;
+        ic.interactive_burst = 2;
+        ic.short_prompt_max = 1024;
+        ic.short_burst_cap = 4;
+        strata::ds4::s19::InterleaveState st(ic);
+        // 64K yielded to 54000 rem, 23-tok short SSE arrives behind it
+        const int pick = st.pick_short_reader({54000u, 23u});
+        CHECK(pick == 1, "23-tok short SSE jumps ahead of yielded 54K prefill");
+        const auto tc = st.choose_turn(true, true, true, true, 0, 2, false);
+        CHECK(tc == strata::ds4::s19::TurnChoice::kPrefill,
+              "short SSE runs immediately even at rounds=0 while sibling decodes");
+    }
+}
+
 int main() {
     test_s20_a_hybrid_spipe();
     test_s20_b_fsg_taps_and_multi();
+    test_s20_c_prefill_cut_through();
     if (g_fail != 0) {
         std::fprintf(stderr, "ds4_s20_sched_graph_test: %d FAILURES\n", g_fail);
         return 1;
