@@ -3335,9 +3335,12 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
     __shared__ const uint8_t* rows[kAttTile];
     __shared__ float m_run_s[G], tile_scale_s[G], den_s[G];
     const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5, gw = wp / W, wr = wp % W;
-    float qr[16];   // this lane's 16 values of its warp's head
+    const float* q_lane = q + ((size_t) t * heads + hb + gw) * d + lane * 16;
+    float qr[G <= 4 ? 16 : 1];   // this lane's 16 values of its warp's head (G > 4 reads from L1 on demand to avoid register spills)
+    if constexpr (G <= 4) {
 #pragma unroll
-    for (int x = 0; x < 16; ++x) qr[x] = q[((size_t) t * heads + hb + gw) * d + lane * 16 + x];
+        for (int x = 0; x < 16; ++x) qr[x] = q_lane[x];
+    }
     if (threadIdx.x < G) {
         m_run_s[threadIdx.x] = -1e30f;
         den_s[threadIdx.x] = 0.0f;
@@ -3375,22 +3378,61 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
             const int n = min(kStage, nt - s0);
             stage(t0, s0, n);
             __syncthreads();
+            if constexpr (G <= 4) {
 #if !defined(STRATA_USE_HIP)   // (HIP leaves a loop with shuffles and a remainder rolled anyway)
 #pragma unroll 2
 #endif
-            for (int r = wr; r < n; r += W) {   // (two rows' chains at once)
-                const uint16_t* vr = tile + r * d + lane * 16;
-                const uint4 a = *(const uint4*) vr;
-                const uint4 b = *(const uint4*) (vr + 8);
-                const uint16_t* pa = (const uint16_t*) &a;
-                const uint16_t* pb = (const uint16_t*) &b;
-                float s = 0.0f;
+                for (int r = wr; r < n; r += W) {   // (two rows' chains at once)
+                    const uint16_t* vr = tile + r * d + lane * 16;
+                    const uint4 a = *(const uint4*) vr;
+                    const uint4 b = *(const uint4*) (vr + 8);
+                    const uint16_t* pa = (const uint16_t*) &a;
+                    const uint16_t* pb = (const uint16_t*) &b;
+                    float s = 0.0f;
 #pragma unroll
-                for (int x = 0; x < 8; ++x) s += qr[x] * bf16f(pa[x]);
+                    for (int x = 0; x < 8; ++x) s += qr[x] * bf16f(pa[x]);
 #pragma unroll
-                for (int x = 0; x < 8; ++x) s += qr[8 + x] * bf16f(pb[x]);
-                s = warp_sum(s);
-                if (lane == 0) sc[gw][s0 + r] = s * scale;
+                    for (int x = 0; x < 8; ++x) s += qr[8 + x] * bf16f(pb[x]);
+                    s = warp_sum(s);
+                    if (lane == 0) sc[gw][s0 + r] = s * scale;
+                }
+            } else {
+                const float4* q4 = reinterpret_cast<const float4*>(q_lane);
+#pragma unroll 1
+                for (int r = wr; r < n; r += W) {
+                    const uint16_t* vr = tile + r * d + lane * 16;
+                    float s = 0.0f;
+                    {
+                        const uint4 a = *(const uint4*) vr;
+                        const uint16_t* pa = (const uint16_t*) &a;
+                        const float4 q0 = q4[0];
+                        const float4 q1 = q4[1];
+                        s += q0.x * bf16f(pa[0]);
+                        s += q0.y * bf16f(pa[1]);
+                        s += q0.z * bf16f(pa[2]);
+                        s += q0.w * bf16f(pa[3]);
+                        s += q1.x * bf16f(pa[4]);
+                        s += q1.y * bf16f(pa[5]);
+                        s += q1.z * bf16f(pa[6]);
+                        s += q1.w * bf16f(pa[7]);
+                    }
+                    {
+                        const uint4 b = *(const uint4*) (vr + 8);
+                        const uint16_t* pb = (const uint16_t*) &b;
+                        const float4 q2 = q4[2];
+                        const float4 q3 = q4[3];
+                        s += q2.x * bf16f(pb[0]);
+                        s += q2.y * bf16f(pb[1]);
+                        s += q2.z * bf16f(pb[2]);
+                        s += q2.w * bf16f(pb[3]);
+                        s += q3.x * bf16f(pb[4]);
+                        s += q3.y * bf16f(pb[5]);
+                        s += q3.z * bf16f(pb[6]);
+                        s += q3.w * bf16f(pb[7]);
+                    }
+                    s = warp_sum(s);
+                    if (lane == 0) sc[gw][s0 + r] = s * scale;
+                }
             }
             __syncthreads();
         }
@@ -4460,14 +4502,34 @@ __global__ void init_pre_kernel(float* pre, int T) {
 // the hand-offs through host-mapped memory: a grid-stride copy of the segments (16 bytes a thread), then (put, flag
 // given) the last block to finish sets the flag after a system fence; a get first waits for the flag
 __device__ __forceinline__ void xfer_copy(const Xfer& x, bool from_host) {
-    size_t total = 0;
-    for (int i = 0; i < x.n; ++i) total += x.bytes[i] / 16;
+    // Compile-time constant segment indexing keeps Xfer in param memory (0 B local stack, 0 spills).
+    const size_t n0 = (x.n > 0) ? (x.bytes[0] >> 4) : 0u;
+    const size_t n1 = (x.n > 1) ? (x.bytes[1] >> 4) : 0u;
+    const size_t n2 = (x.n > 2) ? (x.bytes[2] >> 4) : 0u;
+    const size_t n3 = (x.n > 3) ? (x.bytes[3] >> 4) : 0u;
+    const size_t c1 = n0 + n1;
+    const size_t c2 = c1 + n2;
+    const size_t total = c2 + n3;
     for (size_t q = (size_t) blockIdx.x * blockDim.x + threadIdx.x; q < total; q += (size_t) gridDim.x * blockDim.x) {
-        size_t r = q;
-        int i = 0;
-        while (r >= x.bytes[i] / 16) r -= x.bytes[i++] / 16;
-        const uint4* src = (const uint4*) x.src[i] + r;
-        ((uint4*) x.dst[i])[r] = from_host ? ld_fresh(src) : *src;
+        const uint4* src;
+        uint4* dst;
+        if (q < n0) {
+            src = (const uint4*) x.src[0] + q;
+            dst = (uint4*) x.dst[0] + q;
+        } else if (q < c1) {
+            const size_t r = q - n0;
+            src = (const uint4*) x.src[1] + r;
+            dst = (uint4*) x.dst[1] + r;
+        } else if (q < c2) {
+            const size_t r = q - c1;
+            src = (const uint4*) x.src[2] + r;
+            dst = (uint4*) x.dst[2] + r;
+        } else {
+            const size_t r = q - c2;
+            src = (const uint4*) x.src[3] + r;
+            dst = (uint4*) x.dst[3] + r;
+        }
+        *dst = from_host ? ld_fresh(src) : *src;
     }
 }
 
@@ -4746,11 +4808,15 @@ __global__ void hc_post_inplace_kernel(const float* __restrict__ y, float* h, co
     if (e >= dim) return;
     float* r = h + (size_t) t * hc * dim;
     float rv[8];
-    for (int j = 0; j < hc; ++j) rv[j] = r[(size_t) j * dim + e];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) rv[j] = (j < hc) ? r[(size_t) j * dim + e] : 0.0f;
     const float yv = y[(size_t) t * dim + e];
     for (int k = 0; k < hc; ++k) {
         float a = post[(size_t) t * 8 + k] * yv;
-        for (int j = 0; j < hc; ++j) a += comb[(size_t) t * 64 + j * hc + k] * rv[j];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (j < hc) a += comb[(size_t) t * 64 + j * hc + k] * rv[j];
+        }
         r[(size_t) k * dim + e] = a;
     }
 }
