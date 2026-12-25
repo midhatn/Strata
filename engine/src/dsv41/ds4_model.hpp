@@ -21,6 +21,8 @@
 #include <string>
 #include <vector>
 
+#include "ds4_kv_host_pool.hpp"
+
 namespace strata::ds4 {
 
 struct Options {
@@ -80,6 +82,8 @@ struct Options {
     // --parallel: conversations held at once (1-8), each its own state - its position, tokens, checkpoints, window rings,
     // the compressors' partial groups, the compressed KV and the index keys (a full context's each); 1: as before
     int seqs = 1;
+    // Host-RAM pinned 2 MiB-hugepage L2 KV pool budget in GiB (--kv-host-gb / DS4_KV_HOST_GB; 0: off).
+    double kv_host_gb = 0.0;
 };
 
 /// A picture in the prompt: its span's rows (every position of the span carries the image token), BF16 [span][dim]
@@ -327,6 +331,22 @@ public:
     /// What a saved conversation must match: this engine's version, this model's geometry and files and the drafter's
     /// blocks - a slot naming anything else is not this model's state (a file's .meta says so; slot_load refuses).
     std::string slot_identity() const;
+    /// Exact serialized byte size of the bound conversation (DS4SLOT1 when n_pics == 0, DS4SLOT2 when n_pics > 0).
+    size_t slot_bytes(int64_t at = -1, size_t n_pics = 0) const;
+    /// Save the bound conversation into caller-provided buffer `dst` (e.g. 2 MiB-aligned pinned host memory)
+    /// using concurrent multi-stage async Copy-Engine DMA; supports multimodal spans via `pics` (DS4SLOT2).
+    uint64_t slot_save_buf(uint8_t* dst, size_t cap, const std::vector<SlotPic>& pics, std::string& err,
+                           int64_t at = -1, bool mark_held = true);
+    /// Restore a DS4SLOT1 or DS4SLOT2 slot into the bound conversation using concurrent multi-stage async
+    /// Copy-Engine DMA, protecting `active_seqs` during VMM ensure and masking restored image spans in Engram ctoks.
+    bool slot_load_pics(const uint8_t* data, size_t bytes, int64_t n_pos, std::vector<SlotPic>& pics_out,
+                        std::string& err, const std::vector<int>* active_seqs = nullptr);
+    /// Register / unregister a host buffer for portable multi-GPU Copy-Engine DMA.
+    bool host_pin_buf(void* p, size_t n);
+    void host_unpin_buf(void* p);
+    uint64_t host_ram_avail() const;
+    uint64_t host_ram_total() const;
+    uint64_t host_pinned_bytes() const;
 
     /// The vision tower: the token every position of an image's span carries (-1: no tower).
     int image_token() const;
