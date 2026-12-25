@@ -296,12 +296,155 @@ def user_token_id(tokenizer) -> int | None:
     return None
 
 
+_GENB_PROBE_CACHE: dict[tuple[str, bytes], bool | None] = {}
+_IDS_BIN_SEQ = None
+_IDS_BIN_SWEPT = False
+
+
+def _probe_exe_token(exe: str | None, needle: bytes) -> bool | None:
+    if not exe:
+        return None
+    from serve.server_parts.engines import engine_has_text
+    key = (str(exe), needle)
+    if key not in _GENB_PROBE_CACHE:
+        _GENB_PROBE_CACHE[key] = engine_has_text(str(exe), needle)
+    return _GENB_PROBE_CACHE[key]
+
+
+def genb_supported(exe: str | None) -> bool | None:
+    """Zero-subprocess binary probe for `GENB`/`GENIB` binary int32 token-ID framing support."""
+    return _probe_exe_token(exe, b"GENIB ")
+
+
+def rest_add_supported(exe: str | None) -> bool | None:
+    """Zero-subprocess binary probe for `REST_ADD` workspace suffix-array corpus loading."""
+    return _probe_exe_token(exe, b"REST_ADD ")
+
+
+def ids_bin_dir() -> Path:
+    """Return tmpfs directory for short-lived binary int32 token-ID payloads (no whitespace in path)."""
+    import tempfile
+    env_dir = os.environ.get("STRATA_IDS_BIN_DIR", "").strip()
+    if env_dir:
+        p = Path(env_dir)
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+    shm = Path("/dev/shm")
+    if os.name == "posix" and shm.is_dir() and os.access(shm, os.W_OK | os.X_OK):
+        return shm
+    return Path(tempfile.gettempdir())
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+
+
+def sweep_orphan_ids_bin(directory: Path | None = None) -> int:
+    """Remove leftover `strata-ids-<dead_pid>-*.bin` and `strata-rest-<dead_pid>.bin` files from crashed processes."""
+    d = directory or ids_bin_dir()
+    removed = 0
+    try:
+        for entry in d.iterdir():
+            name = entry.name
+            if not name.endswith(".bin"):
+                continue
+            pid = None
+            if name.startswith("strata-ids-"):
+                parts = name.split("-", 3)
+                if len(parts) >= 4 and parts[2].isdigit():
+                    pid = int(parts[2])
+            elif name.startswith("strata-rest-"):
+                stem = name[:-4]
+                parts = stem.split("-")
+                if len(parts) == 3 and parts[2].isdigit():
+                    pid = int(parts[2])
+            if pid is None or pid == os.getpid() or _pid_alive(pid):
+                continue
+            try:
+                entry.unlink()
+                removed += 1
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return removed
+
+
+def unlink_quiet(path: str | os.PathLike | None) -> None:
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def write_ids_bin(ids: list[int], *, tag: str = "", directory: Path | None = None) -> str:
+    """Pack token IDs as little-endian int32_t into a short-lived 0600 tmpfs file for `GENB`/`GENIB ids_bin=<path>`."""
+    import array
+    import itertools
+    import sys as _sys
+    global _IDS_BIN_SEQ, _IDS_BIN_SWEPT
+    if _IDS_BIN_SEQ is None:
+        _IDS_BIN_SEQ = itertools.count(1)
+    d = directory or ids_bin_dir()
+    if not _IDS_BIN_SWEPT and directory is None:
+        _IDS_BIN_SWEPT = True
+        sweep_orphan_ids_bin(d)
+    try:
+        arr = array.array("i", ids)
+    except TypeError:
+        try:
+            arr = array.array("i", (int(t) for t in ids))
+        except OverflowError as exc:
+            raise ValueError("token id out of int32 range") from exc
+    except OverflowError as exc:
+        raise ValueError("token id out of int32 range") from exc
+    if arr.itemsize != 4:
+        import struct
+        raw = struct.pack(f"<{len(ids)}i", *(int(t) for t in ids))
+    else:
+        if _sys.byteorder != "little":
+            arr.byteswap()
+        raw = arr.tobytes()
+    safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "", tag or "0")[:24] or "0"
+    seq = next(_IDS_BIN_SEQ)
+    out_path = d / f"strata-ids-{os.getpid()}-{safe_tag}-{seq}.bin"
+    fd = os.open(str(out_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        view = memoryview(raw)
+        written = 0
+        while written < len(raw):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write on ids_bin")
+            written += n
+    except Exception:
+        try:
+            os.close(fd)
+        finally:
+            unlink_quiet(out_path)
+        raise
+    os.close(fd)
+    return str(out_path)
+
+
 def prefix_marks(ids: list[int], user_tok_id: int | None, *, explicit_shared: int = 0,
-                 shared_min: int = 256) -> tuple[int, list[int]]:
+                 shared_min: int = 256, user_positions: list[int] | None = None) -> tuple[int, list[int]]:
     """Compute `(shared, marks)` token positions for `strata-dsv41` GEN lines directly from rendered prompt IDs.
-    - `shared`: end of the leading system+tools prefix (position of the first `<｜User｜>` token when >= shared_min),
+    - `shared`: end of the leading system+tools prefix (position of the first user turn delimiter when >= shared_min),
       or `explicit_shared` when caller resolved `strata_prefix`.
-    - `marks`: up to 2 recent `<｜User｜>` turn boundaries (excluding `shared` and the final token), enabling O(1)
+    - `marks`: up to 2 recent user turn boundaries (excluding `shared` and the final token), enabling O(1)
       restore/CoW checkpoints across multi-turn agentic loops without extra template renders."""
     n = len(ids)
     if n < 3:
@@ -309,12 +452,190 @@ def prefix_marks(ids: list[int], user_tok_id: int | None, *, explicit_shared: in
     shared = explicit_shared if (0 < explicit_shared < n - 1) else 0
     if user_tok_id is None:
         return shared, []
-    user_positions = [i for i, tid in enumerate(ids) if tid == user_tok_id and 0 < i < n - 1]
-    if not user_positions:
+    if user_positions is not None:
+        positions = [p for p in user_positions if 0 < p < n - 1]
+    else:
+        positions = []
+        idx = ids.index
+        pos = 1
+        end = n - 1
+        while pos < end:
+            try:
+                pos = idx(user_tok_id, pos, end)
+            except ValueError:
+                break
+            positions.append(pos)
+            pos += 1
+    if not positions:
         return shared, []
-    if shared == 0 and user_positions[0] >= shared_min:
-        shared = user_positions[0]
-    turn_marks = [p for p in user_positions if p != shared]
+    if shared == 0 and positions[0] >= shared_min:
+        shared = positions[0]
+    turn_marks = [p for p in positions if p != shared]
     if len(turn_marks) > 2:
         turn_marks = turn_marks[-2:]
     return shared, turn_marks
+
+
+def restore_hints(ids: list[int], user_tok_id: int | None, *, explicit_shared: int = 0, pin_pos: int = 0,
+                  shared_min: int = 256, user_positions: list[int] | None = None,
+                  yoco_safe_max_suffix: int = 4096) -> tuple[int, list[int], int]:
+    """Compute YOCO-safe `(shared, marks, tail)` restore hints for `strata-dsv41` GEN lines.
+    - Preserves `prefix_marks()` semantics on short/medium prompts and explicit `strata_prefix`.
+    - Guardrail: when `shared` is auto-detected (not explicit) and `len(ids) - shared > yoco_safe_max_suffix`
+      (and `STRATA_DS4_PREFIX_STOP` / `STRATA_DS4_SHARED_ALWAYS` is not set), suppresses auto `shared=` and keeps
+      `marks=` inside the tail window so cold >4K suffixes never disable upper-half YOCO prefill skipping.
+    - Emits `tail = len(ids) - 512` fallback when `marks` is empty and `len(ids) >= 2048` (deduplicated against
+      `shared` and `pin_pos`)."""
+    n = len(ids)
+    if n < 3:
+        return 0, [], 0
+    allow_far_shared = (
+        os.environ.get("STRATA_DS4_PREFIX_STOP", "").strip().lower() in ("1", "true", "yes", "on")
+        or os.environ.get("STRATA_DS4_SHARED_ALWAYS", "").strip().lower() in ("1", "true", "yes", "on")
+    )
+    sh, mks = prefix_marks(ids, user_tok_id, explicit_shared=explicit_shared,
+                           shared_min=shared_min, user_positions=user_positions)
+    if explicit_shared <= 0 and sh > 0 and yoco_safe_max_suffix > 0 and not allow_far_shared:
+        if (n - sh) > yoco_safe_max_suffix:
+            sh = 0
+    if n >= 2048 and yoco_safe_max_suffix > 0 and not allow_far_shared:
+        min_mk = max(1, n - yoco_safe_max_suffix)
+        mks = [p for p in mks if p >= min_mk]
+    dedup: list[int] = []
+    for p in sorted(set(mks)):
+        if 0 < p < n - 1 and p != sh and p != pin_pos:
+            dedup.append(p)
+    if len(dedup) > 3:
+        dedup = dedup[-3:]
+    tail = 0
+    if not dedup and n >= 2048:
+        cand = n - 512
+        if 0 < cand < n - 1 and cand != sh and cand != pin_pos:
+            tail = cand
+    return sh, dedup, tail
+
+
+def sanitize_rest_headers(workspace_hdr: str | None, active_files_hdr: str | None,
+                          *, max_files: int = 32, max_len: int = 4096) -> tuple[str | None, list[str]]:
+    """Parse and sanitize `X-Strata-Workspace` and `X-Strata-Active-Files` HTTP headers."""
+    def _clean(raw: str | None) -> str | None:
+        if not isinstance(raw, str):
+            return None
+        s = raw.strip()
+        if not s or len(s) > max_len:
+            return None
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
+            return None
+        return s
+
+    ws = _clean(workspace_hdr)
+    if ws is not None and ".." in Path(ws).parts:
+        ws = None
+    files: list[str] = []
+    raw_files = _clean(active_files_hdr)
+    if raw_files:
+        seen: set[str] = set()
+        for part in raw_files.split(","):
+            item = part.strip()
+            if not item or len(item) > 1024 or ".." in Path(item).parts:
+                continue
+            if item not in seen:
+                seen.add(item)
+                files.append(item)
+                if len(files) >= max_files:
+                    break
+    return ws, files
+
+
+def allowed_rest_roots() -> list[Path]:
+    raw = os.environ.get("STRATA_REST_WORKSPACE_ALLOW", "").strip()
+    if not raw:
+        return []
+    sep = ";" if os.name == "nt" else ":"
+    roots: list[Path] = []
+    for chunk in re.split(f"[{re.escape(sep)},]", raw):
+        c = chunk.strip()
+        if not c:
+            continue
+        try:
+            p = Path(c).resolve(strict=True)
+            if p.is_dir():
+                roots.append(p)
+        except OSError:
+            continue
+    return roots
+
+
+def build_rest_corpus_bin(tokenizer, workspace: str | None, active_files: list[str],
+                          allowed_roots: list[Path], *, max_file_bytes: int = 524288,
+                          max_total_bytes: int = 2097152, max_tokens: int = 262144,
+                          cache_state: dict | None = None,
+                          directory: Path | None = None) -> tuple[str | None, int]:
+    """Tokenize allowlisted active workspace files into a packed int32 binary corpus for `REST_ADD <path>`."""
+    if not workspace or not active_files or not allowed_roots or tokenizer is None:
+        return None, 0
+    try:
+        ws_root = Path(workspace).resolve(strict=True)
+    except OSError:
+        return None, 0
+    if not ws_root.is_dir():
+        return None, 0
+    if not any(ws_root.is_relative_to(root) for root in allowed_roots):
+        return None, 0
+
+    resolved_files: list[tuple[Path, int, int]] = []
+    total_bytes = 0
+    for item in active_files:
+        cand = Path(item)
+        if not cand.is_absolute():
+            cand = ws_root / cand
+        try:
+            real = cand.resolve(strict=True)
+            if not real.is_relative_to(ws_root):
+                continue
+            st = real.stat()
+        except OSError:
+            continue
+        if not real.is_file() or st.st_size <= 0 or st.st_size > max_file_bytes:
+            continue
+        if total_bytes + st.st_size > max_total_bytes:
+            continue
+        total_bytes += st.st_size
+        resolved_files.append((real, st.st_mtime_ns, st.st_size))
+
+    if not resolved_files:
+        return None, 0
+
+    fp = tuple((str(p), mt, sz) for p, mt, sz in resolved_files)
+    if cache_state is not None and cache_state.get("fp") == fp:
+        return None, 0
+
+    toks: list[int] = []
+    for real, _, _ in resolved_files:
+        try:
+            text = real.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if not text:
+            continue
+        enc = tokenizer.encode(text, parse_special=False)
+        if enc:
+            if toks:
+                toks.append(-1)
+            room = max_tokens - len(toks)
+            if room <= 0:
+                break
+            toks.extend(int(t) for t in enc[:room])
+            if len(toks) >= max_tokens:
+                break
+    if len(toks) < 8:
+        return None, 0
+
+    d = directory or ids_bin_dir()
+    tmp_path = write_ids_bin(toks, tag="resttmp", directory=d)
+    final_path = d / f"strata-rest-{os.getpid()}.bin"
+    os.replace(tmp_path, final_path)
+    if cache_state is not None:
+        cache_state["fp"] = fp
+        cache_state["path"] = str(final_path)
+    return str(final_path), len(toks)

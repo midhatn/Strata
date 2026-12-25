@@ -403,6 +403,27 @@ def conversation_slots(engine) -> int | None:
     return slots if isinstance(slots, int) else None
 
 
+def prompt_encoder_slots(engine) -> int | None:
+    """Number of kept entries for PromptEncoder: respects --conversation-cache-slots AND --parallel N / info.multi
+    so high-concurrency multi-agent servers (e.g. --parallel 128) do not thrash a 4-slot tokenizer prefix cache."""
+    best = conversation_slots(engine) or 0
+    args = engine.spawn[1] if hasattr(engine, "spawn") else []
+    if "--parallel" in args[:-1]:
+        try:
+            best = max(best, int(args[args.index("--parallel") + 1]))
+        except ValueError:
+            pass
+    info = getattr(engine, "info", None) or {}
+    for key in ("multi", "batch"):
+        v = info.get(key)
+        if isinstance(v, int) and not isinstance(v, bool) and v > best:
+            best = v
+    dsv41_multi = getattr(engine, "dsv41_multi", 0)
+    if isinstance(dsv41_multi, int) and not isinstance(dsv41_multi, bool) and dsv41_multi > best:
+        best = dsv41_multi
+    return best if best > 0 else None
+
+
 def conversation_cache_view(info: dict, hist: list, totals: dict, parked: dict) -> dict:
     """#596: the Monitor's Conversation cache card: the parked conversations (the engine's opt-in
     --conversation-cache-mib: budget, slots, what its log says) and how much of the prompts the cache gave back."""
