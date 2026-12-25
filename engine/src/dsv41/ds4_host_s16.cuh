@@ -821,6 +821,7 @@ __global__ void __launch_bounds__(256) markov_pick_ptr_kernel(
             const int i = (int) *(volatile const unsigned*) (slots + (size_t) m * 4 + 1);
             if (v > bv || (v == bv && i < bi)) bv = v, bi = i;
         }
+        if (bi < 0 || bi == 0x7fffffff) bi = 0;
         pick = bi;
         *tok = bi;
     }
@@ -905,6 +906,7 @@ __global__ void __launch_bounds__(256) markov_pick_batch_ptr_kernel(
             const int i = (int) *(volatile const unsigned*) (slots + (size_t) m * 4 + 1);
             if (v > bv || (v == bv && i < bi)) bv = v, bi = i;
         }
+        if (bi < 0 || bi == 0x7fffffff) bi = 0;
         pick = bi;
         toks_base[(size_t) c * (size_t) W + (size_t) step + 1] = bi;
     }

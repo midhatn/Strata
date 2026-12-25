@@ -4162,6 +4162,7 @@ __global__ void markov_pick_kernel(const unsigned* slots, int nm, unsigned seq, 
             const int i = (int) *(volatile const unsigned*) (slots + (size_t) m * 4 + 1);
             if (v > bv || (v == bv && i < bi)) bv = v, bi = i;
         }
+        if (bi < 0 || bi == 0x7fffffff) bi = 0;
         pick = bi;
         *tok = bi;
     }
@@ -4296,6 +4297,7 @@ __global__ void __launch_bounds__(256) markov_pick_batch_kernel(
             const int i = (int) *(volatile const unsigned*) (slots + (size_t) m * 4 + 1);
             if (v > bv || (v == bv && i < bi)) bv = v, bi = i;
         }
+        if (bi < 0 || bi == 0x7fffffff) bi = 0;
         pick = bi;
         toks_base[(size_t) c * W + step + 1] = bi;
     }
@@ -7954,14 +7956,16 @@ __global__ void __launch_bounds__(256, 4) bmax_warp_s2_kernel(
             for (int i = tid; i < 2048; i += 256) hist[i] = 0u;
             if (tid == 0) { prefix_s = 0u; mask_s = 0u; remaining_s = rem; cnt_eq = 0u; }
             __syncthreads();
-            for (int i = tid; i < (int) eq_tot; i += 256)
-                atomicAdd(&hist[((uint32_t) ci[kBmaxGtCap + i]) >> 21], 1u);
+            for (int i = tid; i < (int) eq_tot; i += 256) {
+                const uint32_t id = (uint32_t) strata::ds4::mla_s20::topk_global_idx(ci[kBmaxGtCap + i], cd, blk);
+                atomicAdd(&hist[id >> 21], 1u);
+            }
             __syncthreads();
             parallel_radix_pick<256, 2048, false>(hist, wsum, prefix_s, mask_s, remaining_s, 0u, 0u, 21, 0x7ffu, tid, lane, wid);
             {
                 const uint32_t pfx = prefix_s, msk = mask_s;
                 for (int i = tid; i < (int) eq_tot; i += 256) {
-                    const uint32_t id = (uint32_t) ci[kBmaxGtCap + i];
+                    const uint32_t id = (uint32_t) strata::ds4::mla_s20::topk_global_idx(ci[kBmaxGtCap + i], cd, blk);
                     if ((id & msk) == pfx) atomicAdd(&hist[(id >> 10) & 0x7ffu], 1u);
                 }
                 __syncthreads();
@@ -7970,7 +7974,7 @@ __global__ void __launch_bounds__(256, 4) bmax_warp_s2_kernel(
             {
                 const uint32_t pfx = prefix_s, msk = mask_s;
                 for (int i = tid; i < (int) eq_tot; i += 256) {
-                    const uint32_t id = (uint32_t) ci[kBmaxGtCap + i];
+                    const uint32_t id = (uint32_t) strata::ds4::mla_s20::topk_global_idx(ci[kBmaxGtCap + i], cd, blk);
                     if ((id & msk) == pfx) atomicAdd(&hist[id & 0x3ffu], 1u);
                 }
                 __syncthreads();
@@ -7979,15 +7983,15 @@ __global__ void __launch_bounds__(256, 4) bmax_warp_s2_kernel(
             const uint32_t id_thr = prefix_s;
             for (int i0 = 0; i0 < (int) eq_tot; i0 += 256) {
                 const int idx = i0 + tid;
-                const bool keep = idx < (int) eq_tot && (uint32_t) ci[kBmaxGtCap + idx] <= id_thr;
+                const int gi = idx < (int) eq_tot ? strata::ds4::mla_s20::topk_global_idx(ci[kBmaxGtCap + idx], cd, blk) : 0;
+                const bool keep = idx < (int) eq_tot && (uint32_t) gi <= id_thr;
                 const unsigned be = __ballot_sync(0xffffffffu, keep);
                 unsigned wbase = 0u;
                 if (lane == 0) { const int ce = __popc(be); if (ce > 0) wbase = atomicAdd(&cnt_eq, (unsigned) ce); }
                 wbase = __shfl_sync(0xffffffffu, wbase, 0);
                 if (keep) {
                     const unsigned slot = gt_tot + wbase + (unsigned) __popc(be & below);
-                    const int ii = ci[kBmaxGtCap + idx];
-                    o[slot] = cd != nullptr ? cd[ii / blk] * blk + ii % blk : ii;
+                    o[slot] = gi;
                 }
             }
             break;
@@ -8098,15 +8102,19 @@ __global__ void __launch_bounds__(256, 4) bmax_warp_s2_kernel(
             } else {
                 if (tid == 0) { prefix_s = 0u; mask_s = 0u; remaining_s = rem; cnt_eq = 0u; }
                 __syncthreads();
-                for (int i = tid; i < nc; i += 256)
-                    if (cu[i] == thr) atomicAdd(&hist[((uint32_t) ci[i]) >> 21], 1u);
+                for (int i = tid; i < nc; i += 256) {
+                    if (cu[i] == thr) {
+                        const uint32_t id = (uint32_t) strata::ds4::mla_s20::topk_global_idx(ci[i], cd, blk);
+                        atomicAdd(&hist[id >> 21], 1u);
+                    }
+                }
                 __syncthreads();
                 parallel_radix_pick<256, 2048, false>(hist, wsum, prefix_s, mask_s, remaining_s, 0u, 0u, 21, 0x7ffu, tid, lane, wid);
                 {
                     const uint32_t pfx = prefix_s, msk = mask_s;
                     for (int i = tid; i < nc; i += 256) {
                         if (cu[i] == thr) {
-                            const uint32_t id = (uint32_t) ci[i];
+                            const uint32_t id = (uint32_t) strata::ds4::mla_s20::topk_global_idx(ci[i], cd, blk);
                             if ((id & msk) == pfx) atomicAdd(&hist[(id >> 10) & 0x7ffu], 1u);
                         }
                     }
@@ -8117,7 +8125,7 @@ __global__ void __launch_bounds__(256, 4) bmax_warp_s2_kernel(
                     const uint32_t pfx = prefix_s, msk = mask_s;
                     for (int i = tid; i < nc; i += 256) {
                         if (cu[i] == thr) {
-                            const uint32_t id = (uint32_t) ci[i];
+                            const uint32_t id = (uint32_t) strata::ds4::mla_s20::topk_global_idx(ci[i], cd, blk);
                             if ((id & msk) == pfx) atomicAdd(&hist[id & 0x3ffu], 1u);
                         }
                     }
@@ -8127,15 +8135,16 @@ __global__ void __launch_bounds__(256, 4) bmax_warp_s2_kernel(
                 const uint32_t id_thr = prefix_s;
                 for (int i0 = 0; i0 < nc; i0 += 256) {
                     const int idx = i0 + tid;
-                    const bool keep = idx < nc && cu[idx] == thr && (uint32_t) ci[idx] <= id_thr;
+                    const bool is_eq = idx < nc && cu[idx] == thr;
+                    const int gi = is_eq ? strata::ds4::mla_s20::topk_global_idx(ci[idx], cd, blk) : 0;
+                    const bool keep = is_eq && (uint32_t) gi <= id_thr;
                     const unsigned be = __ballot_sync(0xffffffffu, keep);
                     unsigned wbase = 0u;
                     if (lane == 0) { const int ce = __popc(be); if (ce > 0) wbase = atomicAdd(&cnt_eq, (unsigned) ce); }
                     wbase = __shfl_sync(0xffffffffu, wbase, 0);
                     if (keep) {
                         const unsigned slot = (unsigned) n_gt + wbase + (unsigned) __popc(be & below);
-                        const int ii = ci[idx];
-                        o[slot] = cd != nullptr ? cd[ii / blk] * blk + ii % blk : ii;
+                        o[slot] = gi;
                     }
                 }
             }
@@ -8444,15 +8453,19 @@ __global__ void __launch_bounds__(512, 2) topk_single_v2_kernel(
             } else {
                 if (tid == 0) { prefix_s = 0u; mask_s = 0u; remaining_s = rem; cnt_eq = 0u; }
                 __syncthreads();
-                for (int i = tid; i < nc; i += 512)
-                    if (cand_u[i] == thr) atomicAdd(&hist[((uint32_t) cand_i[i]) >> 21], 1u);
+                for (int i = tid; i < nc; i += 512) {
+                    if (cand_u[i] == thr) {
+                        const uint32_t id = (uint32_t) strata::ds4::mla_s20::topk_global_idx(cand_i[i], cd, blk);
+                        atomicAdd(&hist[id >> 21], 1u);
+                    }
+                }
                 __syncthreads();
                 parallel_radix_pick<512, 2048, false>(hist, wsum, prefix_s, mask_s, remaining_s, 0u, 0u, 21, 0x7ffu, tid, lane, wid);
                 {
                     const uint32_t pfx = prefix_s, msk = mask_s;
                     for (int i = tid; i < nc; i += 512) {
                         if (cand_u[i] == thr) {
-                            const uint32_t id = (uint32_t) cand_i[i];
+                            const uint32_t id = (uint32_t) strata::ds4::mla_s20::topk_global_idx(cand_i[i], cd, blk);
                             if ((id & msk) == pfx) atomicAdd(&hist[(id >> 10) & 0x7ffu], 1u);
                         }
                     }
@@ -8463,7 +8476,7 @@ __global__ void __launch_bounds__(512, 2) topk_single_v2_kernel(
                     const uint32_t pfx = prefix_s, msk = mask_s;
                     for (int i = tid; i < nc; i += 512) {
                         if (cand_u[i] == thr) {
-                            const uint32_t id = (uint32_t) cand_i[i];
+                            const uint32_t id = (uint32_t) strata::ds4::mla_s20::topk_global_idx(cand_i[i], cd, blk);
                             if ((id & msk) == pfx) atomicAdd(&hist[id & 0x3ffu], 1u);
                         }
                     }
@@ -8473,15 +8486,16 @@ __global__ void __launch_bounds__(512, 2) topk_single_v2_kernel(
                 const uint32_t id_thr = prefix_s;
                 for (int i0 = 0; i0 < nc; i0 += 512) {
                     const int idx = i0 + tid;
-                    const bool keep = idx < nc && cand_u[idx] == thr && (uint32_t) cand_i[idx] <= id_thr;
+                    const bool is_eq = idx < nc && cand_u[idx] == thr;
+                    const int gi = is_eq ? strata::ds4::mla_s20::topk_global_idx(cand_i[idx], cd, blk) : 0;
+                    const bool keep = is_eq && (uint32_t) gi <= id_thr;
                     const unsigned be = __ballot_sync(0xffffffffu, keep);
                     unsigned wbase = 0u;
                     if (lane == 0) { const int ce = __popc(be); if (ce > 0) wbase = atomicAdd(&cnt_eq, (unsigned) ce); }
                     wbase = __shfl_sync(0xffffffffu, wbase, 0);
                     if (keep) {
                         const unsigned slot = (unsigned) n_gt + wbase + (unsigned) __popc(be & below);
-                        const int ii = cand_i[idx];
-                        o[slot] = cd != nullptr ? cd[ii / blk] * blk + ii % blk : ii;
+                        o[slot] = gi;
                     }
                 }
             }
@@ -10396,10 +10410,12 @@ sparse_attn_v8_h32_kernel(const float* __restrict__ q, const uint16_t* __restric
                     sl_acc.mma_rc(qlv.z, qlv.w, kv.z, kv.w);
                 }
             }
-            float v0 = kQhOnly ? sh.v0 : (sh.v0 + sl_acc.v0), v1 = kQhOnly ? sh.v1 : (sh.v1 + sl_acc.v1);
-            float v2 = kQhOnly ? sh.v2 : (sh.v2 + sl_acc.v2), v3 = kQhOnly ? sh.v3 : (sh.v3 + sl_acc.v3);
-            float v4 = kQhOnly ? sh.v4 : (sh.v4 + sl_acc.v4), v5 = kQhOnly ? sh.v5 : (sh.v5 + sl_acc.v5);
-            float v6 = kQhOnly ? sh.v6 : (sh.v6 + sl_acc.v6), v7 = kQhOnly ? sh.v7 : (sh.v7 + sl_acc.v7);
+            float v0 = sh.v0, v1 = sh.v1, v2 = sh.v2, v3 = sh.v3;
+            float v4 = sh.v4, v5 = sh.v5, v6 = sh.v6, v7 = sh.v7;
+            if constexpr (!kQhOnly) {
+                v0 += sl_acc.v0; v1 += sl_acc.v1; v2 += sl_acc.v2; v3 += sl_acc.v3;
+                v4 += sl_acc.v4; v5 += sl_acc.v5; v6 += sl_acc.v6; v7 += sl_acc.v7;
+            }
             v0 += __shfl_xor_sync(0xffffffffu, v0, 8);
             v1 += __shfl_xor_sync(0xffffffffu, v1, 8);
             v2 += __shfl_xor_sync(0xffffffffu, v2, 8);
@@ -10732,14 +10748,20 @@ sparse_attn_v8_h16_kernel(const float* __restrict__ q, const uint16_t* __restric
             }
             float* pw = part + wp_d8 * (16 * kV8H16PartLd);
             const int r0 = qk_h0 + c_row, k0 = qk_k0 + c_col;
-            pw[(r0 + 0) * kV8H16PartLd + (k0 + 0)] = kQhOnly ? sh.v0 : (sh.v0 + sl_acc.v0);
-            pw[(r0 + 0) * kV8H16PartLd + (k0 + 1)] = kQhOnly ? sh.v1 : (sh.v1 + sl_acc.v1);
-            pw[(r0 + 2) * kV8H16PartLd + (k0 + 0)] = kQhOnly ? sh.v2 : (sh.v2 + sl_acc.v2);
-            pw[(r0 + 2) * kV8H16PartLd + (k0 + 1)] = kQhOnly ? sh.v3 : (sh.v3 + sl_acc.v3);
-            pw[(r0 + 0) * kV8H16PartLd + (k0 + 4)] = kQhOnly ? sh.v4 : (sh.v4 + sl_acc.v4);
-            pw[(r0 + 0) * kV8H16PartLd + (k0 + 5)] = kQhOnly ? sh.v5 : (sh.v5 + sl_acc.v5);
-            pw[(r0 + 2) * kV8H16PartLd + (k0 + 4)] = kQhOnly ? sh.v6 : (sh.v6 + sl_acc.v6);
-            pw[(r0 + 2) * kV8H16PartLd + (k0 + 5)] = kQhOnly ? sh.v7 : (sh.v7 + sl_acc.v7);
+            float p0 = sh.v0, p1 = sh.v1, p2 = sh.v2, p3 = sh.v3;
+            float p4 = sh.v4, p5 = sh.v5, p6 = sh.v6, p7 = sh.v7;
+            if constexpr (!kQhOnly) {
+                p0 += sl_acc.v0; p1 += sl_acc.v1; p2 += sl_acc.v2; p3 += sl_acc.v3;
+                p4 += sl_acc.v4; p5 += sl_acc.v5; p6 += sl_acc.v6; p7 += sl_acc.v7;
+            }
+            pw[(r0 + 0) * kV8H16PartLd + (k0 + 0)] = p0;
+            pw[(r0 + 0) * kV8H16PartLd + (k0 + 1)] = p1;
+            pw[(r0 + 2) * kV8H16PartLd + (k0 + 0)] = p2;
+            pw[(r0 + 2) * kV8H16PartLd + (k0 + 1)] = p3;
+            pw[(r0 + 0) * kV8H16PartLd + (k0 + 4)] = p4;
+            pw[(r0 + 0) * kV8H16PartLd + (k0 + 5)] = p5;
+            pw[(r0 + 2) * kV8H16PartLd + (k0 + 4)] = p6;
+            pw[(r0 + 2) * kV8H16PartLd + (k0 + 5)] = p7;
         }
         __syncthreads();
 
@@ -11041,10 +11063,12 @@ sparse_attn_v8_h8_kernel(const float* __restrict__ q, const uint16_t* __restrict
                     sl_acc.mma_rc(qlv.z, qlv.w, kv.z, kv.w);
                 }
             }
-            float v0 = kQhOnly ? sh.v0 : (sh.v0 + sl_acc.v0), v1 = kQhOnly ? sh.v1 : (sh.v1 + sl_acc.v1);
-            float v2 = kQhOnly ? sh.v2 : (sh.v2 + sl_acc.v2), v3 = kQhOnly ? sh.v3 : (sh.v3 + sl_acc.v3);
-            float v4 = kQhOnly ? sh.v4 : (sh.v4 + sl_acc.v4), v5 = kQhOnly ? sh.v5 : (sh.v5 + sl_acc.v5);
-            float v6 = kQhOnly ? sh.v6 : (sh.v6 + sl_acc.v6), v7 = kQhOnly ? sh.v7 : (sh.v7 + sl_acc.v7);
+            float v0 = sh.v0, v1 = sh.v1, v2 = sh.v2, v3 = sh.v3;
+            float v4 = sh.v4, v5 = sh.v5, v6 = sh.v6, v7 = sh.v7;
+            if constexpr (!kQhOnly) {
+                v0 += sl_acc.v0; v1 += sl_acc.v1; v2 += sl_acc.v2; v3 += sl_acc.v3;
+                v4 += sl_acc.v4; v5 += sl_acc.v5; v6 += sl_acc.v6; v7 += sl_acc.v7;
+            }
             v0 += __shfl_xor_sync(0xffffffffu, v0, 8); v0 += __shfl_xor_sync(0xffffffffu, v0, 4);
             v1 += __shfl_xor_sync(0xffffffffu, v1, 8); v1 += __shfl_xor_sync(0xffffffffu, v1, 4);
             v2 += __shfl_xor_sync(0xffffffffu, v2, 8); v2 += __shfl_xor_sync(0xffffffffu, v2, 4);
@@ -11204,10 +11228,11 @@ static bool attn_v8_now() {
         }
         (void) cudaGetLastError();
         v = ok ? 2 : 1;
-        if (v == 2) std::fprintf(stderr, "ds4: CUDA%d sparse MLA online-softmax m8n8k4 attention v8 (sm_%d%d, h32/h16/h8, qh_only=%d, h8_dec=%d, fused_reduce=%d)\n",
+        if (v == 2) std::fprintf(stderr, "ds4: CUDA%d sparse MLA online-softmax m8n8k4 attention v8 (sm_%d%d, h32/h16/h8, qh_only=%d, h8_dec=%d, h8_min_ctx=%lld, fused_reduce=%d)\n",
                                  dev, p.major, p.minor,
                                  strata::ds4::mla_s20::attn_v8_qh_only_enabled() ? 1 : 0,
                                  strata::ds4::mla_s20::attn_v8_h8_dec_enabled() ? 1 : 0,
+                                 (long long) strata::ds4::mla_s20::attn_v8_h8_min_ctx_setting(),
                                  strata::ds4::mla_s20::attn_v8_fused_reduce_enabled() ? 1 : 0);
         known[dev].store(v, std::memory_order_relaxed);
     }
@@ -11220,19 +11245,22 @@ static bool attn_v8_split_run(const float* q, const uint16_t* win, const AttnCkv
     const bool graphed_gen = (a.gen != 0 && a.pos_ptr != nullptr && T <= 16);
     if (d != 512 || (a.gen != 0 && !graphed_gen) || heads <= 0 || (heads % 8) != 0 || T < 1 || T > kWin || !attn_v8_now())
         return false;
-    int total_max = 0;
-    if (graphed_gen) {
-        total_max = a.win + a.kcap;
-    } else {
-        for (int t = 0; t < T; ++t) total_max = std::max(total_max, a.nwin[t] + a.nsel[t]);
+    int explicit_total_max = 0;
+    if (!graphed_gen) {
+        for (int t = 0; t < T; ++t) explicit_total_max = std::max(explicit_total_max, a.nwin[t] + a.nsel[t]);
     }
+    int64_t ctx_est = 0;
+    int total_eff = 0;
+    strata::ds4::mla_s20::estimate_v8_ctx_and_total(
+        graphed_gen, a.p0, a.win, a.R, a.kcap, T, explicit_total_max, ctx_est, total_eff);
     const bool has_scr = (scr != nullptr && scr->rows != nullptr);
     const size_t avail_f = has_scr ? (((size_t) scr->max_t * (size_t) scr->cap * (size_t) d) / 2) : 0u;
     const bool has_done = (scr != nullptr && scr->split_done != nullptr);
     const strata::ds4::mla_s20::V8DispatchPlan plan = strata::ds4::mla_s20::plan_v8_dispatch(
-        heads, T, total_max, sm_count(), avail_f, has_scr, has_done,
+        heads, T, total_eff, sm_count(), avail_f, has_scr, has_done,
         strata::ds4::mla_s20::attn_v8_h8_dec_enabled(),
-        strata::ds4::mla_s20::attn_v8_fused_reduce_enabled());
+        strata::ds4::mla_s20::attn_v8_fused_reduce_enabled(),
+        ctx_est, strata::ds4::mla_s20::attn_v8_h8_min_ctx_setting());
     const int hb = plan.hb;
     const int S = plan.n_splits;
     float* part_o = S > 1 ? (float*) scr->rows : nullptr;

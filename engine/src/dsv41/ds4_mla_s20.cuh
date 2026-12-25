@@ -1,8 +1,9 @@
 #pragma once
-// Cleanroom Wave S20 MLA Split-KV, TP Indexer Mask, Qh-Only Gate & Async KV DMA Policy Helpers.
+// Cleanroom Wave S20/S21 MLA Split-KV, TP Indexer Mask, Qh-Only Gate & Async KV DMA Policy Helpers.
 // Zero CUDA header dependency for host policy functions (100% pure-CPU unit testable).
 
 #include <algorithm>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -19,6 +20,14 @@ namespace strata::ds4::mla_s20 {
 constexpr int kV8MaxSplits = 40;
 // Max (hb * T) tiles supported by per-device zeroed fused-reduce atomic counter array (4 * 64 = 256; 512 covers heads=64 h8 @ T=64).
 constexpr int kV8DoneCap = 512;
+// Wave S21: Default min context length for T==1 decode to route to h8 (T>=2 always uses 0).
+// Prevents T==1 short-ctx regression while preserving long-ctx T>=2 (+7.3% on 128k_dec64_s1) and long-ctx T==1 occupancy.
+constexpr int64_t kV8DefaultH8MinCtxT1 = 4096;
+// Wave S21: Parallelism/split guards for deadlock-free last-CTA L2 merge (v8_fused_split_reduce).
+// Below kV8FusedMinLeaders (e.g. T==1 with hb=2..4) or above kV8FusedMaxSplits (e.g. S=20..40), the 32-CTA
+// reduce_v7_split_kernel provides 8x-16x wider SM parallelism with zero __threadfence()/atomicAdd contention.
+constexpr int kV8FusedMinLeaders = 8;
+constexpr int kV8FusedMaxSplits = 16;
 
 // Exact zero-waste balanced BK-tile partition across `n_splits` splits.
 // Guarantees:
@@ -48,6 +57,31 @@ DS4_MLA_S20_HD void v8_split_range(int total, int bk, int n_splits, int sp, int&
     if (r_end < r_beg) r_end = r_beg;
 }
 
+// Estimate context length and effective key budget for sparse_attn_v8 split planning.
+// For graphed decode (a.gen != 0 && a.pos_ptr != nullptr), FullStageGraphKey strictly buckets p0 < win (p_bkt == 0),
+// and v8_split_range() remains 100% exact even if a captured graph is ever replayed at a larger runtime total.
+inline void estimate_v8_ctx_and_total(bool graphed_gen, int64_t p0, int win, int R, int kcap,
+                                      int T, int explicit_total_max,
+                                      int64_t& out_ctx_est, int& out_total_eff) {
+    if (graphed_gen) {
+        const int full_cap = std::max(0, win) + std::max(0, kcap);
+        out_ctx_est = p0 > 0 ? p0 : (int64_t) std::max(0, explicit_total_max);
+        if (p0 >= 0 && win > 0 && p0 < (int64_t) win) {
+            const int sel_bkt0 = (R > 0 && kcap > 0) ? std::min(kcap, (win + std::max(1, T)) / R) : 0;
+            out_total_eff = std::min(full_cap, win + sel_bkt0);
+        } else {
+            out_total_eff = full_cap;
+        }
+        return;
+    }
+    out_total_eff = std::max(0, explicit_total_max);
+    // Ungraphed multi-slot / decode calls leave a.p0 == 0 and supply exact nwin[t] + nsel[t].
+    // Full sparse KV selection (total >= 512) indicates long context; short context stays < 512.
+    out_ctx_est = (out_total_eff >= 512)
+        ? std::max<int64_t>(kV8DefaultH8MinCtxT1, (int64_t) out_total_eff)
+        : (int64_t) out_total_eff;
+}
+
 struct V8DispatchPlan {
     int variant = 16;         // 32 = h32, 16 = h16, 8 = h8
     int hb = 1;               // head blocks = heads / variant
@@ -58,14 +92,18 @@ struct V8DispatchPlan {
 
 // Pure host dispatch planner for sparse_attn_v8 split-KV:
 //   - T >= 16 and heads % 32 == 0 -> h32 (1 CTA/SM, BK=16)
-//   - T <= 6 (when h8_dec_on) or heads % 16 != 0 -> h8 (2 CTAs/SM, BK=16 -> up to 160 CTAs on 80 SMs, 0 dead splits!)
+//   - T <= 6 (when h8_dec_on && (T >= 2 || ctx_est >= h8_min_ctx_t1)) or heads % 16 != 0 -> h8 (2 CTAs/SM, BK=16)
 //   - Otherwise -> h16 (1 CTA/SM, BK=32)
+//   - Fused last-CTA L2 merge activates only when hb*T >= kV8FusedMinLeaders and S <= kV8FusedMaxSplits.
 inline V8DispatchPlan plan_v8_dispatch(int heads, int T, int total_max, int sm_cnt,
                                        size_t avail_floats, bool has_scratch,
-                                       bool has_done_buf, bool h8_dec_on, bool fused_reduce_on) {
+                                       bool has_done_buf, bool h8_dec_on, bool fused_reduce_on,
+                                       int64_t ctx_est = kV8DefaultH8MinCtxT1,
+                                       int64_t h8_min_ctx_t1 = kV8DefaultH8MinCtxT1) {
     V8DispatchPlan p{};
     const bool use_h32 = (heads % 32 == 0) && (T >= 16);
-    const bool use_h8 = !use_h32 && (((heads % 16) != 0) || (T <= 6 && h8_dec_on));
+    const bool h8_ctx_ok = (T >= 2) || (ctx_est >= h8_min_ctx_t1);
+    const bool use_h8 = !use_h32 && (((heads % 16) != 0) || (T <= 6 && h8_dec_on && h8_ctx_ok));
     const bool use_h16 = !use_h32 && !use_h8 && (heads % 16 == 0);
     p.variant = use_h32 ? 32 : (use_h16 ? 16 : 8);
     p.hb = heads / p.variant;
@@ -88,8 +126,22 @@ inline V8DispatchPlan plan_v8_dispatch(int heads, int T, int total_max, int sm_c
         }
     }
     p.n_splits = S;
-    p.fused_reduce = (S > 1) && fused_reduce_on && has_done_buf && ((p.hb * T) <= kV8DoneCap);
+    const int leaders = p.hb * T;
+    p.fused_reduce = (S > 1) && fused_reduce_on && has_done_buf &&
+                     (leaders <= kV8DoneCap) &&
+                     (leaders >= kV8FusedMinLeaders) &&
+                     (S <= kV8FusedMaxSplits);
     return p;
+}
+
+// Parse DS4_ATTN_V8_H8_MIN_CTX for T==1 (default 4096; 0 = always allow h8 at T==1; <0 = disable h8 for T==1).
+inline int64_t parse_h8_min_ctx(const char* s) {
+    if (s == nullptr || s[0] == '\0') return kV8DefaultH8MinCtxT1;
+    char* end = nullptr;
+    const long long v = std::strtoll(s, &end, 0);
+    if (end == s) return kV8DefaultH8MinCtxT1;
+    if (v < 0) return INT64_MAX;
+    return (int64_t) v;
 }
 
 // Parse hex (0x...) or decimal group bitmask (e.g. DS4_TP_IDX_SPLIT_MASK=0x8 for Pair 3 only).
@@ -120,6 +172,11 @@ inline void tp_idx_effective_policy(bool global_idx0, bool global_idx_split, uin
     out_idx_split = (!global_idx0 && global_idx_split);
 }
 
+// Pure helper matching Top-K candidate-block global index mapping (used for invariant lowest-global-index tie-breaks).
+DS4_MLA_S20_HD int topk_global_idx(int local_idx, const int* cand, int blk) {
+    return cand != nullptr ? (cand[local_idx / blk] * blk + (local_idx % blk)) : local_idx;
+}
+
 // Env flag readers (cached once per process).
 inline bool attn_v8_h8_dec_enabled() {
     static const bool on = [] {
@@ -127,6 +184,11 @@ inline bool attn_v8_h8_dec_enabled() {
         return e == nullptr || std::atoi(e) != 0;
     }();
     return on;
+}
+
+inline int64_t attn_v8_h8_min_ctx_setting() {
+    static const int64_t v = parse_h8_min_ctx(std::getenv("DS4_ATTN_V8_H8_MIN_CTX"));
+    return v;
 }
 
 inline bool attn_v8_fused_reduce_enabled() {
