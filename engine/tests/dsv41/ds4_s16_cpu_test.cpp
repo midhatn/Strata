@@ -366,6 +366,34 @@ void test_host_shm_switch(int n_pairs, bool use_avx512, bool fp16) {
             std::printf("    %7zu B: %6.2f us\n", ne * sizeof(float), us);
         }
     }
+    // Verify Dekker seq_cst sleep/wake transition with spin_us = 0 (no lost wakeups across 64 sleep/wake cycles)
+    if (n_pairs == 4 && !fp16 && !use_avx512) {
+        HostShmSwitch sw_sleep;
+        HostShmSwitch::Layout lay_s = lay;
+        lay_s.spin_us = 0;
+        for (int p = 0; p < n_pairs; ++p)
+            for (int r = 0; r < 2; ++r) std::fill(in_seq[p][r].begin(), in_seq[p][r].end(), 0u);
+        for (int s = 0; s < n_socks; ++s)
+            for (int r = 0; r < 2; ++r) std::fill(out_seq[s][r].begin(), out_seq[s][r].end(), 0u);
+        CHECK(sw_sleep.start(lay_s), "HostShmSwitch spin_us=0 start");
+        for (uint32_t seq = 1; seq <= 64; ++seq) {
+            std::this_thread::sleep_for(std::chrono::microseconds(150));
+            const size_t slot = (size_t) (seq & (kRingSlots - 1));
+            const size_t f_off = slot * kFlagStrideU32;
+            ShmJobDesc d{seq, 64, 32, 32, 0, {}};
+            sw_sleep.enqueue(d);
+            for (int p = 0; p < n_pairs; ++p)
+                for (int r = 0; r < 2; ++r)
+                    reinterpret_cast<std::atomic<uint32_t>*>(in_seq[p][r].data() + f_off)
+                        ->store(seq, std::memory_order_release);
+            for (int s = 0; s < n_socks; ++s)
+                for (int r = 0; r < 2; ++r) {
+                    auto* fl = reinterpret_cast<const std::atomic<uint32_t>*>(out_seq[s][r].data() + f_off);
+                    while (fl->load(std::memory_order_acquire) != seq) cpu_ops::pause_cpu();
+                }
+        }
+        sw_sleep.stop();
+    }
     sw.stop();
 }
 

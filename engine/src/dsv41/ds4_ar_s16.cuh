@@ -335,7 +335,7 @@ public:
 
     void stop() {
         if (!running_) return;
-        stop_.store(true, std::memory_order_release);
+        stop_.store(true, std::memory_order_seq_cst);
         {
             std::lock_guard<std::mutex> lk(wake_mu_);
         }
@@ -359,8 +359,9 @@ public:
             cpu_ops::pause_cpu();
         }
         jobs_[(size_t) (desc.seq & (kJobRingSize - 1))] = desc;
-        head_seq_.store(desc.seq, std::memory_order_release);
-        if (sleeping_.load(std::memory_order_acquire) > 0) {
+        // Dekker seq_cst store-load pair with worker_loop() sleeping_++ -> head_seq_ load (x86 TSO safe).
+        head_seq_.store(desc.seq, std::memory_order_seq_cst);
+        if (sleeping_.load(std::memory_order_seq_cst) > 0) {
             std::lock_guard<std::mutex> lk(wake_mu_);
             wake_cv_.notify_all();
         }
@@ -393,10 +394,10 @@ private:
                         std::chrono::steady_clock::now() - t0).count();
                     if (el >= lay_.spin_us) {
                         std::unique_lock<std::mutex> lk(wake_mu_);
-                        sleeping_.fetch_add(1, std::memory_order_acq_rel);
+                        sleeping_.fetch_add(1, std::memory_order_seq_cst);
                         wake_cv_.wait(lk, [&] {
-                            return stop_.load(std::memory_order_acquire) ||
-                                   seq_ge(head_seq_.load(std::memory_order_acquire), next_seq);
+                            return stop_.load(std::memory_order_seq_cst) ||
+                                   seq_ge(head_seq_.load(std::memory_order_seq_cst), next_seq);
                         });
                         sleeping_.fetch_sub(1, std::memory_order_relaxed);
                         if (stop_.load(std::memory_order_acquire)) return;
@@ -556,9 +557,13 @@ struct MappedHostBuf {
         }
 #endif
         void* raw = nullptr;
-        if (cudaHostAlloc(&raw, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) return false;
+        if (cudaHostAlloc(&raw, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
         std::memset(raw, 0, bytes);
         if (cudaHostGetDevicePointer(&dp, raw, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
             (void) cudaFreeHost(raw);
             return false;
         }
@@ -573,10 +578,13 @@ struct MappedHostBuf {
         if (bytes == 0) return false;
         void* raw = nullptr;
         if (cudaHostAlloc(&raw, bytes,
-                          cudaHostAllocWriteCombined | cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess)
+                          cudaHostAllocWriteCombined | cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
             return false;
+        }
         void* dp = nullptr;
         if (cudaHostGetDevicePointer(&dp, raw, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
             (void) cudaFreeHost(raw);
             return false;
         }
@@ -1050,11 +1058,19 @@ public:
             if (!can01 || !can10) { destroy(); return false; }
             cudaSetDevice(d0);
             cudaError_t e0 = cudaDeviceEnablePeerAccess(d1, 0);
-            if (e0 != cudaSuccess && e0 != cudaErrorPeerAccessAlreadyEnabled) { destroy(); return false; }
+            if (e0 != cudaSuccess && e0 != cudaErrorPeerAccessAlreadyEnabled) {
+                (void) cudaGetLastError();
+                destroy();
+                return false;
+            }
             (void) cudaGetLastError();
             cudaSetDevice(d1);
             cudaError_t e1 = cudaDeviceEnablePeerAccess(d0, 0);
-            if (e1 != cudaSuccess && e1 != cudaErrorPeerAccessAlreadyEnabled) { destroy(); return false; }
+            if (e1 != cudaSuccess && e1 != cudaErrorPeerAccessAlreadyEnabled) {
+                (void) cudaGetLastError();
+                destroy();
+                return false;
+            }
             (void) cudaGetLastError();
         }
 
@@ -1066,6 +1082,7 @@ public:
                 const int nn = os::pci_numa_node(bus);
                 pair_numa[p] = (nn >= 0) ? nn : ((n_socks_ == 2) ? (p / 2) : 0);
             } else {
+                (void) cudaGetLastError();
                 pair_numa[p] = (n_socks_ == 2) ? (p / 2) : 0;
             }
         }
@@ -1078,6 +1095,7 @@ public:
                 cudaMalloc(&d_cnt_s_[i], sizeof(unsigned)) != cudaSuccess ||
                 cudaMalloc(&d_cnt_g_[i], sizeof(unsigned)) != cudaSuccess ||
                 cudaMalloc(&d_seq_[i], sizeof(unsigned)) != cudaSuccess) {
+                (void) cudaGetLastError();
                 destroy();
                 return false;
             }
@@ -1185,9 +1203,23 @@ public:
     bool allreduce_impl(float* const* src_ptrs, float* const* dst_ptrs, cudaStream_t const* streams,
                         size_t n_elems, const strata::ds4::HcPost* hps,
                         bool graph_mode = false, size_t split_thresh_bytes = 65536) {
-        if (!ready_ || n_elems == 0 || (n_elems & 3u) != 0u || n_elems > max_elems_) return false;
+        if (!ready_ || src_ptrs == nullptr || dst_ptrs == nullptr || streams == nullptr ||
+            n_elems == 0 || (n_elems & 3u) != 0u || n_elems > max_elems_)
+            return false;
         if (graph_mode && mode_ == ArShmMode::kCpuSwitch) return false;   // CPU switch requires host enqueue
-        if (FUSE_POST && hps == nullptr) return false;
+        for (int i = 0; i < n_devs_; ++i) {
+            if (src_ptrs[i] == nullptr || dst_ptrs[i] == nullptr) return false;
+        }
+        if constexpr (FUSE_POST) {
+            if (hps == nullptr) return false;
+            for (int i = 0; i < n_devs_; ++i) {
+                const strata::ds4::HcPost& hp = hps[i];
+                if (hp.res == nullptr || hp.out == nullptr || hp.post == nullptr || hp.comb == nullptr ||
+                    hp.dim <= 0 || (hp.dim & 3) != 0 || (n_elems % (size_t) hp.dim) != 0u ||
+                    hp.hc < 1 || hp.hc > 8)
+                    return false;
+            }
+        }
 
         const uint32_t seq = graph_mode ? 0u : ++seq_;
         const int tot4 = (int) (n_elems >> 2);
@@ -1442,6 +1474,8 @@ public:
             if (cudaDeviceGetPCIBusId(bus, sizeof(bus), devs_[r]) == cudaSuccess) {
                 const int nn = os::pci_numa_node(bus);
                 if (nn >= 0) numa = nn;
+            } else {
+                (void) cudaGetLastError();
             }
             cudaSetDevice(devs_[r]);
             if (cudaMalloc(&d_cnt_[r], sizeof(unsigned)) != cudaSuccess ||
@@ -1449,6 +1483,7 @@ public:
                 cudaMalloc(&d_peers_[r], sizeof(A2aPeers)) != cudaSuccess ||
                 !shm_buf_[r].alloc_wb(ring_bytes, numa) ||
                 !shm_seq_[r].alloc_wb(flag_bytes, numa)) {
+                (void) cudaGetLastError();
                 destroy();
                 return false;
             }
@@ -1463,6 +1498,7 @@ public:
         for (int r = 0; r < n_ranks_; ++r) {
             cudaSetDevice(devs_[r]);
             if (cudaMemcpy(d_peers_[r], &peers, sizeof(A2aPeers), cudaMemcpyHostToDevice) != cudaSuccess) {
+                (void) cudaGetLastError();
                 destroy();
                 return false;
             }
@@ -1489,7 +1525,12 @@ public:
     /// When `graph_mode == true`, captures cleanly into CUDA Graphs for infinite zero-host-sync replay!
     bool all_to_all(void* const* src_ptrs, void* const* dst_ptrs, cudaStream_t const* streams,
                     size_t chunk_bytes, bool graph_mode = false) {
-        if (!ready_ || chunk_bytes == 0 || (chunk_bytes & 15u) != 0u || chunk_bytes > max_chunk_bytes_) return false;
+        if (!ready_ || src_ptrs == nullptr || dst_ptrs == nullptr || streams == nullptr ||
+            chunk_bytes == 0 || (chunk_bytes & 15u) != 0u || chunk_bytes > max_chunk_bytes_)
+            return false;
+        for (int r = 0; r < n_ranks_; ++r) {
+            if (src_ptrs[r] == nullptr || dst_ptrs[r] == nullptr) return false;
+        }
         const uint32_t seq = graph_mode ? 0u : ++seq_;
         const int chunk_u4 = (int) (chunk_bytes >> 4);
         const int tot_u4 = n_ranks_ * chunk_u4;

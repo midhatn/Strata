@@ -72,7 +72,7 @@ void bench_p0_pack_touched_x(int dev) {
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
 
     const int T = 2048, D = 5120;
-    const size_t full_bytes = (size_t) T * D * sizeof(float);  // 40.0 MiB exact WS2 chunk
+    const size_t full_bytes = (size_t) T * D * sizeof(float);  // 40.0 MiB prefill chunk
     std::vector<float> h_src((size_t) T * D);
     for (size_t i = 0; i < h_src.size(); ++i) h_src[i] = (float) ((int) (i % 1021) - 510) * 0.015625f;
 
