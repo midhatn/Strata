@@ -350,19 +350,25 @@ def _pid_alive(pid: int) -> bool:
 
 
 def sweep_orphan_ids_bin(directory: Path | None = None) -> int:
-    """Remove leftover `strata-ids-<dead_pid>-*.bin` files left behind by crashed server processes."""
+    """Remove leftover `strata-ids-<dead_pid>-*.bin` and `strata-rest-<dead_pid>.bin` files from crashed processes."""
     d = directory or ids_bin_dir()
     removed = 0
     try:
         for entry in d.iterdir():
             name = entry.name
-            if not (name.startswith("strata-ids-") and name.endswith(".bin")):
+            if not name.endswith(".bin"):
                 continue
-            parts = name.split("-", 3)
-            if len(parts) < 4 or not parts[2].isdigit():
-                continue
-            pid = int(parts[2])
-            if pid == os.getpid() or _pid_alive(pid):
+            pid = None
+            if name.startswith("strata-ids-"):
+                parts = name.split("-", 3)
+                if len(parts) >= 4 and parts[2].isdigit():
+                    pid = int(parts[2])
+            elif name.startswith("strata-rest-"):
+                stem = name[:-4]
+                parts = stem.split("-")
+                if len(parts) == 3 and parts[2].isdigit():
+                    pid = int(parts[2])
+            if pid is None or pid == os.getpid() or _pid_alive(pid):
                 continue
             try:
                 entry.unlink()

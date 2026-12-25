@@ -428,6 +428,137 @@ class HttpKeepAliveNodelayOrjsonAndUdsTests(unittest.TestCase):
                 uds.server_close()
             self.assertFalse(sock_path.exists(), "server_close() must unlink Unix socket")
 
+    def test_keepalive_restores_handler_timeout_on_second_request(self):
+        # Verifies Handler.parse_request is NOT shadowed and restores self.timeout after Keep-Alive idle wait
+        seen_timeouts: list[float | None] = []
+        handler_cls = server.make_handler(self.svc)
+        handler_cls.KEEPALIVE_TIMEOUT_S = 2.0
+        orig_do_get = handler_cls.do_GET
+
+        def _wrapped_get(self_h):
+            seen_timeouts.append(self_h.connection.gettimeout())
+            return orig_do_get(self_h)
+
+        handler_cls.do_GET = _wrapped_get
+        srv = server.Server(("127.0.0.1", 0), handler_cls)
+        srv.svc = self.svc
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+            try:
+                for _ in range(2):
+                    conn.request("GET", "/health", headers={"Connection": "keep-alive"})
+                    r = conn.getresponse()
+                    r.read()
+                    self.assertEqual(r.status, 200)
+                    self.assertEqual(r.version, 11)
+            finally:
+                conn.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertEqual(len(seen_timeouts), 2)
+        self.assertEqual(seen_timeouts[0], handler_cls.timeout)
+        self.assertEqual(seen_timeouts[1], handler_cls.timeout, "request #2 must restore full PEER_STALL_S timeout")
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX") and server.UnixServer is not None, "AF_UNIX unavailable")
+    def test_serve_uds_preserves_existing_tcp_host_names(self):
+        # Calling serve_uds() after serve() must union host_names rather than clobbering non-localhost TCP hosts
+        self.svc.host_names = set(self.svc.host_names or ()) | {"api.example.test"}
+        with tempfile.TemporaryDirectory() as td:
+            uds = server.serve_uds(self.svc, Path(td) / "keep-hosts.sock")
+            try:
+                self.assertIn("api.example.test", self.svc.host_names)
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+                try:
+                    conn.request("GET", "/health", headers={"Host": "api.example.test"})
+                    r = conn.getresponse()
+                    r.read()
+                    self.assertEqual(r.status, 200, "TCP non-localhost host must remain allowed after serve_uds()")
+                finally:
+                    conn.close()
+            finally:
+                uds.shutdown()
+                uds.server_close()
+
+    def test_end_headers_forces_close_when_response_lacks_framing(self):
+        handler_cls = server.make_handler(self.svc)
+        h = object.__new__(handler_cls)
+        h._keepalive = True
+        h._sse_writer = None
+        h.close_connection = False
+        h._resp_code = 200
+        h.command = "GET"
+        h._headers_buffer = [b"HTTP/1.1 200 OK\r\n", b"Content-Type: text/plain\r\n"]
+        h.wfile = mock.MagicMock()
+        h.send_header = lambda k, v: h._headers_buffer.append(f"{k}: {v}\r\n".encode("latin-1"))
+        with mock.patch.object(server.BaseHTTPRequestHandler, "end_headers", lambda self_x: None):
+            h.end_headers()
+        self.assertFalse(h._keepalive)
+        self.assertTrue(h.close_connection)
+        self.assertTrue(any(line.lower() == b"connection: close\r\n" for line in h._headers_buffer))
+
+    def test_prompt_encoder_crowded_66k_bucket_short_match_and_thread_safety(self):
+        import concurrent.futures
+        enc = ST.PromptEncoder(self.tok, keep=128, max_bytes=256 << 20)
+        u = "<\uff5cUser\uff5c>"
+        a = "<\uff5cAssistant\uff5c>"
+        # 66K shared prefix + 25K unique per agent -> 91K falls between 65536 and 98304 milestones!
+        shared_66k = "<\uff5cSystem\uff5c>" + ("Shared policy line 0123456789abcdef.\n" * 1800)  # ~66.6K chars
+        self.assertGreater(len(shared_66k), 65536)
+        n_agents = 32
+        t1 = [
+            f"{shared_66k}{u}Worker {i:03d} unique body:\n" + (f"agent_{i:03d}_row_{j:04d}_payload_data\n" * 1 for j in range(1)).__class__.__name__[:0]
+            + "".join(f"agent_{i:03d}_row_{j:04d}_payload_data\n" for j in range(750))
+            + f"{a}<think>"
+            for i in range(n_agents)
+        ]
+        for p in t1:
+            enc.encode(p)
+        self.assertEqual(len(enc.entries), n_agents)
+        # Turn 2 of EVERY agent (including agents #5..#32 past cap=4!) must hit its own ~91K Turn 1!
+        for i, p in enumerate(t1):
+            p2 = f"{p}ok {i}\n{u}next {i}?{a}<think>"
+            ids2 = enc.encode(p2)
+            self.assertGreater(enc.last_reused, len(shared_66k) + 20000, f"agent {i} missed its own Turn-1 suffix")
+            self.assertEqual(ids2, self.tok.encode(p2, parse_special=True))
+
+        # Shorter 10K prompt sharing prefix with 91K entries must still hit via full milestone indexing
+        short_10k = shared_66k[:10000] + f"{u}short query{a}<think>"
+        ids_short = enc.encode(short_10k, store=False)
+        self.assertGreater(enc.last_reused, 8000, "shorter prompt must hit lower milestone of 91K entry")
+        self.assertEqual(ids_short, self.tok.encode(short_10k, parse_special=True))
+
+        # Multi-threaded concurrent encode + token_positions stress test (no dict mutation race)
+        u_id = self.tok.ids[u]
+        def _worker(idx: int):
+            for step in range(3):
+                prompt = f"{shared_66k[:4096]}{u}thr {idx} step {step}\n" + ("line\n" * 20) + f"{a}"
+                got = enc.encode(prompt)
+                pos = enc.token_positions(got, u_id)
+                return got == self.tok.encode(prompt, parse_special=True) and pos == [k for k, t in enumerate(got) if t == u_id]
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            results = list(ex.map(_worker, range(16)))
+        self.assertTrue(all(results))
+
+    def test_rest_orphan_sweep_and_close_rest_corpus(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            dead_rest = d / "strata-rest-99999999.bin"
+            live_rest = d / f"strata-rest-{os.getpid()}.bin"
+            dead_rest.write_bytes(b"12345678")
+            live_rest.write_bytes(b"87654321")
+            with mock.patch.object(dsv41_kind, "_pid_alive", side_effect=lambda pid: pid == os.getpid()):
+                swept = dsv41_kind.sweep_orphan_ids_bin(d)
+            self.assertEqual(swept, 1)
+            self.assertFalse(dead_rest.exists())
+            self.assertTrue(live_rest.exists())
+            self.svc._rest_cache["path"] = str(live_rest)
+            self.svc.close_rest_corpus()
+            self.assertFalse(live_rest.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

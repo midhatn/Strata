@@ -663,6 +663,8 @@ class PromptEncoder:
         # (text, plain spans, ids, mark ends, mark counts)
         self.entries: list[tuple[str, tuple, list[int], list[int], list[int]]] = []
         self._index: dict[tuple[int, int], list[int]] = {}
+        self._tail_sigs: list[tuple[int, str]] = []
+        self._entry_keys: dict[int, tuple[tuple[int, int], ...]] = {}
         self._token_pos: dict[int, dict[int, list[int]]] = {}
         self._tracked_ids: set[int] = set()
         self._tls = threading.local()
@@ -682,31 +684,42 @@ class PromptEncoder:
                 total += eb
             self.entries = kept
         idx_map: dict[tuple[int, int], list[int]] = {}
+        tail_sigs: list[tuple[int, str]] = []
         ms = self._MILESTONES
         win = self._ANCHOR_WIN
         live_ids: set[int] = set()
+        entry_keys = self._entry_keys
         for i, e in enumerate(self.entries):
-            live_ids.add(id(e[2]))
+            eid = id(e[2])
+            live_ids.add(eid)
             s = e[0]
             n = len(s)
-            if n < ms[0]:
-                continue
-            j = bisect.bisect_right(ms, n) - 1
-            lo_j = max(0, j - 2)
-            for k in range(j, lo_j - 1, -1):
-                m = ms[k]
-                key = (m, hash(s[m - win:m]))
+            c_last = e[3][-1] if e[3] else 0
+            tail_sigs.append((c_last, s[max(0, c_last - 32):c_last] if c_last > 0 else ""))
+            keys = entry_keys.get(eid)
+            if keys is None:
+                if n < ms[0]:
+                    keys = ()
+                else:
+                    j = bisect.bisect_right(ms, n) - 1
+                    keys = tuple((ms[k], hash(s[ms[k] - win:ms[k]])) for k in range(j, -1, -1))
+                entry_keys[eid] = keys
+            for key in keys:
                 bucket = idx_map.get(key)
                 if bucket is None:
                     idx_map[key] = [i]
                 else:
                     bucket.append(i)
         self._index = idx_map
+        self._tail_sigs = tail_sigs
+        if len(entry_keys) > len(live_ids):
+            for dead in [k for k in entry_keys if k not in live_ids]:
+                entry_keys.pop(dead, None)
         if self._token_pos:
             for dead in [k for k in self._token_pos if k not in live_ids]:
                 self._token_pos.pop(dead, None)
 
-    def _find_best(self, entries, text: str, plain: tuple, margin: int, index=None):
+    def _find_best(self, entries, text: str, plain: tuple, margin: int, index=None, tail_sigs=None):
         src, cut_k = None, -1
         n_text = len(text)
         if not entries:
@@ -725,6 +738,22 @@ class PromptEncoder:
                 bucket = index.get((m, hash(text[m - win:m])))
                 if not bucket:
                     continue
+                # For crowded shared-prefix buckets (e.g. 128 siblings sharing a 66K system prompt), do an O(1)
+                # 32-char tail-mark probe first so every agent's own prior turn is found with 100% recall.
+                if len(bucket) > 4 and tail_sigs is not None:
+                    for idx in bucket:
+                        if idx in checked or idx >= len(entries) or idx >= len(tail_sigs):
+                            continue
+                        c_last, sig = tail_sigs[idx]
+                        if c_last >= m and n_text >= c_last and sig and text[c_last - len(sig):c_last] == sig:
+                            checked.add(idx)
+                            e = entries[idx]
+                            same = plain_agree_until(e[1], plain, common_prefix_len(e[0], text))
+                            k = bisect.bisect_right(e[3], same - margin) - 1
+                            if k >= 0 and (src is None or e[3][k] > src[3][cut_k]):
+                                src, cut_k = e, k
+                                if e[3][k] >= good_enough:
+                                    return src, cut_k
                 cap = 8 if len(bucket) <= 8 else 4
                 seen_in_bucket = 0
                 for idx in bucket:
@@ -769,8 +798,9 @@ class PromptEncoder:
         with self.lock:
             entries = self.entries                      # replaced, never changed in place
             index = self._index
+            tail_sigs = self._tail_sigs
         margin = max(1, self.tok.max_special_len - 1)
-        src, cut_k = self._find_best(entries, text, plain, margin, index)
+        src, cut_k = self._find_best(entries, text, plain, margin, index, tail_sigs)
         # If a large prompt misses (or leaves a large uncached suffix), serialize the cold prefix encode so
         # concurrent requests sharing a large prefix encode it once instead of redundantly under the GIL.
         need_cold = len(text) > 8192 and (src is None or (len(text) - src[3][cut_k]) > 8192)
@@ -779,7 +809,8 @@ class PromptEncoder:
                 with self.lock:
                     entries = self.entries
                     index = self._index
-                src, cut_k = self._find_best(entries, text, plain, margin, index)
+                    tail_sigs = self._tail_sigs
+                src, cut_k = self._find_best(entries, text, plain, margin, index, tail_sigs)
                 if src is None or (len(text) - src[3][cut_k]) > 8192:
                     return self._encode_with(text, plain, store, src, cut_k)
         return self._encode_with(text, plain, store, src, cut_k)
@@ -804,7 +835,8 @@ class PromptEncoder:
         pos_map: dict[int, list[int]] = {}
         with self.lock:
             tracked = tuple(self._tracked_ids)
-            src_pos_map = self._token_pos.get(id(src[2])) if src is not None else None
+            raw_src_map = self._token_pos.get(id(src[2])) if src is not None else None
+            src_pos_map = dict(raw_src_map) if raw_src_map is not None else None
         if tracked:
             for tid in tracked:
                 if src_pos_map is not None and tid in src_pos_map:
@@ -816,7 +848,7 @@ class PromptEncoder:
                     pos_map[tid] = self._scan_token_positions(ids, tid)
 
         if not store:
-            self._tls.last_ret = (ids, len(ids), pos_map, None)
+            self._tls.last_ret = (ids, len(ids), dict(pos_map), None)
             return ids
         # Only replace `src` when the new prompt truly continues `src` (matches `src` up to at most a short trailing
         # open-turn tail), so concurrent sibling agents sharing a large system prompt (>50% of Turn 1) never evict each other.
@@ -836,10 +868,10 @@ class PromptEncoder:
         with self.lock:
             self.entries = [(text, plain, ids, ends, counts)] + [e for e in self.entries if e is not old][:self.keep - 1]
             if pos_map:
-                self._token_pos[id(ids)] = pos_map
+                self._token_pos[id(ids)] = dict(pos_map)
             self._rebuild_index_locked()
         ret = list(ids)
-        self._tls.last_ret = (ret, len(ret), pos_map, id(ids))
+        self._tls.last_ret = (ret, len(ret), dict(pos_map), id(ids))
         return ret
 
     def token_positions(self, ids: list[int], target_id: int) -> list[int]:
@@ -849,13 +881,13 @@ class PromptEncoder:
         target_id = int(target_id)
         last = getattr(self._tls, "last_ret", None)
         if last is not None and last[0] is ids and last[1] == len(ids):
-            pos_map = last[2]
+            tls_pos_map = last[2]
             entry_key = last[3]
-            cached = pos_map.get(target_id)
+            cached = tls_pos_map.get(target_id)
             if cached is not None:
                 return list(cached)
             found = self._scan_token_positions(ids, target_id)
-            pos_map[target_id] = found
+            tls_pos_map[target_id] = found
             with self.lock:
                 self._tracked_ids.add(target_id)
                 if entry_key is not None and any(id(e[2]) == entry_key for e in self.entries):

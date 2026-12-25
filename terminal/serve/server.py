@@ -8008,6 +8008,12 @@ class Service:
                     return n_toks
         return 0
 
+    def close_rest_corpus(self) -> None:
+        with self._rest_lock:
+            path = self._rest_cache.pop("path", None)
+            self._rest_cache.pop("fp", None)
+        dsv41_kind.unlink_quiet(path)
+
     def resolve_prefix(self, spec, messages, tools, kwargs, ids, has_images=False) -> dict:
         """R1: `"strata_prefix"` marks the start of the prompt as a shared read-only prefix: a long document that many
         short questions follow.  Three ways to say where it ends: `{"messages": K}` (the first K messages), `{"message":
@@ -9749,15 +9755,6 @@ def make_handler(svc: Service):
         def log_message(self, fmt, *args):
             pass
 
-        def parse_request(self):
-            ok = super().parse_request()
-            if ok and self.timeout:
-                try:
-                    self.connection.settimeout(self.timeout)
-                except OSError:
-                    pass
-            return ok
-
         def _wants_keepalive(self, code: int = 200) -> bool:
             if getattr(self, "_sse_writer", None) is not None or getattr(self, "_force_close", False):
                 return False
@@ -9808,6 +9805,7 @@ def make_handler(svc: Service):
 
         def send_response(self, code, message=None):
             self.answer_started = True                 # a malformed-request answer can only replace one not yet begun
+            self._resp_code = code
             if getattr(self, "_sse_writer", None) is None and self.protocol_version != "HTTP/1.1" and self._wants_keepalive(code):
                 self._keepalive = True
                 self.protocol_version = "HTTP/1.1"
@@ -9919,6 +9917,11 @@ def make_handler(svc: Service):
             proxies that pass their own name on keep working."""
             if not super().parse_request():
                 return False
+            if self.timeout:
+                try:
+                    self.connection.settimeout(self.timeout)
+                except OSError:
+                    pass
             host = self.headers.get("Host")
             if getattr(self, "_is_unix", False) and (not host or host.lower() in ("localhost", "127.0.0.1", "unix")):
                 return True
@@ -9959,15 +9962,25 @@ def make_handler(svc: Service):
             return False
 
         def end_headers(self):
-            has_conn = any(h.lower().startswith(b"connection:") for h in getattr(self, "_headers_buffer", ()))
-            if getattr(self, "_keepalive", False) and getattr(self, "_sse_writer", None) is None and not self.close_connection:
+            buf = getattr(self, "_headers_buffer", ())
+            has_conn = any(h.lower().startswith(b"connection:") for h in buf)
+            has_framing = (
+                getattr(self, "_resp_code", 200) in (204, 304)
+                or getattr(self, "command", None) == "HEAD"
+                or any(h.lower().startswith((b"content-length:", b"transfer-encoding:")) for h in buf)
+            )
+            if (getattr(self, "_keepalive", False) and getattr(self, "_sse_writer", None) is None
+                    and not self.close_connection and has_framing):
                 if not has_conn:
                     self.send_header("Connection", "keep-alive")
                     self.send_header("Keep-Alive", f"timeout={int(self.KEEPALIVE_TIMEOUT_S)}, max=1000")
-            elif not has_conn:
-                # HTTP/1.0 or SSE without keep-alive: close after this response and advertise it explicitly so pooled
-                # clients (.NET SocketsHttpHandler) never reuse a closing socket.
-                self.send_header("Connection", "close")
+            else:
+                self._keepalive = False
+                self.close_connection = True
+                if not has_conn:
+                    # HTTP/1.0, SSE, or unframed response: close after this response and advertise it explicitly so
+                    # pooled clients (.NET SocketsHttpHandler) never reuse a closing socket or stall on framing.
+                    self.send_header("Connection", "close")
             super().end_headers()
 
         def _watch_client(self, cancel: threading.Event) -> None:
@@ -11845,7 +11858,9 @@ def serve_uds(svc: Service, uds_path: str | os.PathLike):
     """Start an optional local POSIX Unix Domain Socket HTTP listener (`--uds`) for zero-TCP-stack local IPC."""
     if UnixServer is None:
         raise RuntimeError("Unix domain sockets are not supported on this platform")
-    svc.host_names = host_names_for("127.0.0.1", svc.allowed_hosts, svc.trusted_origins)
+    uds_hosts = host_names_for("127.0.0.1", svc.allowed_hosts, svc.trusted_origins)
+    existing = getattr(svc, "host_names", None)
+    svc.host_names = (set(existing) | set(uds_hosts)) if existing else uds_hosts
     svc.start_telemetry()
     uds = UnixServer(str(uds_path), make_handler(svc))
     uds.svc = svc
@@ -13147,6 +13162,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             svc.begin_drain()
         closers = [httpd.shutdown, uds_httpd.shutdown if uds_httpd is not None else None,
                    uds_httpd.server_close if uds_httpd is not None else None,
+                   svc.close_rest_corpus,
                    getattr(engine, "close", None), vision.shutdown if vision else None,
                    hub.close if hub is not None else None]
         try:
