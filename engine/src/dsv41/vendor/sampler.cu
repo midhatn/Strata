@@ -255,7 +255,7 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
     //                 in the fallback, the byte histogram and the k candidates
     //   [2048, 3072)  the block scan
     constexpr int kBins = 2048, kCap = 1024;   // the coarse histogram: the ordered score's top 11 bits
-    __shared__ unsigned int pool[kBins + 1024];
+    __shared__ __align__(8) unsigned int pool[kBins + 1024];
     unsigned int* coarse = pool;
     unsigned int* ccand_u = pool;
     int* ccand_i = (int*) pool + kCap;
@@ -457,7 +457,8 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
         }
         if (threadIdx.x == 0) out[t] = pick;
     } else {
-        double w[KMAX];   // the kept list's probabilities, as the plain draw computes them
+        // pool[] (12 KiB) is dead after the L409 __syncthreads() in tid==0; reuse it for 0 B stack (0-ULP).
+        double* w = reinterpret_cast<double*>(pool);
         for (int i = 0; i < n_keep; ++i) w[i] = exp((double) scaled(i) - (double) smx) / sum;
         // the plain draw over w with a given uniform (MODE 0's loop)
         auto draw = [&](float u) -> int {
@@ -494,7 +495,8 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
                 pick = d;                                                        // kept: probability min(1, p(d)/q(d))
             } else {
                 // rejected: a draw from max(0, p - q), renormalised - over p's kept list (p is 0 outside it)
-                double r[KMAX], z = 0.0;
+                double* r = w + KMAX;
+                double z = 0.0;
                 for (int i = 0; i < n_keep; ++i) {
                     const double x = w[i] - qof(sel_ids[i]);
                     r[i] = x > 0.0 ? x : 0.0;
