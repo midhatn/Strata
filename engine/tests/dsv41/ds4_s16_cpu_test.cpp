@@ -5,6 +5,7 @@
 #include "ds4_cpu_s16.cuh"
 #include "ds4_ar_s16.cuh"
 #include "ds4_engram_io.hpp"
+#include "ds4_kv_host_pool.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -538,6 +539,132 @@ void test_engram_huge1g_and_bind_numa() {
 #endif
 }
 
+void test_s18_asymmetric_numa_and_prefault() {
+    constexpr uint64_t kGiB = 1ULL << 30;
+    constexpr size_t k2M = 2ULL << 20;
+
+    // 1. Water-fill asymmetric NUMA equalization: 157 GiB Node 0 / 189 GiB Node 1 (92 GiB Engram weight range)
+    {
+        std::vector<os::NumaNodeMem> nodes = {
+            {0, 157 * kGiB, 157 * kGiB, 157 * kGiB, 78},
+            {1, 189 * kGiB, 189 * kGiB, 189 * kGiB, 112},
+        };
+        const auto plan = os::plan_asymmetric_numa(nodes, (size_t) (92 * kGiB), k2M, false);
+        CHECK(plan.size() == 2, "2-node asymmetric water-fill produces 2 slices");
+        if (plan.size() == 2) {
+            CHECK(plan[0].off == 0 && plan[0].len == (size_t) (32 * kGiB) && plan[0].mode == 2 &&
+                      plan[0].mask[0] == (1ul << 1),
+                  "slice 0 binds excess 32 GiB to Node 1");
+            CHECK(plan[1].off == (size_t) (32 * kGiB) && plan[1].len == (size_t) (60 * kGiB) && plan[1].mode == 3 &&
+                      plan[1].mask[0] == ((1ul << 0) | (1ul << 1)),
+                  "slice 1 interleaves remaining 60 GiB 50/50 across Nodes 0 & 1");
+        }
+        // Asymmetric 1 GiB HugeTLB pools (78 on N0, 112 on N1 -> 34 GiB N1 bind + 58 GiB interleave)
+        const auto hplan = os::plan_asymmetric_numa(nodes, (size_t) (92 * kGiB), (size_t) kGiB, true);
+        CHECK(hplan.size() == 2, "asymmetric 1G hugepage plan produces 2 slices");
+        if (hplan.size() == 2) {
+            CHECK(hplan[0].len == (size_t) (34 * kGiB) && hplan[0].mode == 2 && hplan[0].mask[0] == (1ul << 1),
+                  "1G slice 0 binds 34 GiB excess to Node 1");
+            CHECK(hplan[1].len == (size_t) (58 * kGiB) && hplan[1].mode == 3 &&
+                      hplan[1].mask[0] == ((1ul << 0) | (1ul << 1)),
+                  "1G slice 1 interleaves 58 GiB across Nodes 0 & 1");
+        }
+    }
+
+    // 2. Symmetric 2-node within 5% -> single MPOL_INTERLEAVE slice
+    {
+        std::vector<os::NumaNodeMem> sym = {
+            {0, 192 * kGiB, 180 * kGiB, 180 * kGiB, 95},
+            {1, 192 * kGiB, 184 * kGiB, 184 * kGiB, 95},
+        };
+        const auto plan = os::plan_asymmetric_numa(sym, (size_t) (92 * kGiB), k2M, false);
+        CHECK(plan.size() == 1 && plan[0].mode == 3 && plan[0].len == (size_t) (92 * kGiB),
+              "symmetric nodes use single MPOL_INTERLEAVE slice");
+    }
+
+    // 3. 3-node asymmetric water-fill (N2=200, N1=160, N0=120; map=150 -> 40 on N2, 80 on {N2,N1}, 30 on {N2,N1,N0})
+    {
+        std::vector<os::NumaNodeMem> n3 = {
+            {0, 120 * kGiB, 120 * kGiB, 120 * kGiB, 0},
+            {1, 160 * kGiB, 160 * kGiB, 160 * kGiB, 0},
+            {2, 200 * kGiB, 200 * kGiB, 200 * kGiB, 0},
+        };
+        const auto plan = os::plan_asymmetric_numa(n3, (size_t) (150 * kGiB), k2M, false);
+        CHECK(plan.size() == 3, "3-node asymmetric water-fill produces 3 slices");
+        if (plan.size() == 3) {
+            CHECK(plan[0].len == (size_t) (40 * kGiB) && plan[0].mode == 2 && plan[0].mask[0] == (1ul << 2),
+                  "3-node slice 0 binds 40 GiB to N2");
+            CHECK(plan[1].len == (size_t) (80 * kGiB) && plan[1].mode == 3 &&
+                      plan[1].mask[0] == ((1ul << 1) | (1ul << 2)),
+                  "3-node slice 1 interleaves 80 GiB across {N1,N2}");
+            CHECK(plan[2].len == (size_t) (30 * kGiB) && plan[2].mode == 3 &&
+                      plan[2].mask[0] == ((1ul << 0) | (1ul << 1) | (1ul << 2)),
+                  "3-node slice 2 interleaves 30 GiB across {N0,N1,N2}");
+        }
+    }
+
+    // 4. PinnedHugeBuf NUMA slab policy: protects low-headroom Node 0 automatically!
+    {
+        std::vector<kv_host_detail::NodeAvail> low_n0 = {
+            {0, 10 * kGiB},   // below 16 GiB safety floor!
+            {1, 80 * kGiB},
+        };
+        unsigned long mask[4] = {};
+        const int m_large = kv_host_detail::choose_slab_numa_policy(low_n0, 128ULL << 20, -2, 16 * kGiB, mask);
+        CHECK(m_large == 2 && mask[0] == (1ul << 1), "large KV slab excludes Node 0 when below 16 GiB floor");
+
+        // GPU-local spill requested on Node 0 when Node 0 is low -> spills safely to Node 1!
+        const int m_spill = kv_host_detail::choose_slab_numa_policy(low_n0, 32ULL << 20, 0, 16 * kGiB, mask);
+        CHECK(m_spill == 2 && mask[0] == (1ul << 1), "Node-0 spill redirects to Node 1 when Node 0 low");
+
+        std::vector<kv_host_detail::NodeAvail> both_ok = {
+            {0, 60 * kGiB},
+            {1, 90 * kGiB},
+        };
+        const int m_inter = kv_host_detail::choose_slab_numa_policy(both_ok, 128ULL << 20, -2, 16 * kGiB, mask);
+        CHECK(m_inter == 3 && mask[0] == ((1ul << 0) | (1ul << 1)), "large KV slab interleaves when both >= floor");
+        const int m_small = kv_host_detail::choose_slab_numa_policy(both_ok, 16ULL << 20, -2, 16 * kGiB, mask);
+        CHECK(m_small == 2 && mask[0] == (1ul << 1), "small KV slab prefers higher-avail Node 1");
+        const int m_local = kv_host_detail::choose_slab_numa_policy(both_ok, 32ULL << 20, 0, 16 * kGiB, mask);
+        CHECK(m_local == 2 && mask[0] == (1ul << 0), "GPU-local spill stays on Node 0 when Node 0 has headroom");
+    }
+
+    // 5. Parallel prefault-before-pin live test on 64 MiB PinnedHugeBuf & os::thp_alloc (CPU-only, mock pin_fn)
+    {
+        PinnedHugeBuf hb;
+        bool pin_called = false;
+        size_t pinned_sz = 0;
+        const bool ok = hb.allocate(64ULL << 20, [&](void* p, size_t n) {
+            pin_called = (p != nullptr);
+            pinned_sz = n;
+            return true;
+        });
+        CHECK(ok && pin_called && pinned_sz == (64ULL << 20) && hb.pinned, "64 MiB PinnedHugeBuf parallel prefault+pin");
+        hb.release([](void*) {});
+        CHECK(hb.ptr == nullptr && !hb.pinned, "PinnedHugeBuf clean release");
+
+        // Verify os::prefault_parallel on both write-touch and read-only buffers
+        std::vector<uint8_t> ro(36ULL << 20, 0x3c);
+        os::prefault_parallel(ro.data(), ro.size(), 4096, false, 4);
+        CHECK(ro[0] == 0x3c && ro.back() == 0x3c, "prefault_parallel read-only preserves contents");
+
+        // Live host NUMA query sanity (non-empty on Linux)
+        const auto live_nodes = os::numa_node_mem();
+#if defined(__linux__)
+        CHECK(!live_nodes.empty() && live_nodes[0].total_bytes > 0, "live Linux numa_node_mem discovery");
+        std::printf("  Live NUMA nodes discovered: %zu", live_nodes.size());
+        for (const auto& nd : live_nodes) {
+            std::printf(" [N%d: tot=%.1fGiB avail=%.1fGiB 1G_free=%llu]", nd.node,
+                        (double) nd.total_bytes / (double) kGiB, (double) nd.avail_bytes / (double) kGiB,
+                        (unsigned long long) nd.free_huge1g);
+        }
+        std::printf("\n");
+#else
+        (void) live_nodes;
+#endif
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -545,6 +672,7 @@ int main() {
     test_numa_scheduler_concurrency_and_rollback();
     test_cpu_ops_bit_exact();
     test_engram_huge1g_and_bind_numa();
+    test_s18_asymmetric_numa_and_prefault();
     test_host_shm_switch(2, false, false);
     test_host_shm_switch(2, false, true);
     test_host_shm_switch(4, false, false);

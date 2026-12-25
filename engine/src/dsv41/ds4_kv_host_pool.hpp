@@ -11,6 +11,7 @@
 #include <functional>
 #include <limits>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -21,6 +22,9 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -204,8 +208,166 @@ inline bool kv_host_thp_safe() {
 #endif
 }
 
-// 2 MiB-aligned anonymous host buffer with optional THP MADV_HUGEPAGE + pre-touch before GPU pinning,
-// ensuring 2 MiB GPU sysmem leaf PTEs (avoiding 4 KiB PTE TLB thrashing over PCIe DMA).
+// NUMA-balanced placement & parallel prefault helpers for PinnedHugeBuf (zero extra header deps).
+namespace kv_host_detail {
+
+struct NodeAvail {
+    int node = 0;
+    uint64_t avail_bytes = 0;
+};
+
+inline bool kv_host_numa_enabled() {
+    const char* e = std::getenv("DS4_KV_HOST_NUMA");
+    return e == nullptr || std::atoi(e) != 0;
+}
+
+inline uint64_t kv_host_node_floor_bytes() {
+    const char* e = std::getenv("DS4_KV_HOST_NODE_FLOOR_GB");
+    if (e == nullptr || *e == '\0') return 16ULL << 30;
+    const double gb = std::atof(e);
+    return gb <= 0.0 ? 0ULL : (uint64_t) (gb * 1073741824.0);
+}
+
+inline std::vector<NodeAvail> query_numa_avail() {
+    std::vector<NodeAvail> out;
+#if defined(__linux__)
+    std::vector<int> ids;
+    if (std::FILE* nf = std::fopen("/sys/devices/system/node/online", "r")) {
+        char buf[256] = {};
+        if (std::fgets(buf, (int) sizeof(buf), nf) != nullptr) {
+            const char* p = buf;
+            while (*p != '\0') {
+                while (*p == ' ' || *p == ',' || *p == '\n' || *p == '\r') ++p;
+                if (*p < '0' || *p > '9') break;
+                char* end1 = nullptr;
+                unsigned long a = std::strtoul(p, &end1, 10);
+                unsigned long b = a;
+                p = end1;
+                if (*p == '-') {
+                    ++p;
+                    char* end2 = nullptr;
+                    b = std::strtoul(p, &end2, 10);
+                    p = end2;
+                }
+                for (unsigned long nd = a; nd <= b && nd < 256ul; ++nd) ids.push_back((int) nd);
+            }
+        }
+        std::fclose(nf);
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    for (int nd : ids) {
+        char path[160] = {};
+        std::snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/meminfo", nd);
+        uint64_t total = 0, free_b = 0, file_b = 0, srecl = 0, shmem_b = 0, unev_b = 0;
+        if (std::FILE* f = std::fopen(path, "r")) {
+            char line[256] = {};
+            while (std::fgets(line, (int) sizeof(line), f)) {
+                unsigned long long kb = 0;
+                const char* colon = std::strchr(line, ':');
+                if (colon == nullptr) continue;
+                if (std::strstr(line, " MemTotal:") && std::sscanf(colon + 1, "%llu", &kb) == 1) total = (uint64_t) kb << 10;
+                else if (std::strstr(line, " MemFree:") && std::sscanf(colon + 1, "%llu", &kb) == 1) free_b = (uint64_t) kb << 10;
+                else if (std::strstr(line, " FilePages:") && std::sscanf(colon + 1, "%llu", &kb) == 1) file_b = (uint64_t) kb << 10;
+                else if (std::strstr(line, " SReclaimable:") && std::sscanf(colon + 1, "%llu", &kb) == 1) srecl = (uint64_t) kb << 10;
+                else if (std::strstr(line, " Shmem:") && std::sscanf(colon + 1, "%llu", &kb) == 1) shmem_b = (uint64_t) kb << 10;
+                else if (std::strstr(line, " Unevictable:") && std::sscanf(colon + 1, "%llu", &kb) == 1) unev_b = (uint64_t) kb << 10;
+            }
+            std::fclose(f);
+        }
+        const uint64_t non_recl = shmem_b + unev_b;
+        const uint64_t recl_file = file_b > non_recl ? (file_b - non_recl) : 0ull;
+        const uint64_t est = free_b + recl_file + srecl;
+        out.push_back({nd, total > 0 ? std::min(total, est) : est});
+    }
+#endif
+    return out;
+}
+
+/// Pure NUMA selection policy for a PinnedHugeBuf slab (testable without syscalls).
+/// Returns mode (0=none, 2=MPOL_BIND, 3=MPOL_INTERLEAVE) and fills `mask[4]`.
+inline int choose_slab_numa_policy(const std::vector<NodeAvail>& nodes, size_t cap, int target_numa,
+                                   uint64_t floor_bytes, unsigned long mask[4]) {
+    mask[0] = mask[1] = mask[2] = mask[3] = 0;
+    if (nodes.size() <= 1 || target_numa == -1) return 0;
+
+    auto best_node = [&]() -> int {
+        int best = nodes[0].node;
+        uint64_t best_a = nodes[0].avail_bytes;
+        for (const NodeAvail& na : nodes) {
+            if (na.avail_bytes > best_a) { best_a = na.avail_bytes; best = na.node; }
+        }
+        return best;
+    };
+
+    if (target_numa >= 0 && target_numa < 256) {
+        int pick = -1;
+        for (const NodeAvail& na : nodes) {
+            if (na.node == target_numa && na.avail_bytes >= floor_bytes + (uint64_t) cap) {
+                pick = target_numa;
+                break;
+            }
+        }
+        if (pick < 0) pick = best_node();
+        if (pick >= 0 && pick < 256) {
+            mask[pick / 64] = 1ul << (pick % 64);
+            return 2;   // MPOL_BIND
+        }
+        return 0;
+    }
+
+    // target_numa == -2 (balanced auto):
+    // - Slabs >= 64 MiB: MPOL_INTERLEAVE across all nodes above `floor_bytes` (auto-protects smaller Node 0!).
+    // - Slabs <  64 MiB: MPOL_BIND to the node with highest live avail RAM (naturally drains excess on larger socket).
+    if (cap >= (64ULL << 20)) {
+        int n_qual = 0;
+        for (const NodeAvail& na : nodes) {
+            if (na.node >= 0 && na.node < 256 && na.avail_bytes >= floor_bytes) {
+                mask[na.node / 64] |= 1ul << (na.node % 64);
+                ++n_qual;
+            }
+        }
+        if (n_qual >= 2) return 3;   // MPOL_INTERLEAVE
+        if (n_qual == 1) return 2;   // MPOL_BIND (only one node has headroom above floor!)
+    }
+    const int pick = best_node();
+    if (pick >= 0 && pick < 256) {
+        mask[pick / 64] = 1ul << (pick % 64);
+        return 2;   // MPOL_BIND
+    }
+    return 0;
+}
+
+inline void prefault_huge_parallel(uint8_t* ptr, size_t cap, size_t step) {
+    if (ptr == nullptr || cap == 0 || step == 0) return;
+    constexpr size_t kMinPar = 32ULL << 20;
+    constexpr size_t kPerThr = 16ULL << 20;
+    const int nth = cap >= kMinPar ? std::max(1, std::min(8, (int) (cap / kPerThr))) : 1;
+    auto touch = [ptr, step](size_t s0, size_t s1) {
+        volatile uint8_t* p = ptr;
+        for (size_t off = s0; off < s1; off += step) p[off] = 0;
+    };
+    if (nth <= 1) {
+        touch(0, cap);
+        return;
+    }
+    const size_t n_pages = (cap + step - 1u) / step;
+    const size_t per = (n_pages + (size_t) nth - 1u) / (size_t) nth;
+    std::vector<std::thread> th;
+    th.reserve((size_t) (nth - 1));
+    for (int t = 1; t < nth; ++t) {
+        const size_t s0 = std::min(cap, (size_t) t * per * step);
+        const size_t s1 = std::min(cap, (size_t) (t + 1) * per * step);
+        if (s0 < s1) th.emplace_back(touch, s0, s1);
+    }
+    touch(0, std::min(cap, per * step));
+    for (auto& w : th) w.join();
+}
+
+}  // namespace kv_host_detail
+
+// 2 MiB-aligned anonymous host buffer with asymmetric-NUMA balancing, optional THP MADV_HUGEPAGE, and parallel
+// pre-touch BEFORE GPU pinning (ensuring 2 MiB GPU sysmem leaf PTEs and 3x-4x faster large-slab allocation).
 struct PinnedHugeBuf {
     static constexpr size_t kHuge = 2ULL << 20;
 
@@ -213,16 +375,18 @@ struct PinnedHugeBuf {
     size_t cap = 0;        // 2 MiB-rounded backing capacity
     bool pinned = false;
     bool huge_advised = false;
+    int numa_policy_mode = 0;   // 0=default, 2=MPOL_BIND, 3=MPOL_INTERLEAVE
 
     PinnedHugeBuf() = default;
     PinnedHugeBuf(const PinnedHugeBuf&) = delete;
     PinnedHugeBuf& operator=(const PinnedHugeBuf&) = delete;
     PinnedHugeBuf(PinnedHugeBuf&& o) noexcept
-        : ptr(o.ptr), cap(o.cap), pinned(o.pinned), huge_advised(o.huge_advised) {
+        : ptr(o.ptr), cap(o.cap), pinned(o.pinned), huge_advised(o.huge_advised), numa_policy_mode(o.numa_policy_mode) {
         o.ptr = nullptr;
         o.cap = 0;
         o.pinned = false;
         o.huge_advised = false;
+        o.numa_policy_mode = 0;
     }
     PinnedHugeBuf& operator=(PinnedHugeBuf&& o) noexcept {
         if (this != &o) {
@@ -230,10 +394,12 @@ struct PinnedHugeBuf {
             cap = o.cap;
             pinned = o.pinned;
             huge_advised = o.huge_advised;
+            numa_policy_mode = o.numa_policy_mode;
             o.ptr = nullptr;
             o.cap = 0;
             o.pinned = false;
             o.huge_advised = false;
+            o.numa_policy_mode = 0;
         }
         return *this;
     }
@@ -243,16 +409,19 @@ struct PinnedHugeBuf {
         return n == 0 ? kHuge : ((n + kHuge - 1u) & ~(kHuge - 1u));
     }
 
-    bool allocate(size_t min_bytes, const std::function<bool(void*, size_t)>& pin_fn) {
+    // target_numa: -2 = smart balanced auto (default), -1 = OS default (MPOL_LOCAL), >=0 = preferred NUMA node w/ headroom guard.
+    bool allocate(size_t min_bytes, const std::function<bool(void*, size_t)>& pin_fn, int target_numa = -2) {
         if (ptr != nullptr) return false;
         const size_t sz = round_huge(min_bytes);
         if (sz == 0u || sz > std::numeric_limits<size_t>::max() - kHuge) return false;
 #if defined(_WIN32)
+        (void) target_numa;
         void* p = VirtualAlloc(nullptr, sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if (!p) return false;
         ptr = (uint8_t*) p;
         cap = sz;
         huge_advised = false;
+        numa_policy_mode = 0;
 #else
         // Over-map by +2 MiB and trim leading/trailing unaligned edges so VA is strictly 2 MiB-aligned.
         const size_t over = sz + kHuge;
@@ -266,13 +435,27 @@ struct PinnedHugeBuf {
         if (tail > 0) (void) ::munmap((void*) (aligned + sz), tail);
         ptr = (uint8_t*) aligned;
         cap = sz;
+        numa_policy_mode = 0;
+#if defined(__linux__) && defined(SYS_mbind)
+        if (target_numa != -1 && kv_host_detail::kv_host_numa_enabled()) {
+            const auto nodes = kv_host_detail::query_numa_avail();
+            unsigned long mask[4] = {0, 0, 0, 0};
+            const int mode = kv_host_detail::choose_slab_numa_policy(
+                nodes, cap, target_numa, kv_host_detail::kv_host_node_floor_bytes(), mask);
+            if (mode == 2 || mode == 3) {
+                if (::syscall(SYS_mbind, ptr, cap, mode, mask, 256ul, 0ul) == 0) numa_policy_mode = mode;
+            }
+        }
+#else
+        (void) target_numa;
+#endif
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
         if (kv_host_thp_safe()) {
             if (::madvise(ptr, cap, MADV_HUGEPAGE) == 0) huge_advised = true;
         }
 #endif
-        // Fault every 2 MiB page BEFORE pinning so the OS backs them with contiguous 2 MiB THP pages.
-        for (size_t off = 0; off < cap; off += kHuge) ptr[off] = 0;
+        // Parallel-fault every 2 MiB page BEFORE pinning so the OS backs them with contiguous 2 MiB THP pages.
+        kv_host_detail::prefault_huge_parallel(ptr, cap, kHuge);
 #endif
         pinned = (pin_fn && pin_fn(ptr, cap));
         return true;
@@ -290,6 +473,7 @@ struct PinnedHugeBuf {
         cap = 0;
         pinned = false;
         huge_advised = false;
+        numa_policy_mode = 0;
     }
 };
 

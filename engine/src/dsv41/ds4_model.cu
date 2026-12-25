@@ -2455,24 +2455,40 @@ struct Model::Impl {
 #if !defined(STRATA_METAL)
         if (!tail_pin_on()) return;
         if (tail_bak_pinned.size() < devs.size()) tail_bak_pinned.assign(devs.size(), 0);
-        int newly_pinned = 0;
-        size_t pinned_bytes = 0;
+        std::vector<size_t> todo;
+        todo.reserve(devs.size());
         for (size_t di = 0; di < devs.size(); ++di) {
+            const Dev& d = devs[di];
+            if (d.tail_bak != nullptr && d.tail_bak_cap > 0 && tail_bak_pinned[di] == 0) todo.push_back(di);
+        }
+        if (todo.empty()) return;
+        std::atomic<int> newly_pinned{0};
+        std::atomic<size_t> pinned_bytes{0};
+        auto pin_one = [&](size_t di) {
             Dev& d = devs[di];
-            if (d.tail_bak == nullptr || d.tail_bak_cap == 0 || tail_bak_pinned[di] != 0) continue;
+            cudaSetDevice(d.id);
             const size_t pin_len = d.tail_bak_alloc > 0 ? d.tail_bak_alloc : d.tail_bak_cap;
             if (cudaHostRegister(d.tail_bak, pin_len, cudaHostRegisterPortable) == cudaSuccess) {
                 tail_bak_pinned[di] = 1;
-                ++newly_pinned;
-                pinned_bytes += pin_len;
+                newly_pinned.fetch_add(1, std::memory_order_relaxed);
+                pinned_bytes.fetch_add(pin_len, std::memory_order_relaxed);
             } else {
-                cudaGetLastError();
+                (void) cudaGetLastError();
                 tail_bak_pinned[di] = -1;   // OS limit reached: keep clean unpinned fallback
             }
+        };
+        if (todo.size() == 1) {
+            pin_one(todo[0]);
+        } else {
+            std::vector<std::thread> ths;
+            ths.reserve(todo.size());
+            for (size_t di : todo) ths.emplace_back(pin_one, di);
+            for (auto& th : ths) th.join();
         }
-        if (newly_pinned > 0 && o.verbose) {
+        const int np = newly_pinned.load(std::memory_order_relaxed);
+        if (np > 0 && o.verbose) {
             std::fprintf(stderr, "ds4: lent tail RAM backup pinned (DS4_TAIL_PIN=1): %.2f GB across %d GPUs (direct PCIe DMA)\n",
-                         (double) pinned_bytes / 1e9, newly_pinned);
+                         (double) pinned_bytes.load(std::memory_order_relaxed) / 1e9, np);
         }
 #endif
     }
@@ -2651,11 +2667,13 @@ struct Model::Impl {
             auto alloc_thp = [&](float*& p, os::ThpBuf& tb, size_t count, bool mapped = false) -> bool {
                 const size_t bytes = count * sizeof(float) + 64;
                 if (bytes >= ((size_t) 2 << 20)) {
-                    os::ThpBuf cand = os::thp_alloc(bytes);
-                    if (cand.ptr != nullptr) {
 #if !defined(STRATA_USE_HIP)
-                        (void) strata::ds4::bind_host_numa(cand.ptr, cand.pin_bytes, cp.numa_node, true);
+                    const int thp_numa = cp.numa_node;
+#else
+                    const int thp_numa = -1;
 #endif
+                    os::ThpBuf cand = os::thp_alloc(bytes, false, thp_numa);
+                    if (cand.ptr != nullptr) {
                         const unsigned rflags = mapped ? (cudaHostRegisterPortable | cudaHostRegisterMapped) : cudaHostRegisterPortable;
                         if (cudaHostRegister(cand.ptr, cand.pin_bytes, rflags) == cudaSuccess ||
                             (mapped && ((void) cudaGetLastError(), cudaHostRegister(cand.ptr, cand.pin_bytes, cudaHostRegisterPortable) == cudaSuccess))) {
@@ -7126,17 +7144,56 @@ struct Model::Impl {
             const char* tf = std::getenv("DS4_TEST_PIN_FAIL");
             const long fail_at = tf != nullptr ? std::atol(tf) : -1;
             size_t n_pin = 0;
-            for (; n_pin < host_maps.size(); ++n_pin)
-                if ((long) n_pin == fail_at || cudaHostRegister(host_maps[n_pin].first, host_maps[n_pin].second,
-                                                                cudaHostRegisterPortable) != cudaSuccess)
-                    break;
-            host_pinned = n_pin == host_maps.size();
+            std::vector<uint8_t> hm_pinned(host_maps.size(), 0);
+            if (fail_at >= 0 || host_maps.size() <= 1) {
+                if (fail_at < 0 && !host_maps.empty())
+                    os::prefault_parallel(host_maps[0].first, host_maps[0].second, 4096u, false, 16);
+                for (; n_pin < host_maps.size(); ++n_pin) {
+                    if ((long) n_pin == fail_at || cudaHostRegister(host_maps[n_pin].first, host_maps[n_pin].second,
+                                                                    cudaHostRegisterPortable) != cudaSuccess)
+                        break;
+                    hm_pinned[n_pin] = 1;
+                }
+                host_pinned = n_pin == host_maps.size();
+            } else {
+                for (const auto& m : host_maps) os::prefault_parallel(m.first, m.second, 4096u, false, 16);
+                std::atomic<size_t> next_idx{0};
+                std::atomic<size_t> first_fail{host_maps.size()};
+                std::atomic<bool> failed{false};
+                const size_t nt = std::min<size_t>(8, host_maps.size());
+                std::vector<std::thread> ths;
+                ths.reserve(nt);
+                for (size_t t = 0; t < nt; ++t) {
+                    ths.emplace_back([&] {
+                        if (!devs.empty()) cudaSetDevice(devs[0].id);
+                        while (!failed.load(std::memory_order_relaxed)) {
+                            const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                            if (i >= host_maps.size()) break;
+                            if (cudaHostRegister(host_maps[i].first, host_maps[i].second,
+                                                 cudaHostRegisterPortable) == cudaSuccess) {
+                                hm_pinned[i] = 1;
+                            } else {
+                                (void) cudaGetLastError();
+                                failed.store(true, std::memory_order_relaxed);
+                                size_t prev = first_fail.load(std::memory_order_relaxed);
+                                while (i < prev && !first_fail.compare_exchange_weak(prev, i, std::memory_order_relaxed)) {}
+                                break;
+                            }
+                        }
+                    });
+                }
+                for (auto& th : ths) th.join();
+                host_pinned = !failed.load(std::memory_order_relaxed);
+                n_pin = first_fail.load(std::memory_order_relaxed);
+            }
             if (!host_pinned) {
-                cudaGetLastError();
+                if (!devs.empty()) cudaSetDevice(devs[0].id);
+                (void) cudaGetLastError();
                 double gb = 0;
                 for (const auto& m : host_maps) gb += (double) m.second / 1e9;
-                for (size_t i = 0; i < n_pin; ++i) cudaHostUnregister(host_maps[i].first);
-                cudaGetLastError();
+                for (size_t i = 0; i < host_maps.size(); ++i)
+                    if (hm_pinned[i]) (void) cudaHostUnregister(host_maps[i].first);
+                (void) cudaGetLastError();
                 std::fprintf(stderr,
                              "ds4: WARNING: pinning the CPU lane's experts in RAM failed at part %zu of %zu (%.1f GB in "
                              "all: the OS locks no more) - they stay in RAM unpinned: the answers are the same, prompts "
@@ -10236,6 +10293,7 @@ struct Model::Impl {
 #endif
                     const size_t alloc_cap = strata::ds4::vram_s16::align_up_2m(cap);
                     uint8_t* p = nullptr;
+                    bool tail_thp = false;
 #if defined(__linux__)
                     {
                         // Over-allocate by 2 MiB and trim to exact 2 MiB VA alignment for THP + DMA friendliness.
@@ -10251,7 +10309,8 @@ struct Model::Impl {
                             if (post > 0) (void) ::munmap((void*) (al + alloc_cap), post);
                             p = (uint8_t*) al;
 #if defined(MADV_HUGEPAGE)
-                            if (os::thp_madvise_allowed()) ::madvise(p, alloc_cap, MADV_HUGEPAGE);
+                            if (os::thp_madvise_allowed())
+                                tail_thp = (::madvise(p, alloc_cap, MADV_HUGEPAGE) == 0);
 #endif
                             if (tail_numa >= 0 && std::max(2, NH) > 1) {
                                 unsigned long mask[4] = {0, 0, 0, 0};
@@ -10264,15 +10323,10 @@ struct Model::Impl {
                     if (p == nullptr)
                         p = static_cast<uint8_t*>(os::anon_alloc(alloc_cap, tail_numa, tail_numa >= 0 ? std::max(2, NH) : 1));
                     if (p != nullptr) {
-                        const int nt = 8;
-                        std::vector<std::thread> tf;
-                        for (int ti = 0; ti < nt; ++ti)
-                            tf.emplace_back([&, ti] {
-                                const size_t s0 = (size_t) ti * (alloc_cap / (size_t) nt);
-                                const size_t s1 = (ti + 1 == nt) ? alloc_cap : (size_t) (ti + 1) * (alloc_cap / (size_t) nt);
-                                for (size_t off = s0; off < s1; off += 4096) p[off] = 0;
-                            });
-                        for (auto& th : tf) th.join();
+                        const size_t pf_stride = (tail_thp && alloc_cap >= strata::ds4::vram_s16::kHuge2M)
+                                                     ? strata::ds4::vram_s16::kHuge2M
+                                                     : (size_t) 4096;
+                        os::prefault_parallel(p, alloc_cap, pf_stride, true, 8);
                         d.tail_bak = p;
                         d.tail_bak_cap = cap;
                         d.tail_bak_alloc = alloc_cap;
@@ -10930,16 +10984,43 @@ struct Model::Impl {
                              (double) total_copy_bytes / (double) (1ull << 30), (double) pin_lim / (double) (1ull << 30));
             } else {
                 const bool ro = std::getenv("DS4_COPY_PIN_RO") != nullptr && std::atoi(std::getenv("DS4_COPY_PIN_RO")) != 0;
+                const unsigned rflags = ro ? cudaHostRegisterReadOnly : cudaHostRegisterPortable;
                 const double tr = now_ms();
-                bool ok = true;
-                for (size_t i = 0; i < ram_chunks.size() && ok; ++i)
-                    ok = cudaHostRegister(ram_chunks[i], ram_chunk_bytes[i],
-                                          ro ? cudaHostRegisterReadOnly : cudaHostRegisterPortable) == cudaSuccess;
-                if (ok) {
+                std::vector<uint8_t> rc_pinned(ram_chunks.size(), 0);
+                std::atomic<size_t> next_idx{0};
+                std::atomic<bool> ok{true};
+                auto pin_worker = [&]() {
+                    if (!devs.empty()) cudaSetDevice(devs[0].id);
+                    while (ok.load(std::memory_order_relaxed)) {
+                        const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= ram_chunks.size()) break;
+                        if (cudaHostRegister(ram_chunks[i], ram_chunk_bytes[i], rflags) == cudaSuccess) {
+                            rc_pinned[i] = 1;
+                        } else {
+                            (void) cudaGetLastError();
+                            ok.store(false, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                };
+                const size_t nt = std::min<size_t>(8, ram_chunks.size());
+                if (nt == 1) {
+                    pin_worker();
+                } else if (nt > 1) {
+                    std::vector<std::thread> ths;
+                    ths.reserve(nt);
+                    for (size_t t = 0; t < nt; ++t) ths.emplace_back(pin_worker);
+                    for (auto& th : ths) th.join();
+                }
+                if (ok.load(std::memory_order_relaxed)) {
                     ram_pinned = true;
                     std::fprintf(stderr, "ds4: the copied experts pinned in %.1f s (%s): the prompt path DMAs them in place\n",
                                  (now_ms() - tr) / 1000.0, ro ? "read-only" : "read-write");
                 } else {
+                    if (!devs.empty()) cudaSetDevice(devs[0].id);
+                    for (size_t i = 0; i < ram_chunks.size(); ++i)
+                        if (rc_pinned[i]) (void) cudaHostUnregister(ram_chunks[i]);
+                    (void) cudaGetLastError();
                     std::fprintf(stderr, "ds4: pinning the copied experts failed: the prompt path stages them\n");
                 }
             }
@@ -12371,7 +12452,24 @@ struct Model::Impl {
         b.host_spill_mmap = false;
     }
 
-    bool kv_host_spill_alloc(size_t bytes, uint8_t*& out_ptr, size_t& out_cap, bool& out_mmap, std::string& err) {
+    int dev_numa_node(size_t di) const {
+#if defined(__linux__) && !defined(STRATA_METAL) && !defined(STRATA_USE_HIP)
+        if (di >= devs.size()) return -2;
+        char bus_id[32] = {};
+        if (cudaDeviceGetPCIBusId(bus_id, (int) sizeof(bus_id), devs[di].id) == cudaSuccess) {
+            const int nn = os::pci_numa_node(bus_id);
+            if (nn >= 0) return nn;
+        } else {
+            (void) cudaGetLastError();
+        }
+#else
+        (void) di;
+#endif
+        return -2;
+    }
+
+    bool kv_host_spill_alloc(size_t bytes, uint8_t*& out_ptr, size_t& out_cap, bool& out_mmap, std::string& err,
+                             int target_numa = -2) {
         out_ptr = nullptr;
         out_cap = 0;
         out_mmap = false;
@@ -12400,7 +12498,7 @@ struct Model::Impl {
                 (void) cudaGetLastError();
                 return false;
             };
-            if (hb.allocate(need, pin_mapped)) {
+            if (hb.allocate(need, pin_mapped, target_numa)) {
                 if (hb.pinned) {
                     out_ptr = hb.ptr;
                     out_cap = hb.cap;
@@ -12445,7 +12543,7 @@ struct Model::Impl {
             cudaSetDevice(d.id);
             (void) cudaStreamSynchronize(d.st);
         }
-        auto grow_one = [&](KvVmmBuf& b, uint8_t*& qptr, uint8_t*& sptr) -> bool {
+        auto grow_one = [&](KvVmmBuf& b, uint8_t*& qptr, uint8_t*& sptr, size_t di) -> bool {
             if (b.host_spill == nullptr) return true;
             const size_t cap_b = (size_t) b.cap * b.row_bytes;
             const int64_t sfx_rows = strata::ds4::split_kv_sfx_rows(need_pos, pfx_pos, b.ratio, b.cap) + 64;
@@ -12455,7 +12553,7 @@ struct Model::Impl {
             uint8_t* hp = nullptr;
             size_t hcap = 0;
             bool hmmap = false;
-            if (!kv_host_spill_alloc(nb, hp, hcap, hmmap, err)) return false;
+            if (!kv_host_spill_alloc(nb, hp, hcap, hmmap, err, dev_numa_node(di))) return false;
             std::memcpy(hp, b.host_spill, b.host_bytes);
             std::memset(hp + b.host_bytes, 0, nb - b.host_bytes);
             kv_host_spill_free(b);
@@ -12469,8 +12567,8 @@ struct Model::Impl {
         };
         for (size_t j = 0; j < srcs.size(); ++j)
             for (size_t di = 0; di < devs.size(); ++di) {
-                if (!grow_one(kv_vmm_ckv[(size_t) s][j][di], q.ckv[j][di], srcs[j].ckv[di])) return false;
-                if (!grow_one(kv_vmm_ik[(size_t) s][j][di], q.ik[j][di], srcs[j].ik[di])) return false;
+                if (!grow_one(kv_vmm_ckv[(size_t) s][j][di], q.ckv[j][di], srcs[j].ckv[di], di)) return false;
+                if (!grow_one(kv_vmm_ik[(size_t) s][j][di], q.ik[j][di], srcs[j].ik[di], di)) return false;
             }
         kv_mirror_slot(s);
         return true;
@@ -12500,7 +12598,7 @@ struct Model::Impl {
             uint8_t* hp = nullptr;
             size_t hcap = 0;
             bool hmmap = false;
-            if (!kv_host_spill_alloc(bytes, hp, hcap, hmmap, err)) return false;
+            if (!kv_host_spill_alloc(bytes, hp, hcap, hmmap, err, dev_numa_node(di))) return false;
             cudaSetDevice(devs[di].id);
             if (live > 0 && cudaMemcpy(hp, src_p, live, cudaMemcpyDeviceToHost) != cudaSuccess) {
                 (void) cudaGetLastError();
@@ -12566,7 +12664,7 @@ struct Model::Impl {
                 uint8_t* hp = nullptr;
                 size_t hcap = 0;
                 bool hmmap = false;
-                if (!kv_host_spill_alloc(bytes, hp, hcap, hmmap, err)) return false;
+                if (!kv_host_spill_alloc(bytes, hp, hcap, hmmap, err, dev_numa_node(di))) return false;
                 cudaSetDevice(devs[di].id);
                 if (live > 0 && cudaMemcpy(hp, src_p, live, cudaMemcpyDeviceToHost) != cudaSuccess) {
                     (void) cudaGetLastError();

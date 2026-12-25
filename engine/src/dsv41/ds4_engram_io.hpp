@@ -204,6 +204,14 @@ public:
         huge1g_ranges_ = 0;
         huge1g_bytes_ = 0;
         huge1g_fallback_ranges_ = 0;
+        numa_balanced_ranges_ = 0;
+    }
+
+    /// Headroom-equalizing asymmetric NUMA placement for DS4_ENGRAM_RAM=2 (DS4_ENGRAM_NUMA_BALANCED; default ON,
+    /// auto-active when multi-socket free RAM differs by > 5%, =0 forces legacy 50/50 MPOL_INTERLEAVE).
+    static bool engram_numa_balanced_enabled() {
+        const char* e = std::getenv("DS4_ENGRAM_NUMA_BALANCED");
+        return e == nullptr || std::atoi(e) != 0;
     }
 
     /// Opt-in 1 GiB HugeTLB pages for DS4_ENGRAM_RAM=2 (DS4_ENGRAM_HUGE1G=1; default OFF; graceful 2 MiB THP fallback).
@@ -469,9 +477,32 @@ public:
         unsigned long numa_mask[4] = {0, 0, 0, 0};
         const int numa_cnt = discover_numa_mask(numa_mask);
         if (numa_nodes_out) *numa_nodes_out = numa_cnt > 1 ? numa_cnt : 0;
+        bool applied_asym_numa = false;
 #if defined(__linux__) && defined(SYS_mbind)
         if (numa_cnt > 1) {
-            (void) ::syscall(SYS_mbind, raw, map_len, 3 /* MPOL_INTERLEAVE */, numa_mask, 256ul, 0ul);
+            bool mbound = false;
+            if (engram_numa_balanced_enabled()) {
+                const auto nmem = os::numa_node_mem();
+                const size_t align_pg = used_huge1g ? ((size_t) 1u << 30) : align2m;
+                const auto slices = os::plan_asymmetric_numa(nmem, map_len, align_pg, used_huge1g);
+                if (!slices.empty()) {
+                    uint8_t* base_p = static_cast<uint8_t*>(raw);
+                    size_t ok_slices = 0;
+                    for (const os::NumaPlanSlice& sl : slices) {
+                        if (::syscall(SYS_mbind, base_p + sl.off, sl.len, sl.mode, sl.mask, 256ul, 0ul) == 0)
+                            ++ok_slices;
+                    }
+                    mbound = (ok_slices == slices.size());
+                    applied_asym_numa = mbound && (slices.size() > 1 || slices[0].mode == 2);
+                    if (applied_asym_numa) {
+                        std::fprintf(stderr, "ds4: DS4_ENGRAM_NUMA_BALANCED=1 range %zu (%.2f GiB): %zu asymmetric mbind slice(s) equalizing per-node free RAM\n",
+                                     ranges_.size(), (double) len / (double) (1ull << 30), slices.size());
+                    }
+                }
+            }
+            if (!mbound) {
+                (void) ::syscall(SYS_mbind, raw, map_len, 3 /* MPOL_INTERLEAVE */, numa_mask, 256ul, 0ul);
+            }
         }
 #endif
         bool use_thp = false;
@@ -575,6 +606,7 @@ public:
         } else if (fell_back_huge1g) {
             ++huge1g_fallback_ranges_;
         }
+        if (applied_asym_numa) ++numa_balanced_ranges_;
         return r.data;
 #endif
     }
@@ -584,6 +616,7 @@ public:
     size_t huge1g_ranges() const { return huge1g_ranges_; }
     uint64_t huge1g_bytes() const { return huge1g_bytes_; }
     size_t huge1g_fallback_ranges() const { return huge1g_fallback_ranges_; }
+    size_t numa_balanced_ranges() const { return numa_balanced_ranges_; }
 
 private:
     static int discover_numa_mask(unsigned long numa_mask[4]) {
@@ -637,6 +670,7 @@ private:
     size_t huge1g_ranges_ = 0;
     uint64_t huge1g_bytes_ = 0;
     size_t huge1g_fallback_ranges_ = 0;
+    size_t numa_balanced_ranges_ = 0;
 };
 
 /// A batch of rows (one Engram layer of a window): reads, the other places a row read once goes, and its state.
