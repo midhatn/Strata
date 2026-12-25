@@ -93,6 +93,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         args = user_args.merge(args, mine)
     # #11095/#11110: strata-dsv41 does not accept --prompt-cache-spread; strip it even from saved presets
     args = [a for a in args if a != "--prompt-cache-spread"]
+    args = _strip_flag_pair(args, "--conversation-cache-mib")
 
     mpath = model_path(cfg)
 

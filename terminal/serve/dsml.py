@@ -19,6 +19,7 @@ OutputParser behind it.
 """
 from __future__ import annotations
 
+from collections.abc import Iterator
 import re
 from pathlib import Path
 
@@ -51,11 +52,12 @@ class DsmlTranslator:
     behind it can treat a string="true" value as the string it is.
     """
 
-    def __init__(self, on_param=None):
+    def __init__(self, on_param=None, on_invoke=None):
         self.buf = ""
         self.state = "text"        # text | calls (inside the block) | invoke | param (inside a value)
         self.tool = None
         self.on_param = on_param
+        self.on_invoke = on_invoke
         self._pv = None            # quoted nested <｜DSML｜ invoke> decision state inside a parameter value
 
     @property
@@ -64,12 +66,11 @@ class DsmlTranslator:
         return self.buf
 
     def feed(self, delta: str) -> str:
-        self.buf += delta
-        return self._run(final=False)
+        return "".join(self.parts(delta))
 
     def flush(self) -> str:
         """The end of the output: whatever is held is text."""
-        return self._run(final=True)
+        return "".join(self.parts("", final=True))
 
     _OP_INVOKE = "<" + DSML + " invoke"
     _CL_INVOKE = "</" + DSML + " invoke>"
@@ -221,7 +222,9 @@ class DsmlTranslator:
         return True
 
     # ------------------------------------------------------------------------------------------------
-    def _run(self, final: bool) -> str:
+    def parts(self, delta: str, final: bool = False) -> Iterator[str]:
+        """Let the parser finish each call before the next one's parameter tags change its schema (#11212)."""
+        self.buf += delta
         out: list[str] = []
         while self.buf:
             if self.state == "param":
@@ -242,10 +245,17 @@ class DsmlTranslator:
                     self._text(self.buf, out)
                     self.buf = ""
                 break
-            if tag is None:                     # an ordinary '<'
+            if tag == "invoke":
+                # OutputParser can hold a closing tag until the next opener confirms it.
+                # Send that opener before changing the schema, and the new name after.
+                yield "".join(out)
+                if self.on_invoke is not None:
+                    self.on_invoke(self.tool)
+                out = [f"<function={self.tool}>\n"]
+            elif tag is None:                   # an ordinary '<'
                 self._text("<", out)
                 self.buf = self.buf[1:]
-        return "".join(out)
+        yield "".join(out)
 
     def _text(self, text: str, out: list[str]) -> None:
         if self.state in ("calls", "invoke"):
@@ -307,8 +317,8 @@ class DsmlTranslator:
                 out("</function>\n</tool_call>\n")
             self.buf = s[gt + 1:]
             self.state, self.tool = "invoke", m.group(1)
-            out(f"<tool_call>\n<function={m.group(1)}>\n")
-            return True
+            out("<tool_call>\n")
+            return "invoke"
         m = _PARAM.fullmatch(head)
         if m and self.state in ("calls", "invoke"):
             self.buf = s[gt + 1:]
@@ -325,9 +335,15 @@ class DsmlOutputParser(OutputParser):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.dsml = DsmlTranslator(self._on_param)
+        self._declared_schemas = self.schemas.copy()
+        self.dsml = DsmlTranslator(self._on_param, self._on_invoke)
         self._reasoning: list[str] = []
         self._answered = False
+
+    def _on_invoke(self, tool) -> None:
+        # A string="true" override belongs only to the call that wrote it (#11212).
+        if tool in self._declared_schemas:
+            self.schemas[tool] = self._declared_schemas[tool]
 
     def _watch(self, evs):
         for ev in evs:
@@ -353,15 +369,21 @@ class DsmlOutputParser(OutputParser):
         if self.scall is not None and self.scall.name == tool:
             self.sdeclared[name] = "string"
 
+    def _feed_dsml(self, text: str):
+        out = []
+        for part in self.dsml.parts(text):
+            out.extend(super().feed(part))
+        return self._watch(out)
+
     def feed(self, delta: str):
         if self.state == "reasoning":
             evs = self._watch(super().feed(delta))
             if self.state != "reasoning" and self.buf:
                 # Transitioned out of </think>: translate buffered answer text through DSML now
                 rem, self.buf = self.buf, ""
-                evs += self._watch(super().feed(self.dsml.feed(rem)))
+                evs += self._feed_dsml(rem)
             return evs
-        return self._watch(super().feed(self.dsml.feed(delta)))
+        return self._feed_dsml(delta)
 
     def finish(self, reason: str | None = None):
         rest = self.dsml.flush()
@@ -373,7 +395,7 @@ class DsmlOutputParser(OutputParser):
             ci = text.rfind("</" + DSML + " invoke>")
             oi = text.rfind("<" + DSML + " invoke")
             if ci > oi >= 0:
-                salvage = DsmlOutputParser(thinking=False, tools=list(self.schemas.values()))
+                salvage = DsmlOutputParser(thinking=False, tools=list(self._declared_schemas.values()))
                 sev = salvage.feed(text) + salvage.finish("stop")
                 scalls = [ev for ev in sev if ev.kind == "tool_call" and ev.call is not None]
                 if scalls:

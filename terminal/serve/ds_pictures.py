@@ -192,6 +192,46 @@ class DsPictures:
             self._prep_cache[key] = val
             self._prep_bytes += nbytes
 
+    def _fitted_size(self, im) -> tuple[int, int]:
+        return fit_size(im.width, im.height, self.max_tokens, self.min_pixels, self.patch, self.merge)
+
+    def _size_bytes(self, data: bytes) -> tuple[int, int]:
+        cached = self._cache_get(self._bytes_key(data))
+        if cached is not None:
+            return cached[0], cached[1]
+        return self._fitted_size(self.decode(data))
+
+    def _size_source(self, source, loader=None) -> tuple[int, int]:
+        if isinstance(source, bytes):
+            return self._size_bytes(source)
+        if isinstance(source, str) and source.startswith("data:") and self._src_max_entries > 0:
+            skey = (hashlib.blake2b(source.encode("latin1", "ignore"), digest_size=16).digest(), len(source))
+            with self._cache_lock:
+                pkey = self._src_cache.get(skey)
+                if pkey is not None:
+                    self._src_cache.move_to_end(skey)
+            if pkey is not None:
+                cached = self._cache_get(pkey)
+                if cached is not None:
+                    return cached[0], cached[1]
+        if loader is None:
+            from serve.server import Vision
+            loader = Vision.load
+        return self._size_bytes(loader(source))
+
+    def _expand_sizes(self, ids: list[int], sizes: list[tuple[int, int]]) -> list[int]:
+        marks = [i for i, t in enumerate(ids) if t == self.image_token]
+        if len(marks) != len(sizes):
+            raise ValueError("the prompt and its images do not match")
+        out: list[int] = []
+        last = 0
+        for pos, (w, h) in zip(marks, sizes):
+            out += ids[last:pos]
+            out += [self.image_token] * span_length(w, h, self.patch, self.merge)
+            last = pos + 1
+        out += ids[last:]
+        return out
+
     def prepare(self, data: bytes) -> tuple[int, int, bytes]:
         """-> (width, height, RGB bytes) of the picture at the size the tower takes (LRU-cached by content hash)."""
         key = self._bytes_key(data)
@@ -270,10 +310,14 @@ class DsPictures:
             raise
         return out, path
 
-    def build(self, ids: list[int], pictures: list[bytes]) -> tuple[list[int], str]:
-        """Expand each image placeholder to its span and write the DSI1 binary file for GENI."""
+    def build(self, ids: list[int], pictures: list[bytes], *, count_only: bool = False) -> tuple[list[int], str | None]:
+        """Expand each placeholder to its span. Only generation needs the pixels in a DSI1 file."""
+        if count_only:
+            return self._expand_sizes(ids, [self._size_bytes(data) for data in pictures]), None
         return self._write_dsi(ids, [self.prepare(data) for data in pictures])
 
-    def build_sources(self, ids: list[int], sources: list, loader) -> tuple[list[int], str]:
+    def build_sources(self, ids: list[int], sources: list, loader, *, count_only: bool = False) -> tuple[list[int], str | None]:
         """Expand image placeholders from raw sources (bytes, data: URI, or path), reusing cached prepared frames."""
+        if count_only:
+            return self._expand_sizes(ids, [self._size_source(src, loader) for src in sources]), None
         return self._write_dsi(ids, [self.prepare_source(src, loader) for src in sources])

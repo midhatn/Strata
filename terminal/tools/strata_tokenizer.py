@@ -290,6 +290,7 @@ class Tokenizer:
         self._bytes_cache: dict[int, bytes] = {}
         # How far a special-token match can look ahead of where it starts (PromptEncoder's margin).
         self.max_special_len = max((len(t) for t in self.special_tokens), default=1)
+        self._has_nl_special = any("\n" in t for t in self.special_tokens)
 
     @staticmethod
     def _alt(literals: list[str]):
@@ -442,7 +443,7 @@ class Tokenizer:
         # A piece's ids depend on the piece alone, so repeated pieces (most of a resent conversation) are looked up
         # instead of merged again.  The ids are the ones _bpe gives: this only skips the work.
         cache = self._piece_ids
-        emit_marks = (marks is not None) and (not self.nfc) and len(text) >= 1024
+        emit_marks = (marks is not None) and (not self.nfc) and (not self._has_nl_special) and len(text) >= 1024
         off = 0
         last_mark = -512
         n_text = len(text)
@@ -465,8 +466,9 @@ class Tokenizer:
             if emit_marks:
                 off += len(piece)
                 # Exact pre-tokenizer resume boundary: a newline-terminated piece followed immediately by a
-                # non-whitespace ASCII character cannot merge across `off` in qwen35/deepseek3/o200k regexes.
-                if (off - last_mark >= 512 and off < n_text and piece[-1] == "\n"):
+                # non-whitespace ASCII character cannot merge across `off` in any supported pre-tokenizer regex
+                # (qwen35, qwen2, deepseek3, o200k, ling32 without NFC, nemochonk).
+                if (off - last_mark >= 512 and off < n_text and piece and piece[-1] == "\n"):
                     nxt = text[off]
                     if ord(nxt) < 128 and not nxt.isspace():
                         marks.append((base_off + off, base_toks + len(out)))
@@ -485,7 +487,7 @@ class Tokenizer:
         the encoding of a longer text with the same beginning can resume (PromptEncoder).
         """
         if pat is None:
-            return self._encode_plain(text)
+            return self._encode_plain(text, marks, 0, 0)
         out: list[int] = []
         pos = 0
         # Matches arrive in text order. For reusable span sequences, consume each
@@ -628,8 +630,8 @@ class PromptEncoder:
     def _find_best(self, entries, text: str, plain: tuple, margin: int):
         src, cut_k = None, -1
         n_text = len(text)
-        # Early-exit once a kept entry leaves <= 2048 chars to encode (avoids O(keep) 150KB scans at N=128)
-        good_enough = n_text - 2048
+        # Early-exit on large prompts once a kept entry leaves <= 2048 chars to encode.
+        good_enough = n_text - 2048 if n_text > 8192 else n_text
         for e in entries:
             same = plain_agree_until(e[1], plain, common_prefix_len(e[0], text))
             k = bisect.bisect_right(e[3], same - margin) - 1   # the last boundary c with c <= same - margin
@@ -645,15 +647,16 @@ class PromptEncoder:
             entries = self.entries                      # replaced, never changed in place
         margin = max(1, self.tok.max_special_len - 1)
         src, cut_k = self._find_best(entries, text, plain, margin)
-        # If a large prompt misses (or barely hits), serialize the cold prefix encode so a 128-agent cold burst
-        # encodes the shared 27K prefix ONCE instead of 128 times concurrently under the GIL.
-        need_cold = (src is None or (len(text) > 8192 and (len(text) - src[3][cut_k]) > 8192))
+        # If a large prompt misses (or leaves a large uncached suffix), serialize the cold prefix encode so
+        # concurrent requests sharing a large prefix encode it once instead of redundantly under the GIL.
+        need_cold = len(text) > 8192 and (src is None or (len(text) - src[3][cut_k]) > 8192)
         if need_cold and store:
             with self._cold_lock:
                 with self.lock:
                     entries = self.entries
                 src, cut_k = self._find_best(entries, text, plain, margin)
-                return self._encode_with(text, plain, store, src, cut_k)
+                if src is None or (len(text) - src[3][cut_k]) > 8192:
+                    return self._encode_with(text, plain, store, src, cut_k)
         return self._encode_with(text, plain, store, src, cut_k)
 
     def _encode_with(self, text: str, plain: tuple, store: bool, src, cut_k: int) -> list[int]:

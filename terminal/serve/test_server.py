@@ -873,6 +873,200 @@ class TokenizeEndpoint(unittest.TestCase):
         self.assertEqual(s2, 200, b2)
         self.assertEqual(b["count"], b2["usage"]["prompt_tokens"])
 
+    def test_deepseek_counts_the_same_image_spans_as_chat(self):
+        import base64
+        from PIL import Image
+        from serve import ds_pictures, dsml
+
+        def picture(width, height):
+            b = io.BytesIO()
+            Image.new("RGB", (width, height)).save(b, "PNG")
+            url = "data:image/png;base64," + base64.b64encode(b.getvalue()).decode()
+            return {"type": "image_url", "image_url": {"url": url}}
+
+        tok = ByteTokenizer()
+        tok.SPECIALS = [*tok.SPECIALS, "<｜deepseek_image｜>"]
+        marker, = tok.encode("<｜deepseek_image｜>", parse_special=True)
+        engine = MockEngine(tok, "ok", max_context=CTX)
+        with tempfile.TemporaryDirectory() as tmp:
+            vision = ds_pictures.DsPictures(image_token=marker, tmp_dir=tmp)
+            svc = Service(engine, tok, ChatTemplate(dsml.FIXTURE_TEMPLATE), vision=vision)
+            svc.set_family("deepseek41")
+            self.addCleanup(svc.set_family, None)
+            httpd = serve(svc, port=0)
+            self.addCleanup(httpd.server_close)
+            self.addCleanup(httpd.shutdown)
+            self.base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            parts = [picture(84, 42), {"type": "text", "text": "Compare"}, picture(42, 126)]
+            body = {"messages": [{"role": "user", "content": parts}], "max_tokens": 2}
+            status, counted = self.post("/tokenize", body)
+            self.assertEqual(status, 200, counted)
+            self.assertEqual(counted["tokens"].count(marker), 5 + 8)
+            self.assertFalse(engine.last_prompt)
+            self.assertFalse(list(Path(tmp).iterdir()))
+            status, answer = self.post("/v1/chat/completions", body)
+            self.assertEqual(status, 200, answer)
+            self.assertEqual(counted["tokens"], engine.last_prompt)
+            self.assertEqual(counted["count"], answer["usage"]["prompt_tokens"])
+
+    def test_tools_are_counted(self):
+        s, b = self.post("/tokenize", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        tool = {"type": "function", "function": {"name": "weather", "description": "the weather",
+                                                 "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}
+        s2, b2 = self.post("/tokenize", {"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [tool]})
+        self.assertEqual(s2, 200, b2)
+        self.assertGreater(b2["count"], b["count"])        # the tool's schema is part of the prompt
+
+    def test_cpu_image_count_does_not_wait_for_a_generation_turn(self):
+        self.svc.vision.requires_engine_turn = False
+        self.svc.vision.lock = threading.RLock()
+        self.svc.vision.all_cached = lambda images: True
+        finished = threading.Event()
+        result = []
+        messages = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]
+        def count():
+            result.append(self.post("/tokenize", {"messages": messages}))
+            finished.set()
+        self.svc.fifo.acquire()
+        worker = threading.Thread(target=count)
+        try:
+            worker.start()
+            self.assertTrue(finished.wait(2), "resident CPU image tokenization must not queue behind GPU generation")
+        finally:
+            self.svc.fifo.release()
+            worker.join(5)
+            del self.svc.vision.requires_engine_turn
+            del self.svc.vision.lock
+            del self.svc.vision.all_cached
+        self.assertEqual(result[0][0], 200, result)
+
+    def test_gpu_image_count_keeps_the_generation_turn_guard(self):
+        self.svc.vision.requires_engine_turn = True
+        finished = threading.Event()
+        result = []
+        messages = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]
+        def count():
+            result.append(self.post("/tokenize", {"messages": messages}))
+            finished.set()
+        self.svc.fifo.acquire()
+        worker = threading.Thread(target=count)
+        try:
+            worker.start()
+            self.assertFalse(finished.wait(0.1), "GPU image encoding must remain serialized with generation")
+        finally:
+            self.svc.fifo.release()
+            worker.join(5)
+            del self.svc.vision.requires_engine_turn
+        self.assertTrue(finished.is_set())
+        self.assertEqual(result[0][0], 200, result)
+
+    def test_cpu_image_cache_miss_keeps_the_generation_turn_guard(self):
+        self.svc.vision.requires_engine_turn = False
+        self.svc.vision.lock = threading.RLock()
+        self.svc.vision.all_cached = lambda images: False
+        finished = threading.Event()
+        result = []
+        messages = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]
+        def count():
+            result.append(self.post("/tokenize", {"messages": messages}))
+            finished.set()
+        self.svc.fifo.acquire()
+        worker = threading.Thread(target=count)
+        try:
+            worker.start()
+            self.assertFalse(finished.wait(0.1), "an uncached CPU image must keep the generation turn guard")
+        finally:
+            self.svc.fifo.release()
+            worker.join(5)
+            del self.svc.vision.requires_engine_turn
+            del self.svc.vision.lock
+            del self.svc.vision.all_cached
+        self.assertTrue(finished.is_set())
+        self.assertEqual(result[0][0], 200, result)
+
+    MSGS = [{"role": "user", "content": "hi"}]
+    SCHEMA = {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"], "additionalProperties": False}
+    TOOL = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}
+
+    def test_response_format_is_counted_as_chat_reads_it(self):
+        plain = self.post("/tokenize", {"messages": self.MSGS, "reasoning_effort": "none"})[1]["count"]
+        previous = self.svc.engine
+        self.svc.engine = MockEngine(self.tok, '{"a": "x"}', max_context=CTX)       # a reply the format accepts
+        try:
+            for fmt in ({"type": "json_object"},
+                        {"type": "json_schema", "json_schema": {"name": "s", "schema": self.SCHEMA}}):
+                with self.subTest(fmt=fmt["type"]):
+                    body = {"model": "m", "messages": self.MSGS, "response_format": fmt, "reasoning_effort": "none"}
+                    s, counted = self.post("/tokenize", body)
+                    self.assertEqual(s, 200, counted)
+                    s, chat = self.post("/v1/chat/completions", {**body, "max_tokens": 64})   # a byte tokenizer: a token a byte
+                    self.assertEqual(s, 200, chat)
+                    self.assertEqual(counted["count"], chat["usage"]["prompt_tokens"])
+                    self.assertGreater(counted["count"], plain)         # the schema directive is part of the prompt
+        finally:
+            self.svc.engine = previous
+
+    def test_response_format_with_tools_is_counted_as_chat_reads_it(self):
+        # chat accepts a response_format beside tools (the directive then adds "this applies only to your final answer"),
+        # so /tokenize counts it, and counts more than the same request without the format
+        body = {"model": "m", "messages": self.MSGS, "tools": [self.TOOL]}
+        plain = self.post("/tokenize", body)
+        s, b = self.post("/tokenize", {**body, "response_format": {"type": "json_object"}})
+        self.assertEqual(s, 200, b)
+        self.assertGreater(b["count"], plain[1]["count"])
+        self.assertEqual(self.post("/tokenize", {**body, "response_format": {"type": "json_object"}, "tool_choice": "none"})[0], 200)
+
+    def test_response_format_with_mcp_is_refused_as_chat_refuses_it(self):
+        s, b = self.post("/tokenize", {"model": "m", "messages": self.MSGS, "strata_mcp": True,
+                                       "response_format": {"type": "json_object"}})
+        self.assertEqual(s, 400, b)
+
+    def test_a_bad_response_format_is_a_400(self):
+        s, b = self.post("/tokenize", {"model": "m", "messages": self.MSGS, "response_format": {"type": "bogus"}})
+        self.assertEqual(s, 400, b)
+
+    def test_strata_mcp_is_refused_only_where_chat_would_add_tools(self):
+        body = {"model": "m", "messages": self.MSGS, "strata_mcp": True}
+        s, b = self.post("/tokenize", body)                    # no MCP servers: chat ignores the field, so the count is exact
+        self.assertEqual(s, 200, b)
+        self.assertEqual(b["count"], self.post("/tokenize", {"messages": self.MSGS})[1]["count"])
+        previous = self.svc.mcp
+        self.svc.mcp = object()                                # MCP is on: chat would add its tools, which are not counted
+        try:
+            s, b = self.post("/tokenize", body)
+        finally:
+            self.svc.mcp = previous
+        self.assertEqual(s, 400, b)
+
+    def test_extraneous_fields_are_ignored(self):
+        # the adapter sends the whole chat completion request: the sampling fields are ignored, not a 400
+        s, b = self.post("/tokenize", {"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                                       "stream": True, "max_tokens": 100, "temperature": 0.5,
+                                       "stream_options": {"include_usage": True}})
+        self.assertEqual(s, 200, b)
+
+    def test_the_clients_model_name_is_accepted(self):
+        # as the other routes, this server has one model and every name reaches it (the client's deployment id)
+        s, b = self.post("/tokenize", {"model": "some-dial-deployment-id", "prompt": "hi"})
+        self.assertEqual(s, 200, b)
+        self.assertEqual(b["count"], 2)
+
+    def test_shape_errors_are_400(self):
+        s, b = self.post("/tokenize", {"model": "m"})
+        self.assertEqual(s, 400, b)
+        s, b = self.post("/tokenize", {"model": "m", "prompt": "a", "messages": [{"role": "user", "content": "b"}]})
+        self.assertEqual(s, 400, b)
+        s, b = self.post("/tokenize", {"model": "m", "prompt": 5})
+        self.assertEqual(s, 400, b)
+        s, b = self.post("/tokenize", {"model": "m", "messages": [], "continue_final_message": True})
+        self.assertEqual(s, 400, b)
+
+
+def shutil_rmtree(path):
+    import shutil
+    shutil.rmtree(path, ignore_errors=True)
+
+
     def test_tools_are_counted(self):
         s, b = self.post("/tokenize", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
         tool = {"type": "function", "function": {"name": "weather", "description": "the weather",
