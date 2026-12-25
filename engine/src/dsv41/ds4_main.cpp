@@ -33,6 +33,7 @@
 #include "ds4_model.hpp"
 #include "ds4_pld.hpp"
 #include "ds4_pctree.hpp"
+#include "ds4_pipe_s17.cuh"
 #include "ds4_rest_sa.hpp"
 #include "ds4_experts_rule.hpp"
 #include "ds4_os.hpp"
@@ -2142,26 +2143,30 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 return v != nullptr ? std::max(0, std::atoi(v)) : 0;
             }();
             const bool group_nospec = spipe_nospec_min > 0 && nn >= spipe_nospec_min;
-            // Adaptive TETRIS/D-cut allocation keeps sum(1 + K_i) <= row_budget (<= kWin=64, 0 B extra VRAM!)
+            const auto& sp_s17 = strata::ds4::s17::PipeSpecS17Cfg::get();
+            const bool rest_only_batch = sp_s17.rest_only && g_rest.cfg.enabled && (nn >= sp_s17.min_slots_for_rest);
+            // Adaptive TETRIS/D-cut or fixed-K (DS4_PIPE_SPEC_K=1|2) keeps sum(1 + K_i) <= row_budget (<= kWin=64, 0 B extra VRAM!)
             std::vector<int> k_cap((size_t) nn, 0);
-            if (spipe_adapt && !group_nospec) {
+            if ((spipe_adapt || sp_s17.fixed_k > 0 || rest_only_batch) && !group_nospec) {
                 std::vector<strata::ds4::TetrisSlotInput> tin((size_t) nn);
                 const int db = std::max(1, m.draft_block());
+                const int k_lim = (sp_s17.fixed_k > 0) ? std::min(sp_s17.fixed_k, g_spec_depth) : std::min(db, g_spec_depth);
                 for (int i = 0; i < nn; ++i) {
                     Act& a = *pg.acts[(size_t) i];
                     const int raw_room = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.seq_pos(a.seq));
                     const bool want_s = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
                     if (!want_s || raw_room <= 1) continue;
                     if (g_rest.cfg.enabled && raw_room > 2) {
-                        if (g_rest.propose(m.seq_tokens(a.seq), a.tok, std::min(raw_room, 1 + g_rest.cfg.max_draft),
-                                           pg.drafts[(size_t) i]) > 0) {
+                        const int rmax = (sp_s17.fixed_k > 0) ? std::min(raw_room, 1 + std::max(sp_s17.fixed_k, 4))
+                                                              : std::min(raw_room, 1 + g_rest.cfg.max_draft);
+                        if (g_rest.propose(m.seq_tokens(a.seq), a.tok, rmax, pg.drafts[(size_t) i]) > 0) {
                             rest_hit[(size_t) i] = 1;
                             tin[(size_t) i] = {(int) pg.drafts[(size_t) i].size(), 0.92f, true};
                             continue;
                         }
                     }
-                    if (m.draft_block() > 0 && m.seq_pos(a.seq) + db <= m.max_context()) {
-                        tin[(size_t) i] = {std::min(raw_room - 1, std::min(db, g_spec_depth)), a.spec_ema, false};
+                    if (!rest_only_batch && m.draft_block() > 0 && m.seq_pos(a.seq) + db <= m.max_context()) {
+                        tin[(size_t) i] = {std::min(raw_room - 1, k_lim), a.spec_ema, false};
                     }
                 }
                 k_cap = strata::ds4::tetris_allocate_budget(tin, row_budget);
@@ -2172,7 +2177,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                             pg.drafts[(size_t) i].resize((size_t) k_cap[(size_t) i]);
                         continue;
                     }
-                    if (k_cap[(size_t) i] > 0) {
+                    if (!rest_only_batch && k_cap[(size_t) i] > 0) {
                         Act& a = *pg.acts[(size_t) i];
                         pg.tried[(size_t) i] = 1;
                         dsv.push_back(a.seq);
@@ -2298,8 +2303,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 a.d_off += (long long) d.size();
                 a.d_acc += m_acc;
                 if (!d.empty()) {
-                    const float obs = (float) m_acc / (float) d.size();
-                    a.spec_ema = 0.70f * a.spec_ema + 0.30f * std::clamp(obs, 0.05f, 0.99f);
+                    if (pg.tried[(size_t) i]) {
+                        const float obs = (float) m_acc / (float) d.size();
+                        a.spec_ema = 0.70f * a.spec_ema + 0.30f * std::clamp(obs, 0.05f, 0.99f);
+                    } else if (g_rest.cfg.enabled) {
+                        g_rest.record((int) d.size(), m_acc);
+                    }
                 }
                 a.cool = pg.tried[(size_t) i] && d.empty();
                 a.got.assign(d.begin(), d.begin() + m_acc);
@@ -2468,9 +2477,14 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const char* v = std::getenv("DS4_PIPE_SPEC_LONG_OFF_AT");
             return v != nullptr ? std::max(0, std::atoi(v)) : 16;
         }();
+        const auto& sp_s17_g = strata::ds4::s17::PipeSpecS17Cfg::get();
         int eff_spec_off_at = pipe_spec_off_at_env;
         if (eff_spec_off_at < 0) {
-            if (spipe_adapt_env && m.pipe_spec_ready()) {
+            if ((sp_s17_g.fixed_k > 0 || sp_s17_g.rest_only) && m.pipe_spec_ready()) {
+                const int nsl_sp = std::min(8, m.pipe_spec_slots());
+                const int max_g = std::min(32, std::max(1, m.verify_max()));
+                eff_spec_off_at = nsl_sp * max_g + 1;
+            } else if (spipe_adapt_env && m.pipe_spec_ready()) {
                 const int nsl_sp = std::min(8, m.pipe_spec_slots());
                 const int max_g = std::min(32, std::max(1, m.verify_max()));
                 eff_spec_off_at = std::min(16, nsl_sp * max_g + 1);
@@ -2551,7 +2565,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const char* v = std::getenv("DS4_PIPE_SPEC_ADAPTIVE");
             return v != nullptr && std::atoi(v) != 0;
         }();
-        const size_t spipe_max_grp = spipe_adapt_cap
+        const size_t spipe_max_grp = (spipe_adapt_cap || sp_s17_g.fixed_k > 0 || sp_s17_g.rest_only)
             ? (size_t) std::min(32, std::max(1, m.verify_max()))
             : (size_t) std::min(10, std::max(1, m.verify_max() / std::max(1, 1 + m.draft_block())));
         bool spipe_ok = spipe_nsl >= 2 && (need.size() + sin_air >= (size_t) spipe_min) &&

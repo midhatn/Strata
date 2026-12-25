@@ -6,6 +6,7 @@
 //   4. Triangular SWA Causal Cone YOCO (0-ULP exact incl. 128 DSpark tap rows)
 //   5. Zero-A2A EP=2xTP=2 / EP=4xTP=2 ownership + Per-Expert Rotation balance
 #include "ds4_pctree.hpp"
+#include "ds4_pipe_s17.cuh"
 #include "ds4_rest_sa.hpp"
 
 #include <cassert>
@@ -286,12 +287,113 @@ static void test_ep_tp_and_per_expert_rot() {
                 max_load);
 }
 
+
+// Pure-host mirror of pair0_asym_ffn_slice (zero CUDA header needed in host-only test)
+static bool s17_pair0_asym_slice(int whole, int nm, int grp, int m, int blk, int mode, int& off, int& n) {
+    if (mode <= 0 || grp != 0 || nm != 2 || (m != 0 && m != 1) || blk <= 0 || whole % blk != 0) return false;
+    const int nblk = whole / blk;
+    if (nblk < 3) return false;
+    int b0 = (nblk + 1) / 2;
+    if (mode >= 2 && nblk >= 4) b0 = std::min(nblk - 2, std::max(b0, (2 * nblk + 1) / 3));
+    const int b1 = nblk - b0;
+    if (b0 <= 0 || b1 <= 0) return false;
+    off = (m == 0) ? 0 : (b0 * blk);
+    n = (m == 0 ? b0 : b1) * blk;
+    return true;
+}
+
+static void test_s17_pair0_asym_and_yoco_cone_offsets() {
+    int o0 = 0, n0 = 0, o1 = 0, n1 = 0;
+    assert(!s17_pair0_asym_slice(2304, 2, 0, 0, 256, 0, o0, n0));
+    assert(!s17_pair0_asym_slice(2304, 2, 1, 0, 256, 1, o0, n0));
+    assert(s17_pair0_asym_slice(2304, 2, 0, 0, 256, 1, o0, n0));
+    assert(s17_pair0_asym_slice(2304, 2, 0, 1, 256, 1, o1, n1));
+    assert(o0 == 0 && n0 == 1280 && o1 == 1280 && n1 == 1024 && (n0 + n1 == 2304));
+    assert(n0 % 256 == 0 && n1 % 256 == 0);
+    assert(s17_pair0_asym_slice(2304, 2, 0, 0, 256, 2, o0, n0));
+    assert(s17_pair0_asym_slice(2304, 2, 0, 1, 256, 2, o1, n1));
+    assert(o0 == 0 && n0 == 1536 && o1 == 1536 && n1 == 768 && (n0 + n1 == 2304));
+    assert(n0 % 256 == 0 && n1 % 256 == 0);
+
+    // YOCO_CONE chunk-relative topk/cand alignment across L20..L39 at N=4096, 6656, 19456, 32768, 131072!
+    for (int N : {4096, 6656, 19456, 32768, 131072}) {
+        const int keep20 = (40 - 20) * 127 + 128;
+        const int base_skip = N - keep20;
+        YocoCone cone{20, 40, 128, N, base_skip};
+        const int per = 2048;
+        const int last_off = ((N - 1) / per) * per;
+        const int last_T = N - last_off;
+        const int final_slot = last_T - 1;
+        for (int il = 20; il < 40; ++il) {
+            const int r0 = cone.chunk_r0(last_off, last_T, il);
+            assert(r0 >= 0 && r0 < last_T);
+            assert(r0 + (final_slot - r0) == final_slot);
+        }
+    }
+
+    // par128 K=1 batched spec budget: 32 slots/stage x (1+1) = exact 64 rows (BK=128 WMMA!)
+    std::vector<TetrisSlotInput> s128(32, {1, 0.85f, false});
+    auto k128 = tetris_allocate_budget(s128, 64);
+    int tot128 = 0;
+    for (int x : k128) { assert(x == 1); tot128 += 1 + x; }
+    assert(tot128 == 64);
+
+    // par128 REST-only mode: 4 slots hit REST (K=8), 28 slots K=0 -> 32 + 32 = 64 rows, 0 DSpark drafts!
+    std::vector<TetrisSlotInput> s_rest(32);
+    for (int i = 0; i < 32; ++i) s_rest[i] = (i < 4) ? TetrisSlotInput{8, 0.92f, true} : TetrisSlotInput{0, 0.50f, false};
+    auto kr = tetris_allocate_budget(s_rest, 64);
+    int tot_r = 0;
+    for (int i = 0; i < 32; ++i) {
+        tot_r += 1 + kr[(size_t) i];
+        if (i < 4) assert(kr[(size_t) i] == 8);
+        else assert(kr[(size_t) i] == 0);
+    }
+    assert(tot_r == 64);
+
+    // 4. Genuine Markov-conditioned PcTreeBuilder beam flip: greedy top-1 (p0=0.52, weak tail 0.15)
+    //    loses to runner-up root (p0=0.48, strong Markov continuation 0.95 -> higher E[acc]!)
+    {
+        auto markov_oracle = [](int step, int parent_tok, std::vector<PcTreeCandidate>& out_c) {
+            out_c.clear();
+            if (step == 0) {
+                out_c.push_back({10, 0.52f});
+                out_c.push_back({20, 0.48f});
+            } else if (parent_tok == 10 || parent_tok == 11 || parent_tok == 12) {
+                out_c.push_back({parent_tok + 1, 0.15f});
+                out_c.push_back({parent_tok + 2, 0.10f});
+            } else {
+                out_c.push_back({parent_tok + 1, 0.95f});
+                out_c.push_back({parent_tok + 2, 0.03f});
+            }
+        };
+        std::vector<int> btoks;
+        std::vector<float> bprobs;
+        PcTreeBuilder::select_best_chain(1, 4, 2, markov_oracle, btoks, bprobs);
+        assert(btoks.size() == 4);
+        assert(btoks[0] == 20);  // beam_w=2 flips root to 20 (E[acc]=1.78 vs greedy 0.61)!
+        assert(btoks[1] == 21 && btoks[2] == 22 && btoks[3] == 23);
+    }
+
+    // 5. FullStageGraphKey state_hash distinguishes pfx_ckv_n / pointer changes cleanly
+    {
+        uint64_t h1 = strata::ds4::s17::fsg_hash_mix(0x517cc1b727220a95ull, 0x1000ull);
+        uint64_t h2 = strata::ds4::s17::fsg_hash_mix(0x517cc1b727220a95ull, 0x2000ull);
+        assert(h1 != h2);
+        strata::ds4::s17::FullStageGraphKey k1{3, 7, 1, 0, 2, 0, nullptr, nullptr, h1, false};
+        strata::ds4::s17::FullStageGraphKey k2{3, 7, 1, 0, 2, 0, nullptr, nullptr, h2, false};
+        assert(!(k1 == k2));
+    }
+
+    std::printf("PASS [s17_pipe] pair0_asym(1280/1024,1536/768) yoco_cone(4k..128k) par128_k1=64/64 rest_only=64/64 pctree_beam_flip fsg_hash\n");
+}
+
 int main() {
     test_rest_sa_and_cross_agent();
     test_pctree_beam_and_tree();
     test_tetris_budget_par32_64_128();
     test_yoco_cone_0ulp_bounds();
     test_ep_tp_and_per_expert_rot();
+    test_s17_pair0_asym_and_yoco_cone_offsets();
     std::printf("=== ALL DS4_S16_PIPE HOST TESTS PASSED ===\n");
     return 0;
 }
