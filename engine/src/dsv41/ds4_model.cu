@@ -919,7 +919,6 @@ struct Chunk {
     cublasHandle_t blas = nullptr;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     cublasLtHandle_t lt = nullptr;
-    uint8_t* lt_ws = nullptr;
     size_t lt_ws_bytes = 0;
     struct LtAlgoEntry {
         bool use_lt = false;
@@ -6064,9 +6063,6 @@ struct Model::Impl {
                     c.ffn_borrow_bytes = 0;
                 }
             }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-            if (c.lt_ws_bytes > 0) put(c.lt_ws, c.lt_ws_bytes);
-#endif
         }
         return off;
     }
@@ -6219,6 +6215,27 @@ struct Model::Impl {
             return (size_t) std::clamp(mb, 0, 64) << 20;
         }();
         return b;
+    }
+    // Zero-VRAM transient cuBLASLt workspace borrowed strictly from unused bytes of c.w16 (proven single-call scratch).
+    static void lt_ws_slice(const Chunk& c, const uint16_t* w16, int n, int ldw, const uint16_t* x16, int rows,
+                            int ldx, const float* y, int ldy, void*& ws_ptr, size_t& ws_avail) {
+        ws_ptr = nullptr;
+        ws_avail = 0u;
+        if (c.w16 == nullptr || c.w16_elems == 0 || c.lt_ws_bytes == 0 || n <= 0 || rows <= 0 || ldw <= 0 ||
+            ldx <= 0 || ldy <= 0)
+            return;
+        const uintptr_t b0 = (uintptr_t) c.w16;
+        const uintptr_t b1 = b0 + c.w16_elems * sizeof(uint16_t);
+        auto overlaps = [](uintptr_t a0, uintptr_t a1, uintptr_t c0, uintptr_t c1) { return a0 < c1 && c0 < a1; };
+        const uintptr_t wa = (uintptr_t) w16, wb = wa + (size_t) n * (size_t) ldw * sizeof(uint16_t);
+        const uintptr_t xa = (uintptr_t) x16, xb = xa + (size_t) rows * (size_t) ldx * sizeof(uint16_t);
+        const uintptr_t ya = (uintptr_t) y, yb = ya + (size_t) rows * (size_t) ldy * sizeof(float);
+        uintptr_t cand0 = b0;
+        if (overlaps(wa, wb, b0, b1)) cand0 = (wb + 255u) & ~(uintptr_t) 255u;
+        if (cand0 >= b1) return;
+        if (overlaps(wa, wb, cand0, b1) || overlaps(xa, xb, cand0, b1) || overlaps(ya, yb, cand0, b1)) return;
+        ws_ptr = (void*) cand0;
+        ws_avail = std::min<size_t>((size_t) (b1 - cand0), c.lt_ws_bytes);
     }
 #endif
     bool alloc_chunks(std::string& err) {
@@ -6515,7 +6532,9 @@ struct Model::Impl {
                         cudaEventElapsedTime(&ms_ex, ev0, ev1);
                         float best_ms = ms_ex * 0.96f;  // Require >=4% speedup to adopt Lt
 
-                        const size_t max_ws = (c.lt_ws != nullptr) ? c.lt_ws_bytes : 0u;
+                        void* lt_ws_ptr = nullptr;
+                        size_t max_ws = 0u;
+                        lt_ws_slice(c, w16, n, ldw, x16, rows, ldx, y, ldy, lt_ws_ptr, max_ws);
                         cublasLtMatmulPreference_t pref = nullptr;
                         if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
                             cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws));
@@ -6539,7 +6558,7 @@ struct Model::Impl {
                                         if (cublasLtMatmulAlgoCheck(c.lt, desc, lA, lB, lC, lC, &cand, &chk) != CUBLAS_STATUS_SUCCESS ||
                                             chk.state != CUBLAS_STATUS_SUCCESS || chk.workspaceSize > max_ws)
                                             continue;
-                                        void* ws_p = chk.workspaceSize > 0 ? (void*) c.lt_ws : nullptr;
+                                        void* ws_p = chk.workspaceSize > 0 ? lt_ws_ptr : nullptr;
                                         const size_t ws_n = chk.workspaceSize > 0 ? max_ws : 0u;
                                         if (cublasLtMatmul(c.lt, desc, &alpha, w16, lA, x16, lB, &beta, y, lC, y, lC, &cand, ws_p, ws_n, st) != CUBLAS_STATUS_SUCCESS)
                                             continue;
@@ -6574,9 +6593,11 @@ struct Model::Impl {
                     // Run clean final pass using winning algo so y is exact
                     if (it->second.use_lt) {
                         const auto& e = it->second;
-                        const size_t ws_avail = (c.lt_ws != nullptr) ? c.lt_ws_bytes : 0u;
+                        void* ws_base = nullptr;
+                        size_t ws_avail = 0u;
+                        lt_ws_slice(c, w16, n, ldw, x16, rows, ldx, y, ldy, ws_base, ws_avail);
                         if (e.ws_bytes <= ws_avail) {
-                            void* ws_p = e.ws_bytes > 0 ? (void*) c.lt_ws : nullptr;
+                            void* ws_p = e.ws_bytes > 0 ? ws_base : nullptr;
                             const size_t ws_n = e.ws_bytes > 0 ? ws_avail : 0u;
                             if (cublasLtMatmul(c.lt, e.desc, &alpha, w16, e.lA, x16, e.lB, &beta, y, e.lC, y, e.lC, &e.algo, ws_p, ws_n, st) == CUBLAS_STATUS_SUCCESS)
                                 return true;
@@ -6584,9 +6605,11 @@ struct Model::Impl {
                     }
                 } else if (it != c.lt_cache.end() && it->second.use_lt) {
                     const auto& e = it->second;
-                    const size_t ws_avail = (c.lt_ws != nullptr) ? c.lt_ws_bytes : 0u;
+                    void* ws_base = nullptr;
+                    size_t ws_avail = 0u;
+                    lt_ws_slice(c, w16, n, ldw, x16, rows, ldx, y, ldy, ws_base, ws_avail);
                     if (e.ws_bytes <= ws_avail) {
-                        void* ws_p = e.ws_bytes > 0 ? (void*) c.lt_ws : nullptr;
+                        void* ws_p = e.ws_bytes > 0 ? ws_base : nullptr;
                         const size_t ws_n = e.ws_bytes > 0 ? ws_avail : 0u;
                         if (cublasLtMatmul(c.lt, e.desc, &alpha, w16, e.lA, x16, e.lB, &beta, y, e.lC, y, e.lC, &e.algo, ws_p, ws_n, st) == CUBLAS_STATUS_SUCCESS)
                             return true;
@@ -7296,7 +7319,7 @@ struct Model::Impl {
     // into its ring slot once that slot's last use is queued: the copy stream waits for it) as far as they can go now
     bool flow_pump(Chunk& c, std::string& err) {
         const size_t end = c.base + c.items.size();
-        IoQueue::Job jobs[12];
+        std::vector<IoQueue::Job> jobs((size_t) std::max(12, 3 * std::max(1, NH)));
         while (c.n_read < end) {
             Chunk::Item& it = fit(c, c.n_read);
             if (it.after >= 0) {   // layer-major: a slot's expert copied out of it once its reader is done; a slot
@@ -7342,7 +7365,7 @@ struct Model::Impl {
                     j.map = pk.at(l.mx_file[q], j.off);
                     j.keep = it.keep != nullptr ? it.keep + lay.trellis[q] : nullptr;
                 }
-                c.io->push(jobs, nj);
+                c.io->push(jobs.data(), nj);
             } else if (it.stage >= 0) {
                 const int64_t prev = c.stage_item[(size_t) it.stage];
                 if (prev >= 0) {
@@ -7428,7 +7451,7 @@ struct Model::Impl {
                     sb += flow_region(r);
                 }
                 it.left.store(nj, std::memory_order_release);
-                c.io->push(jobs, nj);
+                c.io->push(jobs.data(), nj);
             }
             ++c.n_read;
         }
