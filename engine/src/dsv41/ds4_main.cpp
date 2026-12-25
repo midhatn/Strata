@@ -634,8 +634,12 @@ struct SpanCache {
         const uint8_t* rgb_ptr = !p.rgb.empty() ? p.rgb.data() : tmp.data();
         auto rows = std::make_shared<std::vector<uint16_t>>();
         if (!m.encode_image(rgb_ptr, p.width, p.height, *rows, err)) return nullptr;
+        insert_lru(p.hash, rows);
+        return rows;
+    }
+    void insert_lru(uint64_t hash, const std::shared_ptr<const std::vector<uint16_t>>& rows) {
         const size_t rb = rows->size() * sizeof(uint16_t);
-        q.emplace_front(p.hash, rows);
+        q.emplace_front(hash, rows);
         total_bytes += rb;
         const size_t e_cap = max_entries();
         const size_t b_cap = max_bytes();
@@ -644,7 +648,65 @@ struct SpanCache {
             total_bytes = total_bytes >= tail_b ? (total_bytes - tail_b) : 0u;
             q.pop_back();
         }
-        return rows;
+    }
+    bool get_batch(strata::ds4::Model& m, const std::vector<const Pic*>& want,
+                   std::vector<std::shared_ptr<const std::vector<uint16_t>>>& out, std::string& err) {
+        out.assign(want.size(), nullptr);
+        if (want.empty()) return true;
+        std::vector<size_t> miss_uniq;
+        std::vector<std::vector<size_t>> miss_slots;
+        for (size_t wi = 0; wi < want.size(); ++wi) {
+            const Pic& p = *want[wi];
+            bool hit = false;
+            for (size_t i = 0; i < q.size(); ++i) {
+                if (q[i].first == p.hash) {
+                    auto r = q[i].second;
+                    q.erase(q.begin() + (long) i);
+                    q.emplace_front(p.hash, r);
+                    out[wi] = std::move(r);
+                    hit = true;
+                    break;
+                }
+            }
+            if (hit) continue;
+            bool dup = false;
+            for (size_t ui = 0; ui < miss_uniq.size(); ++ui) {
+                if (want[miss_uniq[ui]]->hash == p.hash) {
+                    miss_slots[ui].push_back(wi);
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                miss_uniq.push_back(wi);
+                miss_slots.push_back({wi});
+            }
+        }
+        if (miss_uniq.empty()) return true;
+        if (miss_uniq.size() == 1) {
+            const size_t wi = miss_uniq[0];
+            auto r = get(m, *want[wi], err);
+            if (!r) return false;
+            for (size_t slot : miss_slots[0]) out[slot] = r;
+            return true;
+        }
+        std::vector<std::vector<uint8_t>> tmps(miss_uniq.size());
+        std::vector<strata::ds4::Model::ImagePixels> batch(miss_uniq.size());
+        for (size_t ui = 0; ui < miss_uniq.size(); ++ui) {
+            const Pic& p = *want[miss_uniq[ui]];
+            if (!load_pic_rgb(p, tmps[ui], err)) return false;
+            batch[ui].rgb = !p.rgb.empty() ? p.rgb.data() : tmps[ui].data();
+            batch[ui].width = p.width;
+            batch[ui].height = p.height;
+        }
+        std::vector<std::vector<uint16_t>> spans_raw;
+        if (!m.encode_images(batch, spans_raw, err)) return false;
+        for (size_t ui = 0; ui < miss_uniq.size(); ++ui) {
+            auto rows = std::make_shared<std::vector<uint16_t>>(std::move(spans_raw[ui]));
+            insert_lru(want[miss_uniq[ui]]->hash, rows);
+            for (size_t slot : miss_slots[ui]) out[slot] = rows;
+        }
+        return true;
     }
 };
 
@@ -1550,17 +1612,23 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         if (!pics.empty()) {
             std::vector<strata::ds4::Image> imgs;
             const double te = now_ms();
-            int encoded = 0;
+            std::vector<Pic*> need_pics;
+            std::vector<const Pic*> need_c;
             for (Pic& q : pics) {
                 for (const Pic& x : held)
                     if (x.start == q.start && x.hash == q.hash && x.hash_kind == q.hash_kind) q.len = x.len;
                 if (q.len > 0 && (size_t) q.start + q.len <= from) continue;
-                std::shared_ptr<const std::vector<uint16_t>> rows = spans.get(m, q, err);
-                if (!rows) {
-                    ok = false;
-                    break;
-                }
-                ++encoded;
+                need_pics.push_back(&q);
+                need_c.push_back(&q);
+            }
+            std::vector<std::shared_ptr<const std::vector<uint16_t>>> batch_rows;
+            if (!spans.get_batch(m, need_c, batch_rows, err)) {
+                ok = false;
+            }
+            const int encoded = ok ? (int) need_pics.size() : 0;
+            for (size_t ni = 0; ok && ni < need_pics.size(); ++ni) {
+                Pic& q = *need_pics[ni];
+                auto rows = batch_rows[ni];
                 q.len = rows->size() / (size_t) m.dim();
                 bool fits = (size_t) q.start + q.len <= r.ids.size() - 1;
                 for (size_t i = 0; fits && i < q.len; ++i) fits = r.ids[(size_t) q.start + i] == img_tok;
@@ -1570,7 +1638,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     ok = false;
                     break;
                 }
-                imgs.push_back({q.start, rows});
+                imgs.push_back({q.start, std::move(rows)});
             }
             if (ok) {
                 P.imgs = std::move(imgs);
@@ -4218,22 +4286,50 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::vector<strata::ds4::Image> imgs;
-        for (const Pic& q : pics) {
-            std::vector<uint8_t> tmp;
-            if (!load_pic_rgb(q, tmp, err)) {
-                std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
-                return 1;
+        if (pics.size() > 1) {
+            std::vector<std::vector<uint8_t>> tmps(pics.size());
+            std::vector<strata::ds4::Model::ImagePixels> batch(pics.size());
+            for (size_t i = 0; i < pics.size(); ++i) {
+                if (!load_pic_rgb(pics[i], tmps[i], err)) {
+                    std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
+                    return 1;
+                }
+                batch[i].rgb = !pics[i].rgb.empty() ? pics[i].rgb.data() : tmps[i].data();
+                batch[i].width = pics[i].width;
+                batch[i].height = pics[i].height;
             }
-            const uint8_t* rgb_ptr = !q.rgb.empty() ? q.rgb.data() : tmp.data();
-            auto rows = std::make_shared<std::vector<uint16_t>>();
+            std::vector<std::vector<uint16_t>> spans_raw;
             const double te = now_ms();
-            if (!m.encode_image(rgb_ptr, q.width, q.height, *rows, err)) {
+            if (!m.encode_images(batch, spans_raw, err)) {
                 std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
                 return 1;
             }
-            std::fprintf(stderr, "picture at %lld: %d x %d pixels, %zu tokens, %.0f ms\n", (long long) q.start, q.width,
-                         q.height, rows->size() / (size_t) m.dim(), now_ms() - te);
-            imgs.push_back({q.start, rows});
+            const double dt = now_ms() - te;
+            for (size_t i = 0; i < pics.size(); ++i) {
+                auto rows = std::make_shared<std::vector<uint16_t>>(std::move(spans_raw[i]));
+                std::fprintf(stderr, "picture at %lld: %d x %d pixels, %zu tokens (batched %zu in %.0f ms)\n",
+                             (long long) pics[i].start, pics[i].width, pics[i].height,
+                             rows->size() / (size_t) m.dim(), pics.size(), dt);
+                imgs.push_back({pics[i].start, std::move(rows)});
+            }
+        } else {
+            for (const Pic& q : pics) {
+                std::vector<uint8_t> tmp;
+                if (!load_pic_rgb(q, tmp, err)) {
+                    std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
+                    return 1;
+                }
+                const uint8_t* rgb_ptr = !q.rgb.empty() ? q.rgb.data() : tmp.data();
+                auto rows = std::make_shared<std::vector<uint16_t>>();
+                const double te = now_ms();
+                if (!m.encode_image(rgb_ptr, q.width, q.height, *rows, err)) {
+                    std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
+                    return 1;
+                }
+                std::fprintf(stderr, "picture at %lld: %d x %d pixels, %zu tokens, %.0f ms\n", (long long) q.start,
+                             q.width, q.height, rows->size() / (size_t) m.dim(), now_ms() - te);
+                imgs.push_back({q.start, std::move(rows)});
+            }
         }
         m.set_images(std::move(imgs));
     }

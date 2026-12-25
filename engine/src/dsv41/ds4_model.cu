@@ -16,6 +16,7 @@
 #include "ds4_kv_subarena.hpp"
 #include "ds4_vram_s16.cuh"
 #include "ds4_vram_s17.cuh"
+#include "ds4_idx_split_s17.cuh"
 #include "ds4_d2h_guard.cuh"
 #include "ds4_mtp_graph_policy.hpp"
 #include "ds4_markov_q8_share.cuh"
@@ -908,6 +909,8 @@ struct Dev {
     // Wave S16: NVLink TP=2 P2P sync flags (allocated via raw cudaMalloc, peer-accessible)
     unsigned* s16_flags = nullptr;
     unsigned s16_chunk_seq = 0;
+    // Wave S17: DS4_TP_IDX_SPLIT=1 bidirectional NVLink Top-K/cand scratch (0 B VRAM when OFF, 2.50 MiB/dev when ON)
+    strata::ds4::idx_s17::SplitScratch idx_split;
 #if STRATA_DS4_HAS_VMM
     // DS4_DENSE_SLAB=1: VMM-backed 256B-aligned bump arena eliminating CUDA >1 MiB -> 2 MiB page rounding waste
     struct VmmArena {
@@ -4035,6 +4038,188 @@ struct Model::Impl {
         static const bool on = std::getenv("DS4_DSPARK_DENSE_Q5K") != nullptr && std::atoi(std::getenv("DS4_DSPARK_DENSE_Q5K")) != 0;
         return on;
     }
+    static bool tp_idx_split_on() {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        static const bool on =
+            std::getenv("DS4_TP_IDX_SPLIT") != nullptr && std::atoi(std::getenv("DS4_TP_IDX_SPLIT")) != 0;
+        return on;
+#else
+        return false;
+#endif
+    }
+    static int tp_idx_split_min_clen() {
+        static const int v = [] {
+            const char* e = std::getenv("DS4_TP_IDX_SPLIT_MIN");
+            return (e != nullptr && std::atoi(e) > 0) ? std::max(1024, std::atoi(e)) : 16384;
+        }();
+        return v;
+    }
+    static bool topk_sort_flag() {
+        static const bool on = [] {
+            const char* e = std::getenv("DS4_TOPK_SORT");
+            return e != nullptr && std::strcmp(e, "0") != 0;
+        }();
+        return on;
+    }
+    bool tp_idx_split_grp(int grp) const {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if (!tp_idx_split_on() || tp_idx0_on() || !o.threads || grp < 0 || (size_t) grp >= groups.size()) return false;
+        const Group& G = groups[(size_t) grp];
+        return G.mem.size() == 2 && G.p2p_ok &&
+               devs[(size_t) G.mem[0]].idx_split.buf != nullptr &&
+               devs[(size_t) G.mem[1]].idx_split.buf != nullptr;
+#else
+        (void) grp;
+        return false;
+#endif
+    }
+    bool tp_idx_split_can_run(int grp, int clen_max, bool cand_src, cudaStream_t s) const {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if (!tp_idx_split_grp(grp) || clen_max < tp_idx_split_min_clen()) return false;
+        if (g.ix_topk <= 0 || g.ix_topk > strata::ds4::idx_s17::kMaxTopK) return false;
+        if (cand_src && (g.cand_topk <= 0 || g.cand_topk > strata::ds4::idx_s17::kMaxCandK || g.cand_blk <= 0 ||
+                         (256 % g.cand_blk) != 0))
+            return false;
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(s, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) return false;
+        return true;
+#else
+        (void) grp; (void) clen_max; (void) cand_src; (void) s;
+        return false;
+#endif
+    }
+    bool run_tp_idx_split_core(const Layer& l, int mi, const float* iq, const float* iw, const void* ik,
+                               const void* pfx_ik, int pfx_ik_n, const KeyRows* krows_in, int T, const Rows& lim_in,
+                               float* scores, long long ss, float* bm, long long bm_ss, int* cand_out, int* topk_out,
+                               cudaStream_t s, std::string& err) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        const Group& G = groups[(size_t) l.grp];
+        Dev& d0 = devs[(size_t) G.mem[0]];
+        Dev& d1 = devs[(size_t) G.mem[1]];
+        auto& self = (mi == 0) ? d0.idx_split : d1.idx_split;
+        auto& peer = (mi == 0) ? d1.idx_split : d0.idx_split;
+        const int k_st = g.ix_topk;
+        const int ck_st = g.cand_topk;
+        const int blk = std::max(1, g.cand_blk);
+        const bool sort_on = topk_sort_flag();
+        for (int sub0 = 0; sub0 < T; sub0 += strata::ds4::idx_s17::kMaxSplitT) {
+            const int ns = std::min(strata::ds4::idx_s17::kMaxSplitT, T - sub0);
+            Rows lim_s{};
+            int clen_s = 0;
+            for (int t = 0; t < ns; ++t) {
+                const int nt = lim_in.gen != 0 ? (int) ((lim_in.p0 + sub0 + t + 1) / std::max(1, lim_in.R))
+                                               : lim_in.n[sub0 + t];
+                const int kt = lim_in.gen != 0 ? std::min(lim_in.kcap, nt) : lim_in.k[sub0 + t];
+                lim_s.n[t] = nt;
+                lim_s.k[t] = kt;
+                if (nt > clen_s) clen_s = nt;
+            }
+            if (clen_s <= 0) continue;
+            const float* iq_s = iq + (size_t) sub0 * (size_t) g.ix_heads * (size_t) g.ix_hd;
+            const float* iw_s = iw + (size_t) sub0 * 64;
+            int* cand_s = cand_out != nullptr ? cand_out + (size_t) sub0 * cand_stride() : nullptr;
+            int* topk_s = topk_out + (size_t) sub0 * topk_stride();
+            KeyRows kr_s{};
+            if (krows_in != nullptr) {
+                for (int t = 0; t < ns; ++t) {
+                    kr_s.p[t] = krows_in->p[sub0 + t];
+                    kr_s.pfx[t] = krows_in->pfx[sub0 + t];
+                    kr_s.pfx_n[t] = krows_in->pfx_n[sub0 + t];
+                }
+            }
+            const int mid = (clen_s / 2) & ~255;
+            if (mid <= 0 || mid >= clen_s) {
+                if (krows_in != nullptr) {
+                    if (!index_score_rows(iq_s, iw_s, kr_s, g.ix_heads, g.ix_hd, ns, clen_s, nullptr, 0, 1, lim_s,
+                                          scores, ss, s)) {
+                        err = "DS4_TP_IDX_SPLIT: index_score_rows fallback refused";
+                        return false;
+                    }
+                } else {
+                    index_score(iq_s, iw_s, ik, g.ix_heads, g.ix_hd, ns, clen_s, nullptr, 0, 1, lim_s, scores, ss, s,
+                                kKvFp4p, pfx_ik, pfx_ik_n);
+                }
+                if (l.cand_src) {
+                    Rows cr = lim_s;
+                    for (int t = 0; t < ns; ++t) cr.k[t] = ck_st;
+                    cand_blocks_and_topk(scores, ss, ns, cr, lim_s, blk, bm, bm_ss, cand_s, (int) cand_stride(), topk_s,
+                                         (int) topk_stride(), s);
+                } else {
+                    topk(scores, ss, ns, lim_s, nullptr, 0, 1, topk_s, (int) topk_stride(), s);
+                }
+                continue;
+            }
+            const int pos_beg = (mi == 0) ? 0 : mid;
+            const int pos_end = (mi == 0) ? mid : clen_s;
+            if (krows_in != nullptr) {
+                if (!index_score_rows_slice(iq_s, iw_s, kr_s, g.ix_heads, g.ix_hd, ns, pos_beg, pos_end, nullptr, 0, 1,
+                                            lim_s, scores, ss, s)) {
+                    err = "DS4_TP_IDX_SPLIT: index_score_rows_slice refused";
+                    return false;
+                }
+            } else {
+                index_score_slice(iq_s, iw_s, ik, g.ix_heads, g.ix_hd, ns, pos_beg, pos_end, nullptr, 0, 1, lim_s,
+                                  scores, ss, s, kKvFp4p, pfx_ik, pfx_ik_n);
+            }
+            Rows r0{}, r1{}, rb0{}, rb1{};
+            const int mid_blk = mid / blk;
+            for (int t = 0; t < ns; ++t) {
+                const int n0 = std::min(lim_s.n[t], mid);
+                const int n1 = std::max(0, lim_s.n[t] - mid);
+                r0.n[t] = n0;
+                r0.k[t] = std::min(k_st, n0);
+                r1.n[t] = n1;
+                r1.k[t] = std::min(k_st, n1);
+                if (l.cand_src) {
+                    const int nb0 = (n0 + blk - 1) / blk;
+                    const int nb1 = (n1 + blk - 1) / blk;
+                    rb0.n[t] = nb0;
+                    rb0.k[t] = std::min(ck_st, nb0);
+                    rb1.n[t] = nb1;
+                    rb1.k[t] = std::min(ck_st, nb1);
+                }
+            }
+            const Rows& r_self = (mi == 0) ? r0 : r1;
+            topk_vals(scores, ss, ns, r_self, pos_beg, nullptr, 0, 1, self.idx_self(), self.val_self(), k_st, s);
+            if (l.cand_src) {
+                block_max_slice(scores, ss, ns, lim_s, pos_beg, pos_end, blk, bm, bm_ss, s);
+                const Rows& rb_self = (mi == 0) ? rb0 : rb1;
+                topk_vals(bm, bm_ss, ns, rb_self, (mi == 0) ? 0 : mid_blk, nullptr, 0, 1, self.cidx_self(),
+                          self.cval_self(), ck_st, s);
+            }
+            const unsigned seq = ++self.seq;
+            const size_t n_top = (size_t) ns * (size_t) k_st;
+            const size_t n_cand = l.cand_src ? (size_t) ns * (size_t) ck_st : 0u;
+            strata::ds4::idx_s17::s17_p2p_idx_exchange_k<<<1, 256, 0, s>>>(
+                reinterpret_cast<const uint32_t*>(self.idx_self()), reinterpret_cast<const uint32_t*>(self.val_self()),
+                reinterpret_cast<uint32_t*>(peer.idx_peer()), reinterpret_cast<uint32_t*>(peer.val_peer()), n_top,
+                l.cand_src ? reinterpret_cast<const uint32_t*>(self.cidx_self()) : nullptr,
+                l.cand_src ? reinterpret_cast<const uint32_t*>(self.cval_self()) : nullptr,
+                l.cand_src ? reinterpret_cast<uint32_t*>(peer.cidx_peer()) : nullptr,
+                l.cand_src ? reinterpret_cast<uint32_t*>(peer.cval_peer()) : nullptr, n_cand,
+                peer.flags + 0, self.flags + 0, peer.flags + 1, self.flags + 1, seq);
+            const int* i0 = (mi == 0) ? self.idx_self() : self.idx_peer();
+            const float* v0 = (mi == 0) ? self.val_self() : self.val_peer();
+            const int* i1 = (mi == 0) ? self.idx_peer() : self.idx_self();
+            const float* v1 = (mi == 0) ? self.val_peer() : self.val_self();
+            topk_merge2(i0, v0, k_st, i1, v1, k_st, ns, r0, r1, k_st, topk_s, (int) topk_stride(), s, sort_on);
+            if (l.cand_src) {
+                const int* ci0 = (mi == 0) ? self.cidx_self() : self.cidx_peer();
+                const float* cv0 = (mi == 0) ? self.cval_self() : self.cval_peer();
+                const int* ci1 = (mi == 0) ? self.cidx_peer() : self.cidx_self();
+                const float* cv1 = (mi == 0) ? self.cval_peer() : self.cval_self();
+                topk_merge2(ci0, cv0, ck_st, ci1, cv1, ck_st, ns, rb0, rb1, ck_st, cand_s, (int) cand_stride(), s,
+                            sort_on);
+            }
+        }
+        return true;
+#else
+        (void) l; (void) mi; (void) iq; (void) iw; (void) ik; (void) pfx_ik; (void) pfx_ik_n; (void) krows_in;
+        (void) T; (void) lim_in; (void) scores; (void) ss; (void) bm; (void) bm_ss; (void) cand_out; (void) topk_out;
+        (void) s; (void) err;
+        return false;
+#endif
+    }
     static bool dspark_dense_q8_on() {
         static const bool on = std::getenv("DS4_DSPARK_DENSE_Q8") != nullptr && std::atoi(std::getenv("DS4_DSPARK_DENSE_Q8")) != 0;
         return on;
@@ -5840,7 +6025,22 @@ struct Model::Impl {
                             CK(cudaMemset(d0.s16_flags, 0, (size_t) strata::ds4::vram_s16::kNumFlags * sizeof(unsigned)));
                             cudaSetDevice(d1.id);
                             CK(cudaMemset(d1.s16_flags, 0, (size_t) strata::ds4::vram_s16::kNumFlags * sizeof(unsigned)));
+                            if (tp_idx_split_on() && !tp_idx0_on() && G.mem.size() == 2) {
+                                if (!dalloc(d0, d0.idx_split.buf, strata::ds4::idx_s17::kBufU32, err) ||
+                                    !dalloc(d0, d0.idx_split.flags, 2, err) ||
+                                    !dalloc(d1, d1.idx_split.buf, strata::ds4::idx_s17::kBufU32, err) ||
+                                    !dalloc(d1, d1.idx_split.flags, 2, err))
+                                    return false;
+                                cudaSetDevice(d0.id);
+                                CK(cudaMemset(d0.idx_split.flags, 0, 2 * sizeof(unsigned)));
+                                cudaSetDevice(d1.id);
+                                CK(cudaMemset(d1.idx_split.flags, 0, 2 * sizeof(unsigned)));
+                            }
                         }
+                        if (tp_idx_split_on() && !tp_idx0_on() && G.mem.size() == 2)
+                            std::fprintf(stderr, "ds4: DS4_TP_IDX_SPLIT=1 active on group %zu (%.2f MiB/dev, min_clen=%d)\n",
+                                         (size_t) (&G - groups.data()),
+                                         (double) strata::ds4::idx_s17::kBufBytes / 1048576.0, tp_idx_split_min_clen());
                     }
                 }
             }
@@ -15119,6 +15319,43 @@ struct Model::Impl {
         put(img_mark[2].data());
         return true;
     }
+    bool encode_images(const std::vector<Model::ImagePixels>& imgs_in, std::vector<std::vector<uint16_t>>& spans,
+                       std::string& err) {
+        if (img_tok < 0) {
+            err = "this model has no vision tower (or it is off)";
+            return false;
+        }
+        spans.clear();
+        if (imgs_in.empty()) return true;
+        std::vector<VisionTower::BatchImage> b_in(imgs_in.size());
+        for (size_t i = 0; i < imgs_in.size(); ++i) {
+            b_in[i].rgb = imgs_in[i].rgb;
+            b_in[i].width = imgs_in[i].width;
+            b_in[i].height = imgs_in[i].height;
+        }
+        std::vector<VisionTower::BatchOut> b_out;
+        if (!vt.encode_batch(b_in, b_out, err)) return false;
+        const size_t D = (size_t) g.dim;
+        spans.resize(b_out.size());
+        for (size_t bi = 0; bi < b_out.size(); ++bi) {
+            const int nh = b_out[bi].n_h, nw = b_out[bi].n_w;
+            const auto& rows = b_out[bi].rows;
+            auto& sp = spans[bi];
+            sp.resize(((size_t) nh * (nw + 1) + 2) * D);
+            uint16_t* o = sp.data();
+            auto put = [&](const uint16_t* r) {
+                std::memcpy(o, r, D * 2);
+                o += D;
+            };
+            put(img_mark[0].data());
+            for (int i = 0; i < nh; ++i) {
+                for (int j = 0; j < nw; ++j) put(rows.data() + ((size_t) i * nw + j) * D);
+                put(img_mark[1].data());
+            }
+            put(img_mark[2].data());
+        }
+        return true;
+    }
     // the row of a picture's span at position p (null: p is in none)
     const uint16_t* image_row(int64_t p) const {
         if (imgs.empty()) return nullptr;
@@ -20923,19 +21160,30 @@ struct Model::Impl {
                     const long long bm_ss_dyn =
                         l.cand_src ? (long long) (((size_t) ((clen_max + std::max(1, g.cand_blk) - 1) / std::max(1, g.cand_blk)) + 63u) & ~(size_t) 63u)
                                    : 0ll;
+                    const bool sym_ix = tp_idx_split_grp(l.grp);
                     int ix_slab = c.AI;
+                    size_t sym_borrow_bytes = c.ffn_borrow_bytes;
+                    if (sym_ix) {
+                        const Group& G = groups[(size_t) l.grp];
+                        const Chunk& c0 = *chunks[(size_t) G.mem[0]];
+                        const Chunk& c1 = *chunks[(size_t) G.mem[1]];
+                        ix_slab = std::min(c0.AI, c1.AI);
+                        sym_borrow_bytes = (c0.ffn_borrow_base != nullptr && c1.ffn_borrow_base != nullptr)
+                                               ? std::min(c0.ffn_borrow_bytes, c1.ffn_borrow_bytes)
+                                               : 0u;
+                    }
                     float* ix_iq = c.iq;
                     float* ix_scores = c.scores;
                     float* ix_bm = c.bm;
                     long long ix_ss = ss_dyn <= ss ? ss_dyn : ss;
                     long long ix_bm_ss = (l.cand_src && bm_ss_dyn <= (long long) bm_stride()) ? bm_ss_dyn : (long long) bm_stride();
                     size_t ix_borrow_used = 0;
-                    if (borrow_ix_on && c.ffn_borrow_base != nullptr && c.ffn_borrow_bytes > 4096) {
+                    if (borrow_ix_on && c.ffn_borrow_base != nullptr && sym_borrow_bytes > 4096) {
                         const size_t row_iq_b = (size_t) g.ix_heads * (size_t) g.ix_hd * sizeof(float);
                         const size_t row_sc_b = (size_t) ss_dyn * sizeof(float);
                         const size_t row_bm_b = l.cand_src ? (size_t) bm_ss_dyn * sizeof(float) : 0u;
                         const size_t bpr = row_iq_b + row_sc_b + row_bm_b;
-                        const size_t usable = c.ffn_borrow_bytes - 1024u;
+                        const size_t usable = sym_borrow_bytes - 1024u;
                         int cand_slab = (bpr > 0) ? (int) std::min<size_t>((size_t) std::min(T, 256), usable / bpr) : 0;
                         if (cand_slab >= 32) cand_slab = (cand_slab / 16) * 16;
                         else if (cand_slab >= 16) cand_slab = (cand_slab / 8) * 8;
@@ -20950,7 +21198,7 @@ struct Model::Impl {
                             }
                             ix_scores = (float*) (base + off);
                             off += align256((size_t) cand_slab * row_sc_b);
-                            if (off <= c.ffn_borrow_bytes) {
+                            if (off <= sym_borrow_bytes) {
                                 ix_slab = cand_slab;
                                 ix_ss = ss_dyn;
                                 ix_bm_ss = bm_ss_dyn;
@@ -21017,16 +21265,22 @@ struct Model::Impl {
                             Rows tr = lim;
                             tr.gen = 3;
                             topk(ix_scores, ix_ss, na, tr, cd, (int) cand_stride(), g.cand_blk, tk, (int) topk_stride(), s);
+                        } else if (tp_idx_split_can_run(l.grp, nlast, l.cand_src, s)) {
+                            if (!run_tp_idx_split_core(l, mi, ix_iq, iw, ks.ik[(size_t) l.dev], pfx_ik, (int) pfx_ik_n,
+                                                       nullptr, na, lim, ix_scores, ix_ss, ix_bm, ix_bm_ss, cd, tk, s,
+                                                       err))
+                                return false;
                         } else {
                             index_score(ix_iq, iw, ks.ik[(size_t) l.dev], g.ix_heads, g.ix_hd, na, nlast, nullptr, 0, 1,
                                         lim, ix_scores, ix_ss, s, kKvFp4p, pfx_ik, (int) pfx_ik_n);
                             if (l.cand_src) {
                                 Rows cr = lim;
                                 cr.kcap = g.cand_topk;
-                                cand_blocks(ix_scores, ix_ss, na, cr, g.cand_blk, ix_bm, ix_bm_ss, cd,
-                                            (int) cand_stride(), s);
+                                cand_blocks_and_topk(ix_scores, ix_ss, na, cr, lim, g.cand_blk, ix_bm, ix_bm_ss, cd,
+                                                     (int) cand_stride(), tk, (int) topk_stride(), s);
+                            } else {
+                                topk(ix_scores, ix_ss, na, lim, nullptr, 0, 1, tk, (int) topk_stride(), s);
                             }
-                            topk(ix_scores, ix_ss, na, lim, nullptr, 0, 1, tk, (int) topk_stride(), s);
                         }
                     }
                 }
@@ -24176,7 +24430,11 @@ struct Model::Impl {
                     gemv_f16_rows(l.i_wproj, x, (size_t) D, g.ix_heads, D, T,
                                   1.0f / std::sqrt((float) g.ix_hd) / std::sqrt((float) g.ix_heads), d.iw, 64, s);
                     const long long ss = (long long) d.scores_stride;
-                    const int srows = std::max(1, d.scores_rows);
+                    int srows = std::max(1, d.scores_rows);
+                    if (wp.par && tp_idx_split_grp(l.grp)) {
+                        const Group& G = groups[(size_t) l.grp];
+                        srows = std::max(1, std::min(devs[(size_t) G.mem[0]].scores_rows, devs[(size_t) G.mem[1]].scores_rows));
+                    }
                     for (int t0 = 0; t0 < T; t0 += srows) {
                         const int nt = std::min(srows, T - t0);
                         const float* iq_s = d.iq + (size_t) t0 * (size_t) g.ix_heads * (size_t) g.ix_hd;
@@ -24206,18 +24464,27 @@ struct Model::Impl {
                                 clen_s = std::max(clen_s, lim_s.n[t]);
                             }
                             if (clen_s <= 0) continue;
-                            index_score(iq_s, iw_s, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, nt, clen_s, nullptr, 0, 1,
-                                        lim_s, d.scores, ss, s, kKvFp4p, A.pfx_ik, (int) A.pfx_ik_n);
-                            if (l.cand_src) {
-                                Rows cr{};
-                                for (int t = 0; t < nt; ++t) {
-                                    cr.n[t] = lim_s.n[t];
-                                    cr.k[t] = g.cand_topk;
+                            if (wp.par && tp_idx_split_can_run(l.grp, clen_s, l.cand_src, s)) {
+                                if (!run_tp_idx_split_core(l, mi, iq_s, iw_s, (*A.ik)[(size_t) l.dev], A.pfx_ik,
+                                                           (int) A.pfx_ik_n, nullptr, nt, lim_s, d.scores, ss, d.bm,
+                                                           (long long) bm_stride(), cand_s, topk_s, s, err))
+                                    return false;
+                            } else {
+                                index_score(iq_s, iw_s, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, nt, clen_s,
+                                            nullptr, 0, 1, lim_s, d.scores, ss, s, kKvFp4p, A.pfx_ik, (int) A.pfx_ik_n);
+                                if (l.cand_src) {
+                                    Rows cr{};
+                                    for (int t = 0; t < nt; ++t) {
+                                        cr.n[t] = lim_s.n[t];
+                                        cr.k[t] = g.cand_topk;
+                                    }
+                                    cand_blocks_and_topk(d.scores, ss, nt, cr, lim_s, g.cand_blk, d.bm,
+                                                         (long long) bm_stride(), cand_s, (int) cand_stride(), topk_s,
+                                                         (int) topk_stride(), s);
+                                } else {
+                                    topk(d.scores, ss, nt, lim_s, nullptr, 0, 1, topk_s, (int) topk_stride(), s);
                                 }
-                                cand_blocks(d.scores, ss, nt, cr, g.cand_blk, d.bm, (long long) bm_stride(), cand_s,
-                                            (int) cand_stride(), s);
                             }
-                            topk(d.scores, ss, nt, lim_s, nullptr, 0, 1, topk_s, (int) topk_stride(), s);
                         }
                     }
                     }
@@ -24406,7 +24673,11 @@ struct Model::Impl {
                     gemv_f16_rows(l.i_wproj, x, (size_t) D, g.ix_heads, D, T,
                                   1.0f / std::sqrt((float) g.ix_hd) / std::sqrt((float) g.ix_heads), d.iw, 64, s);
                     const long long ss = (long long) d.scores_stride;
-                    const int srows = std::max(1, d.scores_rows);
+                    int srows = std::max(1, d.scores_rows);
+                    if (wp.par && tp_idx_split_grp(l.grp)) {
+                        const Group& G = groups[(size_t) l.grp];
+                        srows = std::max(1, std::min(devs[(size_t) G.mem[0]].scores_rows, devs[(size_t) G.mem[1]].scores_rows));
+                    }
                     for (int b0 = 0; b0 < T; b0 += srows) {
                         const int nb = std::min(srows, T - b0);
                         const float* iq_b = d.iq + (size_t) b0 * (size_t) g.ix_heads * g.ix_hd;
@@ -24436,18 +24707,27 @@ struct Model::Impl {
                             topk(d.scores, ss, nb, tr, cand_b, (int) cand_stride(), g.cand_blk, topk_b, (int) topk_stride(), s);
                         } else {
                             if (clen_b <= 0) continue;
-                            index_score(iq_b, iw_b, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, nb, clen_b, nullptr, 0, 1,
-                                        lim_b, d.scores, ss, s, kKvFp4p, A.pfx_ik, (int) A.pfx_ik_n);
-                            if (l.cand_src) {
-                                Rows cr{};
-                                for (int t = 0; t < nb; ++t) {
-                                    cr.n[t] = lim_b.n[t];
-                                    cr.k[t] = g.cand_topk;
+                            if (wp.par && tp_idx_split_can_run(l.grp, clen_b, l.cand_src, s)) {
+                                if (!run_tp_idx_split_core(l, mi, iq_b, iw_b, (*A.ik)[(size_t) l.dev], A.pfx_ik,
+                                                           (int) A.pfx_ik_n, nullptr, nb, lim_b, d.scores, ss, d.bm,
+                                                           (long long) bm_stride(), cand_b, topk_b, s, err))
+                                    return false;
+                            } else {
+                                index_score(iq_b, iw_b, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, nb, clen_b,
+                                            nullptr, 0, 1, lim_b, d.scores, ss, s, kKvFp4p, A.pfx_ik, (int) A.pfx_ik_n);
+                                if (l.cand_src) {
+                                    Rows cr{};
+                                    for (int t = 0; t < nb; ++t) {
+                                        cr.n[t] = lim_b.n[t];
+                                        cr.k[t] = g.cand_topk;
+                                    }
+                                    cand_blocks_and_topk(d.scores, ss, nb, cr, lim_b, g.cand_blk, d.bm,
+                                                         (long long) bm_stride(), cand_b, (int) cand_stride(), topk_b,
+                                                         (int) topk_stride(), s);
+                                } else {
+                                    topk(d.scores, ss, nb, lim_b, nullptr, 0, 1, topk_b, (int) topk_stride(), s);
                                 }
-                                cand_blocks(d.scores, ss, nb, cr, g.cand_blk, d.bm, (long long) bm_stride(), cand_b,
-                                            (int) cand_stride(), s);
                             }
-                            topk(d.scores, ss, nb, lim_b, nullptr, 0, 1, topk_b, (int) topk_stride(), s);
                         }
                     }
                 }
@@ -24485,7 +24765,11 @@ struct Model::Impl {
         const int D = g.dim, T = mp.T;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
         const long long ss = (long long) d.scores_stride;
-        const int srows = std::max(1, d.scores_rows);
+        int srows = std::max(1, d.scores_rows);
+        if (wp.par && tp_idx_split_grp(l.grp)) {
+            const Group& G = groups[(size_t) l.grp];
+            srows = std::max(1, std::min(devs[(size_t) G.mem[0]].scores_rows, devs[(size_t) G.mem[1]].scores_rows));
+        }
         Rows lim{};
         int clen_max = 0;
         for (int t = 0; t < T; ++t) {
@@ -24570,21 +24854,28 @@ struct Model::Impl {
                 topk(d.scores, ss, nb, tr, cand_b, (int) cand_stride(), g.cand_blk, topk_b, (int) topk_stride(), s);
             } else {
                 if (clen_b <= 0) continue;
-                if (!index_score_rows(iq_b, iw_b, krows, g.ix_heads, g.ix_hd, nb, clen_b, nullptr, 0, 1, lim_b, d.scores,
-                                      ss, s)) {
-                    err = "DS4_MULTI_ATTN: index_score_rows refused";
-                    return false;
-                }
-                if (l.cand_src) {
-                    Rows cr{};
-                    for (int t = 0; t < nb; ++t) {
-                        cr.n[t] = lim_b.n[t];
-                        cr.k[t] = g.cand_topk;
+                if (wp.par && tp_idx_split_can_run(l.grp, clen_b, l.cand_src, s)) {
+                    if (!run_tp_idx_split_core(l, mi, iq_b, iw_b, nullptr, nullptr, 0, &krows, nb, lim_b, d.scores, ss,
+                                               d.bm, (long long) bm_stride(), cand_b, topk_b, s, err))
+                        return false;
+                } else {
+                    if (!index_score_rows(iq_b, iw_b, krows, g.ix_heads, g.ix_hd, nb, clen_b, nullptr, 0, 1, lim_b,
+                                          d.scores, ss, s)) {
+                        err = "DS4_MULTI_ATTN: index_score_rows refused";
+                        return false;
                     }
-                    cand_blocks(d.scores, ss, nb, cr, g.cand_blk, d.bm, (long long) bm_stride(), cand_b,
-                                (int) cand_stride(), s);
+                    if (l.cand_src) {
+                        Rows cr{};
+                        for (int t = 0; t < nb; ++t) {
+                            cr.n[t] = lim_b.n[t];
+                            cr.k[t] = g.cand_topk;
+                        }
+                        cand_blocks_and_topk(d.scores, ss, nb, cr, lim_b, g.cand_blk, d.bm, (long long) bm_stride(),
+                                             cand_b, (int) cand_stride(), topk_b, (int) topk_stride(), s);
+                    } else {
+                        topk(d.scores, ss, nb, lim_b, nullptr, 0, 1, topk_b, (int) topk_stride(), s);
+                    }
                 }
-                topk(d.scores, ss, nb, lim_b, nullptr, 0, 1, topk_b, (int) topk_stride(), s);
             }
         }
         if (idx0_m && mi == 0) {
@@ -28888,6 +29179,10 @@ int Model::image_token() const { return p_->img_tok; }
 int Model::dim() const { return p_->g.dim; }
 bool Model::encode_image(const uint8_t* rgb, int width, int height, std::vector<uint16_t>& span, std::string& err) {
     return p_->encode_image(rgb, width, height, span, err);
+}
+bool Model::encode_images(const std::vector<ImagePixels>& imgs, std::vector<std::vector<uint16_t>>& spans,
+                          std::string& err) {
+    return p_->encode_images(imgs, spans, err);
 }
 void Model::vision_idle() { p_->vt.release_device(); }
 bool Model::vision_lazy() const { return p_->vt.lazy(); }

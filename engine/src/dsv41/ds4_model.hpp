@@ -357,6 +357,14 @@ public:
     /// rows of its span, BF16 [n_h * (n_w + 1) + 2][dim]: image_start, n_h rows of (n_w aligner rows, image_newline),
     /// image_end.
     bool encode_image(const uint8_t* rgb, int width, int height, std::vector<uint16_t>& span, std::string& err);
+    struct ImagePixels {
+        const uint8_t* rgb = nullptr;
+        int width = 0;
+        int height = 0;
+    };
+    /// Batched multi-image encode (0 B extra VRAM, streams vision weights once per super-batch across all images).
+    bool encode_images(const std::vector<ImagePixels>& imgs, std::vector<std::vector<uint16_t>>& spans,
+                       std::string& err);
     /// The pictures of the prompt about to be fed ({}: none): positions inside a span read its rows (and route with
     /// the image bias, and take no part in the Engram n-grams); the rest the embedding table's.
     void set_images(std::vector<Image> images);

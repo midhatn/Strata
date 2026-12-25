@@ -212,6 +212,10 @@ struct KeyRows {
 bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int heads, int hd, int T, int n,
                       const int* cand, int cand_stride, int blk, const Rows& lim, float* out, long long out_stride,
                       cudaStream_t s, int kfmt = kKvFp4p);
+/// (DS4_TP_IDX_SPLIT) Batched KeyRows sub-range scoring [pos_beg, pos_end) into out[t][0 .. (pos_end - pos_beg) - 1].
+bool index_score_rows_slice(const float* q, const float* w, const KeyRows& k_rows, int heads, int hd, int T,
+                            int pos_beg, int pos_end, const int* cand, int cand_stride, int blk, const Rows& lim,
+                            float* out, long long out_stride, cudaStream_t s, int kfmt = kKvFp4p);
 /// The top r.k[t] of vals[t][0, r.n[t]) (row t at vals + t * stride): their positions (unordered; with candidates
 /// cand[t][i / blk] * blk + i % blk) into out[t][0, k).  r.k[t] >= r.n[t] takes them all.
 void topk(const float* vals, long long stride, int T, const Rows& r, const int* cand, int cand_stride, int blk,
@@ -228,6 +232,14 @@ void topk_merge2(const int* idx0, const float* val0, int n0_stride, const int* i
 /// query sees; the block of its newest position is pinned; the top r.k[t] blocks -> out[t] (bm: scratch rows bm_stride).
 void cand_blocks(const float* score, long long stride, int T, const Rows& r, int blk, float* bm, long long bm_stride,
                  int* out, int out_stride, cudaStream_t s);
+/// (DS4_TP_IDX_SPLIT) Block-max over local slice [pos_beg, pos_end) (pos_beg % blk == 0), pinning ONLY the true global
+/// last block (r.n[t] - 1) / blk when it lies inside [pos_beg, pos_end).
+void block_max_slice(const float* score, long long stride, int T, const Rows& r_global, int pos_beg, int pos_end,
+                     int blk, float* bm, long long bm_stride, cudaStream_t s);
+/// (DS4_TOPK_BMAX_PRUNE) cand_blocks + blk_max-pruned exact Top-K reusing L2-hot bm (0 B extra VRAM, 0-ULP bit-exact).
+void cand_blocks_and_topk(const float* score, long long stride, int T, const Rows& r_cand, const Rows& r_topk, int blk,
+                          float* bm, long long bm_stride, int* cand_out, int cand_stride, int* topk_out,
+                          int topk_stride, cudaStream_t s);
 
 /// Sparse attention, query t: heads x d values of q[t] against win rows win0[t] .. win0[t] + nwin[t] - 1 of the window
 /// buffer (d BF16 each) and the nsel[t] compressed rows ckv[sel[t][i]] (format ckv_fmt: the cache's kKvFp4, or kKvBf16);
