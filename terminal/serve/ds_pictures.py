@@ -12,6 +12,7 @@ import io
 import os
 import re
 import struct
+import sys
 import tempfile
 import threading
 import uuid
@@ -96,7 +97,8 @@ PICTURE_FORMATS = ("JPEG", "PNG", "GIF", "BMP", "WEBP", "TIFF", "AVIF")
 PATCH = 14
 MERGE = 3
 MAX_TOKENS = 1024
-MIN_PIXELS = 0
+MIN_PIXELS = 544 * 544  # DeepSeek vision_config.min_pixels (#11415): enlarge smaller images, aspect kept
+_PREP_ENTRY_OVERHEAD_BYTES = 256  # OrderedDict node + key/value tuple overhead per cached picture
 OFF_WORDS = ("off", "no", "false", "0")
 
 
@@ -274,10 +276,10 @@ class DsPictures:
         pass
 
     def unload(self) -> None:
-        pass
+        self.clear_caches()
 
     def stop(self) -> None:
-        pass
+        self.clear_caches()
 
     @staticmethod
     def decode(data: bytes):
@@ -324,22 +326,33 @@ class DsPictures:
                 self._prep_cache.move_to_end(key)
             return val
 
+    @staticmethod
+    def _prep_entry_bytes(key: tuple[bytes, int], val: tuple[int, int, bytes]) -> int:
+        """Account for decoded RGB payload + Python object headers and dict overhead."""
+        return (
+            sys.getsizeof(val[2])
+            + sys.getsizeof(val)
+            + sys.getsizeof(key)
+            + sys.getsizeof(key[0])
+            + _PREP_ENTRY_OVERHEAD_BYTES
+        )
+
     def _cache_put(self, key: tuple[bytes, int], val: tuple[int, int, bytes]) -> None:
         if self._prep_max_entries <= 0 or self._prep_max_bytes <= 0:
             return
-        nbytes = len(val[2])
+        nbytes = self._prep_entry_bytes(key, val)
         if nbytes > self._prep_max_bytes:
             return
         with self._cache_lock:
             old = self._prep_cache.pop(key, None)
             if old is not None:
-                self._prep_bytes -= len(old[2])
+                self._prep_bytes = max(0, self._prep_bytes - self._prep_entry_bytes(key, old))
             while self._prep_cache and (
                 len(self._prep_cache) >= self._prep_max_entries
                 or self._prep_bytes + nbytes > self._prep_max_bytes
             ):
-                _, ev = self._prep_cache.popitem(last=False)
-                self._prep_bytes -= len(ev[2])
+                ev_key, ev = self._prep_cache.popitem(last=False)
+                self._prep_bytes = max(0, self._prep_bytes - self._prep_entry_bytes(ev_key, ev))
             self._prep_cache[key] = val
             self._prep_bytes += nbytes
 

@@ -6707,6 +6707,7 @@ class Service:
             self.stop_ids = set(self.stop_ids) | dsv41_kind.end_ids(tokenizer)
             if isinstance(engine, StrataEngine):
                 engine._model_eos_ids = self.stop_ids.copy()
+            self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + dsv41_kind.literal_tags(tokenizer))
         if self.hy4:
             self.stop_ids |= hy4_kind.end_ids(tokenizer)
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + hy4_kind.literal_tags(tokenizer))
@@ -6769,6 +6770,7 @@ class Service:
             self.parser_cls = dsml.DsmlOutputParser
             self._force_text = dsml.to_dsml_force
             self.stop_ids = set(self.stop_ids) | dsv41_kind.end_ids(self.tok)
+            self.literals = literal_tags(list(getattr(self.tok, "control_tokens", ())) + dsv41_kind.literal_tags(self.tok))
             u_tid = dsv41_kind.user_token_id(self.tok)
             self.dsv41_user_token_id = u_tid
             if u_tid is not None and self.engine is not None:
