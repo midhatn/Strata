@@ -1491,6 +1491,14 @@ struct Model::Impl {
     bool host_free_mtp(const Layer& l) const {
         return l.mtp && l.n_exp > 0 && l.n_vram >= l.n_exp && l.eg < 0;
     }
+    bool host_free_trunk(const Layer& l) const {
+        if (l.mtp || l.cpu_only || l.n_exp <= 0 || l.n_vram < l.n_exp) return false;
+        if (!o.profile.empty() && !o.profile_readonly) return false;
+        if (ahead_mode > 0 && ahead_layer(l, 1) != nullptr) return false;
+        if (lane_class(l.il) >= 0) return false;
+        if (dump_s != nullptr) return false;
+        return true;
+    }
     std::FILE* dump_d = std::getenv("DS4_DSPARK_DUMP") ? std::fopen(std::getenv("DS4_DSPARK_DUMP"), "wb") : nullptr;
     float* h_dump = nullptr;          // (the dump's pinned copies: each block's stream, each block's ring)
     uint16_t* h_dump_ring = nullptr;
@@ -5924,6 +5932,7 @@ struct Model::Impl {
         // Prevent warm_bg/warm_flow() from calling cudaMalloc/cublasSgemm/cudaStreamSynchronize/cudaFree on live
         // devs[di].st concurrently with DS4_AR_P2P / xfer_get spin-wait kernels (steady-state cost: 1 acquire load).
         if (!warm_done.load(std::memory_order_acquire)) {
+            flow_used.store(true, std::memory_order_release);
             std::lock_guard<std::mutex> lk(warm_mu);
         }
     }
@@ -5937,12 +5946,12 @@ struct Model::Impl {
         if (chunk <= 0 ||(std::getenv("DS4_WARM") && std::atoi(std::getenv("DS4_WARM")) == 0)) return;
         warm_done.store(false, std::memory_order_release);
         warm_bg = std::thread([this] {
+            std::lock_guard<std::mutex> lk(warm_mu);
             struct MarkDone {
                 std::atomic<bool>& flag;
                 ~MarkDone() { flag.store(true, std::memory_order_release); }
             } mark{warm_done};
-            std::lock_guard<std::mutex> lk(warm_mu);
-            if (flow_used.load() || quit.load()) return;
+            if (flow_used.load(std::memory_order_acquire) || quit.load()) return;
             const double tw = now_ms();
             warm_flow();
             if (o.verbose) std::fprintf(stderr, "ds4: prompt path warmed up in %.0f ms\n", now_ms() - tw);
@@ -20278,8 +20287,12 @@ struct Model::Impl {
                 for (int t = 0; t < T; ++t) wp.topk[il][t] = cur_topk_n[t];
             }
             if (wp.async) {
-                wp.seq[il] = ++seq_issued;
-                layer_of[wp.seq[il] % kRing].store(il, std::memory_order_release);
+                if (ffn_graph_setting() && host_free_trunk(l)) {
+                    wp.seq[il] = 0;
+                } else {
+                    wp.seq[il] = ++seq_issued;
+                    layer_of[wp.seq[il] % kRing].store(il, std::memory_order_release);
+                }
             }
         }
     }
@@ -21730,10 +21743,10 @@ struct Model::Impl {
                 if (ar_pull_setting() && nm == 2) {
                     const float* peer_ao = devs[(size_t) member(L0, 1 - mi).dev].ao;
                     attn_post_done = strata::ds4::nvl::allreduce_pull_post(
-                        d.ao, peer_ao, T * D, ag, mi, sq_ar, s, ahp, d.mtp_ar_ptr, off_ar);
+                        d.ao, peer_ao, T * D, ag, mi, sq_ar, d.xcnt, s, ahp, d.mtp_ar_ptr, off_ar);
                 }
 #endif
-                if (!attn_post_done)
+                if (!attn_post_done && !ar_pull_setting())
                     attn_post_done = allreduce_post(d.ao, T * D, ag, mi, sq_ar, d.xcnt, s, ahp, d.mtp_ar_ptr, off_ar);
             }
             if (!attn_post_done)
@@ -21762,6 +21775,7 @@ struct Model::Impl {
                                   dump_s == nullptr && !prof_on && !prof_window && !ds4_dbg("DS4_TLOG2");
         const bool ffn_gr_elig = ffn_graph_setting() && !ffn_graph_failed.load(std::memory_order_relaxed) &&
                                  wp.async && !l.mtp && !d.mtp_graph_capturing && wp.seq[l.il] == 0 &&
+                                 l.n_exp > 0 && l.n_vram >= l.n_exp && !l.cpu_only && host_free_trunk(l) &&
                                  wp.vl == 0ull && zc_stage_buf == nullptr && !ln_win &&
                                  dump_s == nullptr && dump_l == nullptr && !prof_on && !prof_window &&
                                  !ds4_dbg("DS4_DBG_MOE") && !ds4_dbg("DS4_TLOG2") &&
@@ -21890,9 +21904,9 @@ struct Model::Impl {
                                 if (ar_pull_setting() && nm == 2) {
                                     const float* peer_mo = devs[(size_t) member(L0, 1 - mi).dev].moe_out;
                                     mpd = strata::ds4::nvl::allreduce_pull_post(
-                                        d.moe_out, peer_mo, T * D, ag, mi, sq_ar, s, fhp, d.mtp_ar_ptr, off_ar);
+                                        d.moe_out, peer_mo, T * D, ag, mi, sq_ar, d.xcnt, s, fhp, d.mtp_ar_ptr, off_ar);
                                 }
-                                if (!mpd)
+                                if (!mpd && !ar_pull_setting())
                                     mpd = allreduce_post(d.moe_out, T * D, ag, mi, sq_ar, d.xcnt, s, fhp, d.mtp_ar_ptr,
                                                          off_ar);
                             }
@@ -22166,10 +22180,10 @@ struct Model::Impl {
                     if (ar_pull_setting() && nm == 2) {
                         const float* peer_mo = devs[(size_t) member(L0, 1 - mi).dev].moe_out;
                         moe_post_done = strata::ds4::nvl::allreduce_pull_post(
-                            d.moe_out, peer_mo, T * D, ag, mi, sq_ar, s, fhp, d.mtp_ar_ptr, off_ar);
+                            d.moe_out, peer_mo, T * D, ag, mi, sq_ar, d.xcnt, s, fhp, d.mtp_ar_ptr, off_ar);
                     }
 #endif
-                    if (!moe_post_done)
+                    if (!moe_post_done && !ar_pull_setting())
                         moe_post_done = allreduce_post(d.moe_out, T * D, ag, mi, sq_ar, d.xcnt, s, fhp, d.mtp_ar_ptr, off_ar);
                 }
                 if (!moe_post_done)

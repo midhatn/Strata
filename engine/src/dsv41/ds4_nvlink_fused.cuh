@@ -213,13 +213,14 @@ __device__ __forceinline__ void hc_post4_exact(const float4 v, int t, int e0, co
 }  // namespace detail
 
 // 1-shot direct NVLink P2P Pull + hc_post kernel (0 staging copies, 0 extra VRAM, 0 spills, 0-ULP for F16=false).
-// Uses existing p2p_flags[slot * 32 + 0..3]: [0]=rdy, [1]=done, [2]=local_sent, [3]=local_cnt.
+// Uses p2p_flags[slot * 32 + 0..2] ([0]=rdy, [1]=done, [2]=local_sent) and dedicated device counter local_cnt (d.xcnt).
 // Deadlock-free for any gridDim.x: first CTA signals peer_rdy via atomicExch; only the last CTA signals peer_done
 // and waits for my_done so peer_x is never overwritten before all CTAs finish pulling.
 template <bool F16>
 __global__ void __launch_bounds__(256) ar2_p2p_pull_post_kernel(
     const float* __restrict__ my_x, const float* __restrict__ peer_x, int n4,
     unsigned* __restrict__ peer_flags_base, unsigned* __restrict__ local_flags_base,
+    unsigned* __restrict__ local_cnt,
     int slots, unsigned seq, const unsigned* __restrict__ seq_ptr, unsigned seq_off,
     int mi, strata::ds4::HcPost hp) {
     const unsigned eff_seq = seq_ptr != nullptr ? (*seq_ptr + seq_off) : seq;
@@ -229,7 +230,6 @@ __global__ void __launch_bounds__(256) ar2_p2p_pull_post_kernel(
     unsigned* my_rdy     = local_flags_base + (size_t) slot * 32 + 0;
     unsigned* my_done    = local_flags_base + (size_t) slot * 32 + 1;
     unsigned* local_sent = local_flags_base + (size_t) slot * 32 + 2;
-    unsigned* local_cnt  = local_flags_base + (size_t) slot * 32 + 3;
 
     if (threadIdx.x == 0) {
         if (atomicExch(local_sent, eff_seq) != eff_seq) {
@@ -266,9 +266,11 @@ __global__ void __launch_bounds__(256) ar2_p2p_pull_post_kernel(
 }
 
 inline bool allreduce_pull_post(const float* my_x, const float* peer_x, int n, const strata::ds4::ArGroup& a,
-                                int mi, unsigned seq, cudaStream_t s, const strata::ds4::HcPost& hp,
+                                int mi, unsigned seq, unsigned* local_cnt, cudaStream_t s,
+                                const strata::ds4::HcPost& hp,
                                 const unsigned* seq_ptr = nullptr, unsigned seq_off = 0) {
-    if (a.nm != 2 || a.p2p_mode <= 0 || a.slots < 2 || a.p2p_flags[0] == nullptr || a.p2p_flags[1] == nullptr)
+    if (a.nm != 2 || a.p2p_mode <= 0 || a.slots < 2 || a.p2p_flags[0] == nullptr || a.p2p_flags[1] == nullptr ||
+        local_cnt == nullptr)
         return false;
     if (my_x == nullptr || peer_x == nullptr || hp.res == nullptr || hp.out == nullptr ||
         hp.post == nullptr || hp.comb == nullptr)
@@ -284,10 +286,10 @@ inline bool allreduce_pull_post(const float* my_x, const float* peer_x, int n, c
     const int blocks = (n4 + 255) / 256 < 64 ? ((n4 + 255) / 256 > 0 ? (n4 + 255) / 256 : 1) : 64;
     if (a.p2p_mode == 2) {
         ar2_p2p_pull_post_kernel<true><<<blocks, 256, 0, s>>>(
-            my_x, peer_x, n4, a.p2p_flags[peer], a.p2p_flags[mi], a.slots, seq, seq_ptr, seq_off, mi, hp);
+            my_x, peer_x, n4, a.p2p_flags[peer], a.p2p_flags[mi], local_cnt, a.slots, seq, seq_ptr, seq_off, mi, hp);
     } else {
         ar2_p2p_pull_post_kernel<false><<<blocks, 256, 0, s>>>(
-            my_x, peer_x, n4, a.p2p_flags[peer], a.p2p_flags[mi], a.slots, seq, seq_ptr, seq_off, mi, hp);
+            my_x, peer_x, n4, a.p2p_flags[peer], a.p2p_flags[mi], local_cnt, a.slots, seq, seq_ptr, seq_off, mi, hp);
     }
     return true;
 }
