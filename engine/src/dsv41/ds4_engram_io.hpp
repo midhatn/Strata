@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -998,6 +999,82 @@ public:
     bool quit_ = false;
     std::mutex done_mu_;
     std::condition_variable done_cv_;
+};
+
+/// Persistent 1-slot background Engram prefetch worker for chunked prefill (replaces per-chunk std::async
+/// OS thread create/join churn). Safe RAII destructor finishes any in-flight job before joining.
+class EgPrefetcher {
+public:
+    EgPrefetcher() = default;
+    EgPrefetcher(const EgPrefetcher&) = delete;
+    EgPrefetcher& operator=(const EgPrefetcher&) = delete;
+    ~EgPrefetcher() { stop(); }
+
+    void start() {
+        if (th_.joinable()) return;
+        stop_ = false;
+        has_job_ = false;
+        done_ = true;
+        th_ = std::thread([this] { loop(); });
+    }
+
+    void stop() {
+        if (!th_.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_one();
+        th_.join();
+        has_job_ = false;
+        done_ = true;
+    }
+
+    void submit(std::function<void()> fn) {
+        if (!th_.joinable()) start();
+        wait();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            job_ = std::move(fn);
+            done_ = false;
+            has_job_ = true;
+        }
+        cv_.notify_one();
+    }
+
+    void wait() {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&] { return done_; });
+    }
+
+private:
+    void loop() {
+        for (;;) {
+            std::function<void()> fn;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return stop_ || has_job_; });
+                if (stop_ && !has_job_) return;
+                fn = std::move(job_);
+                job_ = nullptr;
+                has_job_ = false;
+            }
+            if (fn) fn();
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                done_ = true;
+            }
+            cv_.notify_one();
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::thread th_;
+    std::function<void()> job_;
+    bool stop_ = false;
+    bool has_job_ = false;
+    bool done_ = true;
 };
 
 }  // namespace strata::ds4

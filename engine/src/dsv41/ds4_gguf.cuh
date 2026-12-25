@@ -90,6 +90,42 @@ void set_down(const x3::SetArgs& a, const uint16_t* h16, int ldh, float* y, int 
 /// kernels take (unless DS4_IQ_Q8K=0)
 void act_q8k(const float* x, int rows, int k, int8_t* q, float* d, cudaStream_t s);
 
+/// Bit flags carried in x3::ExpertLayout::cb (unused for kFmtMXFP4; EXL3 uses bits 0..3) marking
+/// expert roles stored in 0-VRAM Block-Major [nb][N] SoA layout:
+///   - MXFP4 (17 B/32w): qs[nb][N][16] + e[nb][N] (exact same byte count as AoS).
+///   - IQ1_S (50 B/256w): qs[2*nb][N][16] + qh[nb][N][16] + d[nb][N] (exact same byte count).
+///   - IQ2_XXS (66 B/256w): qs[4*nb][N][16] + d[nb][N] (exact same byte count).
+/// Default cb == 2 has (cb & kBsoaMask) == 0, preserving 100% AoS backward compatibility.
+constexpr int kBsoaRole0 = 0x100;   // gate
+constexpr int kBsoaRole1 = 0x200;   // up
+constexpr int kBsoaRole2 = 0x400;   // down
+constexpr int kBsoaMask  = 0x700;
+
+inline int bsoa_role_mask(const x3::ExpertLayout& l) { return (l.cb & kBsoaMask) >> 8; }
+inline bool is_bsoa_role(const x3::ExpertLayout& l, int r) { return ((l.cb >> (8 + r)) & 1) != 0; }
+inline void set_bsoa_role(x3::ExpertLayout& l, int r) { l.cb |= (kBsoaRole0 << r); }
+inline void set_bsoa_mask(x3::ExpertLayout& l, int mask) { l.cb = (l.cb & ~kBsoaMask) | ((mask & 7) << 8); }
+inline void clear_bsoa(x3::ExpertLayout& l) { l.cb &= ~kBsoaMask; }
+
+/// Whether 0-VRAM Block-Major SoA kernels are enabled on the current device (DS4_BSOA=0 disables;
+/// default ON on CUDA sm_70..75, OFF on other architectures/backends).
+bool bsoa_enabled();
+/// Returns the 3-bit role mask (bit r = role r eligible) for an expert blob of dimensions (n_embd, n_ff).
+/// Requires DS4_BSOA!=0, supported device, 16-byte aligned role offsets/blob_bytes, and eligible types
+/// (MXFP4, IQ1_S, IQ2_XXS); gate and up are enabled together as a pair (bits 0|1).
+int bsoa_eligible_mask(const x3::ExpertLayout& l, int n_embd, int n_ff, size_t blob_bytes);
+
+/// Host-side 0-VRAM Block-Major [nb][N] SoA repack (thread-safe, zero GPU memory).
+bool repack_soa_mxfp4_host(const uint8_t* src_aos, uint8_t* dst_soa, int n, int k);
+bool repack_soa_iq_host(int type, const uint8_t* src_aos, uint8_t* dst_soa, int n, int k);
+/// Repacks roles marked by bsoa_role_mask(l) from AoS src_blob into dst_blob (copies unmarked roles verbatim).
+bool repack_expert_soa_host(const x3::ExpertLayout& l, int n_embd, int n_ff,
+                            const uint8_t* src_blob, uint8_t* dst_blob);
+/// Device-side in-place Block-Major [nb][N] SoA repack on copy stream cs for dynamically streamed expert slots
+/// (lazily allocates a single ~3.2 MiB scratch buffer per stream only when called; 0 B VRAM if unused).
+bool repack_expert_soa_device(const x3::ExpertLayout& l, int n_embd, int n_ff,
+                              uint8_t* dst_blob, cudaStream_t cs);
+
 /// Launch failures of these kernels since the process started (each is also printed).
 int launch_errors();
 

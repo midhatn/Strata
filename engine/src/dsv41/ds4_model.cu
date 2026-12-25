@@ -17,6 +17,7 @@
 #include "ds4_d2h_guard.cuh"
 #include "ds4_mtp_graph_policy.hpp"
 #include "ds4_markov_q8_share.cuh"
+#include "ds4_nvlink_fused.cuh"
 #include "ds4_ring_link.hpp"
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_model.hpp"
@@ -820,6 +821,15 @@ struct Dev {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     strata::ds4::MtpGraphCache<cudaGraphExec_t> mtp_graphs;
     strata::ds4::MultiMtpGraphCache<cudaGraphExec_t> mtp_multi_graphs;
+    // DS4_FFN_GRAPH=1 piecewise per-layer FFN CUDA graph cache & metadata (0 B VRAM when disabled)
+    unsigned* ffn_meta_d = nullptr;         // device [2]: { 0, base_ar_seq }
+    unsigned* ffn_meta_h = nullptr;         // pinned ring [256] (128 x {0, base_ar_seq})
+    int ffn_meta_slot = 0;
+    strata::ds4::nvl::FfnGraphCache<cudaGraphExec_t> ffn_graphs;
+    // DS4_FORK_SHARED=1 opt-in child stream for WFI-free 0xC3C0 Fork-Join shared_expert || routed_experts
+    cudaStream_t sh_st = nullptr;
+    cudaEvent_t ev_sh_go = nullptr;
+    cudaEvent_t ev_sh_done = nullptr;
 #endif
     unsigned* xcnt = nullptr;
     unsigned* hccnt = nullptr;   // [kWin] hc_mix_split's per-token block counters (zeroed at allocation, left zero)
@@ -979,7 +989,7 @@ struct Chunk {
     uint8_t* ffn_borrow_base = nullptr;
     size_t ffn_borrow_bytes = 0;
     uint8_t* attn_scratch = nullptr;
-    size_t attn_scratch_bytes = 0, x_bytes = 0;
+    size_t attn_scratch_bytes = 0, x_bytes = 0, y_bytes = 0, scores_bytes = 0;
     float *h = nullptr, *x = nullptr, *acc = nullptr, *qr = nullptr, *kvr = nullptr, *ckr = nullptr, *cgr = nullptr,
           *latent = nullptr, *ikr = nullptr, *q = nullptr, *o = nullptr, *oa = nullptr, *iq = nullptr, *iw = nullptr,
           *scores = nullptr, *bm = nullptr, *mix = nullptr, *a_pre = nullptr, *a_post = nullptr, *a_comb = nullptr,
@@ -1064,7 +1074,8 @@ struct Chunk {
         int il = 0, k = 0, e = 0, v = 0, stage = -1;   // layer, chunk, expert, virtual slot, staging slot (-1: RAM)
         int mi = 0;                                    // the device's member index in the layer's group
         bool direct = false;                           // (Metal) read straight into its ring slot: no staging, no DMA
-        bool half_blob = false;                        // TP=2 lent expert already in member's pre-sliced hlay inside tail_bak
+        bool half_blob = false;                        // lent expert already in member's contiguous blob inside tail_bak
+        bool from_bsoa = false;                        // true when sourced from VRAM mirror (d.tail_bak), already BSOA
         bool dpart = false;                            // (DS4_FLOW_DOWN_PART) down matrix compacted to member cols in staging
         int dpart_parts = 0;                           // >1 when copy_mode NH>1 compacted each NUMA part independently
         const uint8_t* src[3] = {nullptr, nullptr, nullptr};   // where its gate / up / down (its parts) lie once read
@@ -1566,9 +1577,18 @@ struct Model::Impl {
     float q_temp_scale = std::getenv("DS4_DSPARK_QTEMP") ? (float) std::atof(std::getenv("DS4_DSPARK_QTEMP")) : 1.0f;
     int max_drafts = std::getenv("DS4_DSPARK_MAX") ? std::atoi(std::getenv("DS4_DSPARK_MAX")) : 0;
     int mtp_chain_prefix = 0;         // DS4_DSPARK_CHAIN=1: causal prefix [0..T-1] during block-2 pass
-    bool mtp_graph_failed = false;    // sticky fallback if CUDA graph capture/instantiation fails
+    bool mtp_graph_failed = false;
+    std::atomic<bool> ffn_graph_failed{false};    // sticky fallback if CUDA graph capture/instantiation fails
     bool host_free_mtp(const Layer& l) const {
         return l.mtp && l.n_exp > 0 && l.n_vram >= l.n_exp && l.eg < 0;
+    }
+    bool host_free_trunk(const Layer& l) const {
+        if (l.mtp || l.cpu_only || l.n_exp <= 0 || l.n_vram < l.n_exp) return false;
+        if (!o.profile.empty() && !o.profile_readonly) return false;
+        if (ahead_mode > 0 && ahead_layer(l, 1) != nullptr) return false;
+        if (lane_class(l.il) >= 0) return false;
+        if (dump_s != nullptr) return false;
+        return true;
     }
     std::FILE* dump_d = std::getenv("DS4_DSPARK_DUMP") ? std::fopen(std::getenv("DS4_DSPARK_DUMP"), "wb") : nullptr;
     float* h_dump = nullptr;          // (the dump's pinned copies: each block's stream, each block's ring)
@@ -1579,6 +1599,7 @@ struct Model::Impl {
     std::vector<std::unique_ptr<Pool>> pools;   // one per NUMA node, its workers on that node's cores
     std::vector<std::vector<int>> cores;        // each node's physical cores
     std::vector<std::vector<os::Core>> core_threads;   // ... each with its logical CPUs and efficiency class
+    os::L0IsolationPlan l0_plan;                       // per-socket L0-isolated dispatch cores vs AVX-512 worker cores
     std::string lane_name = "cores";            // the CPU lane's pools: which of lane_cfgs() (tune_lane picks one)
     std::string lane_report;                    // what tune_lane measured
     int NH = 1;                                 // the CPU lane's parts of an expert (the NUMA nodes)
@@ -2159,6 +2180,7 @@ struct Model::Impl {
     bool check_swaps = std::getenv("DS4_CHECK_SWAPS") != nullptr;
     std::vector<float> host_logits;
     std::vector<void*> host_allocs;
+    std::vector<os::ThpBuf> host_thp_allocs;
     std::FILE* dump_h = std::getenv("DS4_DUMP_H") ? std::fopen(std::getenv("DS4_DUMP_H"), "wb") : nullptr;
     // DS4_DUMP_L: (threads) every layer's residual streams as records [layer, p0, T, T x hc x dim floats], window or
     // chunk path (tests: where the two part)
@@ -2238,6 +2260,20 @@ struct Model::Impl {
         }();
         return on;
     }
+    static bool prefill_w16_cache_on() {
+        static const bool on = [] {
+            const char* e = std::getenv("DS4_PREFILL_W16_CACHE");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        return on;
+    }
+    static bool eg_pipe_on() {
+        static const bool on = [] {
+            const char* e = std::getenv("DS4_EG_PIPE");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        return on;
+    }
     static bool rc_lfu_on() {
         static const bool on = [] {
             const char* e = std::getenv("DS4_RC_LFU");
@@ -2280,10 +2316,7 @@ struct Model::Impl {
 
     // ---- DS4_PREFILL_CPU_MAX / DS4_PREFILL_CPU_MAX_STAGE (opt-in, 0: off): overlapped CPU prefill assist ----
     static int prefill_cpu_max() {
-        static const int m = [] {
-            const char* v = std::getenv("DS4_PREFILL_CPU_MAX");
-            return v != nullptr ? std::max(0, std::atoi(v)) : 0;
-        }();
+        static const int m = prefill_cpu_env_max();
         return m;
     }
     static int prefill_cpu_max_stage(int grp) {
@@ -2314,7 +2347,10 @@ struct Model::Impl {
         (void) L0;
         return false;
 #else
-        if (prefill_cpu_max_stage(L0.grp) <= 0 || L0.mtp || L0.host_list.empty() || pools.empty()) return false;
+        static const int min_host = prefill_cpu_env_min_host();
+        if (prefill_cpu_max_stage(L0.grp) <= 0 || L0.mtp || L0.host_list.empty() ||
+            (int) L0.host_list.size() < min_host || pools.empty())
+            return false;
         if (L0.lay.fmt != gg::kFmtMXFP4 || NH < 1 || (g.dim % NH != 0) || (g.ff % NH != 0)) return false;
         if (gg::mx_experts(L0.lay)) return true;
         gg::IqCpu fm{};
@@ -2347,6 +2383,8 @@ struct Model::Impl {
     struct CpuPrefillStage {
         float* h_x = nullptr;
         float* h_out = nullptr;
+        os::ThpBuf h_x_thp{};
+        os::ThpBuf h_out_thp{};
         int* h_ridx = nullptr;
         float* h_rw = nullptr;
         int* h_idx = nullptr;
@@ -2386,13 +2424,24 @@ struct Model::Impl {
         if (cp.cap >= T && cp.d2h_st != nullptr && cp.ev_ready != nullptr && cp.worker.joinable()) return true;
         const int want = std::max(T, 512);
         auto free_p = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
+        auto free_thp = [](float*& p, os::ThpBuf& tb) {
+            if (tb.ptr != nullptr) {
+                (void) cudaHostUnregister(tb.ptr);
+                os::thp_free(tb);
+                p = nullptr;
+            } else if (p != nullptr) {
+                cudaFreeHost(p);
+                p = nullptr;
+            }
+        };
         if (cp.cap < want) {
             if (cp.cap > 0) {
                 cudaSetDevice(d.id);
                 if (d.st != nullptr) (void) cudaStreamSynchronize(d.st);
                 if (cp.d2h_st != nullptr) (void) cudaStreamSynchronize(cp.d2h_st);
             }
-            free_p(cp.h_x); free_p(cp.h_out); free_p(cp.h_ridx); free_p(cp.h_rw); free_p(cp.h_idx);
+            free_thp(cp.h_x, cp.h_x_thp); free_thp(cp.h_out, cp.h_out_thp);
+            free_p(cp.h_ridx); free_p(cp.h_rw); free_p(cp.h_idx);
             const size_t D = (size_t) g.dim;
             auto alloc_p = [&](auto*& p, size_t count) -> bool {
                 void* v = nullptr;
@@ -2400,12 +2449,29 @@ struct Model::Impl {
                 p = (std::remove_reference_t<decltype(p)>) v;
                 return true;
             };
-            if (!alloc_p(cp.h_x, (size_t) want * D) ||
-                !alloc_p(cp.h_out, (size_t) want * D) ||
+            auto alloc_thp = [&](float*& p, os::ThpBuf& tb, size_t count) -> bool {
+                const size_t bytes = count * sizeof(float) + 64;
+                if (bytes >= ((size_t) 2 << 20)) {
+                    os::ThpBuf cand = os::thp_alloc(bytes);
+                    if (cand.ptr != nullptr) {
+                        if (cudaHostRegister(cand.ptr, cand.pin_bytes, cudaHostRegisterPortable) == cudaSuccess) {
+                            tb = cand;
+                            p = (float*) tb.ptr;
+                            return true;
+                        }
+                        (void) cudaGetLastError();
+                        os::thp_free(cand);
+                    }
+                }
+                return alloc_p(p, count);
+            };
+            if (!alloc_thp(cp.h_x, cp.h_x_thp, (size_t) want * D) ||
+                !alloc_thp(cp.h_out, cp.h_out_thp, (size_t) want * D) ||
                 !alloc_p(cp.h_ridx, (size_t) want * kPicks) ||
                 !alloc_p(cp.h_rw, (size_t) want * kPicks) ||
                 !alloc_p(cp.h_idx, (size_t) want)) {
-                free_p(cp.h_x); free_p(cp.h_out); free_p(cp.h_ridx); free_p(cp.h_rw); free_p(cp.h_idx);
+                free_thp(cp.h_x, cp.h_x_thp); free_thp(cp.h_out, cp.h_out_thp);
+                free_p(cp.h_ridx); free_p(cp.h_rw); free_p(cp.h_idx);
                 cp.cap = 0;
                 err = "DS4_PREFILL_CPU_MAX: pinned host allocation failed";
                 return false;
@@ -2441,6 +2507,8 @@ struct Model::Impl {
     }
     void cp_worker_loop(CpuPrefillStage& cp) {
         if (cp.dev_id >= 0) cudaSetDevice(cp.dev_id);
+        const bool skip_pin = (NH == 1 && cgroup_cpu_quota() > 0 && std::getenv("DS4_FORCE_PIN") == nullptr);
+        if (l0_plan.svc_cpu >= 0 && !skip_pin) pin_self(l0_plan.svc_cpu);
         for (;;) {
             const Layer* L0 = nullptr;
             int T = 0;
@@ -2521,8 +2589,26 @@ struct Model::Impl {
                 if (cp.ev_d2h) { cudaEventDestroy(cp.ev_d2h); cp.ev_d2h = nullptr; }
                 if (cp.d2h_st) { cudaStreamDestroy(cp.d2h_st); cp.d2h_st = nullptr; }
             }
-            if (cp.h_x) { cudaFreeHost(cp.h_x); cp.h_x = nullptr; }
-            if (cp.h_out) { cudaFreeHost(cp.h_out); cp.h_out = nullptr; }
+            if (cp.h_x_thp.ptr != nullptr) {
+#if !defined(STRATA_METAL)
+                (void) cudaHostUnregister(cp.h_x_thp.ptr);
+#endif
+                os::thp_free(cp.h_x_thp);
+                cp.h_x = nullptr;
+            } else if (cp.h_x) {
+                cudaFreeHost(cp.h_x);
+                cp.h_x = nullptr;
+            }
+            if (cp.h_out_thp.ptr != nullptr) {
+#if !defined(STRATA_METAL)
+                (void) cudaHostUnregister(cp.h_out_thp.ptr);
+#endif
+                os::thp_free(cp.h_out_thp);
+                cp.h_out = nullptr;
+            } else if (cp.h_out) {
+                cudaFreeHost(cp.h_out);
+                cp.h_out = nullptr;
+            }
             if (cp.h_ridx) { cudaFreeHost(cp.h_ridx); cp.h_ridx = nullptr; }
             if (cp.h_rw) { cudaFreeHost(cp.h_rw); cp.h_rw = nullptr; }
             if (cp.h_idx) { cudaFreeHost(cp.h_idx); cp.h_idx = nullptr; }
@@ -2648,7 +2734,7 @@ struct Model::Impl {
         if (cp.yd_buf.size() < (size_t) tot_picks * (size_t) E) cp.yd_buf.resize((size_t) tot_picks * (size_t) E);
 
         // 1. Parallel activation quantization over touched tokens
-        pools[0]->run(n_touched, [&](int r) {
+        run_all_pools(pools, n_touched, [&](int r) {
             const float* xr = cp.h_x + (size_t) cp.h_idx[r] * (size_t) E;
             uint8_t* dst = cp.xq_buf.data() + (size_t) r * x_stride;
             if (mx_all) gg::mx_quant(xr, E, dst);
@@ -2719,7 +2805,7 @@ struct Model::Impl {
         run_nodes(ne * GB, f);
 
         // 3. Parallel SwiGLU hidden quantization over all picks
-        pools[0]->run(tot_picks, [&](int sl) {
+        run_all_pools(pools, tot_picks, [&](int sl) {
             const float* hr = cp.h_buf.data() + (size_t) sl * (size_t) FF;
             uint8_t* dst = cp.hq_buf.data() + (size_t) sl * h_stride;
             if (mx_all) gg::mx_quant(hr, FF, dst);
@@ -2768,17 +2854,11 @@ struct Model::Impl {
         run_nodes(ne * DB, f);
 
         // 5. Parallel weighted reduction into packed touched output rows cp.h_out[0..n_touched)
-        pools[0]->run(n_touched, [&](int r) {
+        run_all_pools(pools, n_touched, [&](int r) {
             float* dst = cp.h_out + (size_t) r * (size_t) E;
             const int a = row_off[(size_t) r], b = row_off[(size_t) r + 1];
-            const float* y0 = cp.yd_buf.data() + (size_t) row_slot[(size_t) a] * (size_t) E;
-            const float w0 = row_wt[(size_t) a];
-            for (int d = 0; d < E; ++d) dst[d] = y0[d] * w0;
-            for (int p = a + 1; p < b; ++p) {
-                const float* yp = cp.yd_buf.data() + (size_t) row_slot[(size_t) p] * (size_t) E;
-                const float wp = row_wt[(size_t) p];
-                for (int d = 0; d < E; ++d) dst[d] += yp[d] * wp;
-            }
+            prefill_cpu_reduce_row(dst, cp.yd_buf.data(), E, row_slot.data(), row_wt.data(), a, b,
+                                   gg::iq_cpu_reduce_weighted);
         });
 
         cp.cpu_ms += now_ms() - t_cpu0;
@@ -3116,6 +3196,10 @@ struct Model::Impl {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
             d.mtp_graphs.clear([](cudaGraphExec_t exec) { cudaGraphExecDestroy(exec); });
             d.mtp_multi_graphs.clear([](cudaGraphExec_t exec) { cudaGraphExecDestroy(exec); });
+            d.ffn_graphs.clear([](cudaGraphExec_t exec) { cudaGraphExecDestroy(exec); });
+            if (d.ev_sh_go) cudaEventDestroy(d.ev_sh_go);
+            if (d.ev_sh_done) cudaEventDestroy(d.ev_sh_done);
+            if (d.sh_st) cudaStreamDestroy(d.sh_st);
 #endif
             for (void* p : d.allocs) cudaFree(p);
 #if STRATA_DS4_HAS_VMM
@@ -3136,6 +3220,14 @@ struct Model::Impl {
             if (d.ev) cudaEventDestroy(d.ev);
         }
         for (void* p : host_allocs) cudaFreeHost(p);
+        for (os::ThpBuf& tb : host_thp_allocs) {
+            if (tb.ptr != nullptr) {
+#if !defined(STRATA_METAL)
+                (void) cudaHostUnregister(tb.ptr);
+#endif
+                os::thp_free(tb);
+            }
+        }
         for (Layer& l : L)
             for (uint8_t* b : l.host)
                 if (b != nullptr) {
@@ -3332,8 +3424,23 @@ struct Model::Impl {
     }
     template <class T>
     bool halloc(T*& p, size_t n, std::string& err) {
+        const size_t bytes = n * sizeof(T) + 64;
+#if !defined(STRATA_METAL)
+        if (bytes >= ((size_t) 2 << 20)) {
+            os::ThpBuf tb = os::thp_alloc(bytes);
+            if (tb.ptr != nullptr) {
+                if (cudaHostRegister(tb.ptr, tb.pin_bytes, cudaHostRegisterPortable) == cudaSuccess) {
+                    host_thp_allocs.push_back(tb);
+                    p = (T*) tb.ptr;
+                    return true;
+                }
+                (void) cudaGetLastError();
+                os::thp_free(tb);
+            }
+        }
+#endif
         void* v = nullptr;
-        if (cudaHostAlloc(&v, n * sizeof(T) + 64, cudaHostAllocPortable) != cudaSuccess) {
+        if (cudaHostAlloc(&v, bytes, cudaHostAllocPortable) != cudaSuccess) {
             err = "cudaHostAlloc " + std::to_string((n * sizeof(T)) >> 20) + " MiB failed";
             return false;
         }
@@ -5086,6 +5193,22 @@ struct Model::Impl {
             }
         }
         // the groups' members: copies of each layer's device state, a member's part of an expert
+        const bool bsoa_allowed = !check_swaps && !(o.expert_cache && !file_experts);
+        int bsoa_layers = 0;
+        auto dev_is_sm70 = [&](int di) -> bool {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            if (di < 0 || di >= (int) devs.size()) return false;
+            cudaDeviceProp dp{};
+            if (cudaGetDeviceProperties(&dp, devs[(size_t) di].id) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            return dp.major == 7 && dp.minor == 0;
+#else
+            (void) di;
+            return false;
+#endif
+        };
         for (Layer& l : L) {
             const int bal_og0 = (bal_heads_on() && l.nm == 2 && !l.mtp && l.ogn > 0 && l.ogn < g.o_groups) ? l.ogn : -1;
             l.ff0 = 0;
@@ -5094,7 +5217,17 @@ struct Model::Impl {
             l.ah0 = l.og0 = 0;
             l.ahn = g.heads;
             l.ogn = g.o_groups;
-            if (l.nm == 1) continue;
+            if (l.nm == 1) {
+                if (bsoa_allowed && l.lay.fmt == gg::kFmtMXFP4 && dev_is_sm70(l.dev)) {
+                    cudaSetDevice(devs[(size_t) l.dev].id);
+                    const int bm = gg::bsoa_eligible_mask(l.lay, g.dim, g.ff, l.blob);
+                    if (bm != 0) {
+                        gg::set_bsoa_mask(l.lay, bm);
+                        ++bsoa_layers;
+                    }
+                }
+                continue;
+            }
             const int na = head_members(l.nm);
             if (g.heads % na != 0 || g.o_groups % na != 0 || g.ff % 128 != 0 || g.ff / 128 < l.nm) {
                 err = "tensor parallel " + std::to_string(l.nm) + ": the heads, output groups or FFN do not split";
@@ -5165,8 +5298,18 @@ struct Model::Impl {
                 x.hlay.cb = l.lay.cb;
                 x.hlay.fmt = l.lay.fmt;
                 x.hblob = off;
+                if (bsoa_allowed && gguf_x && dev_is_sm70(x.dev)) {
+                    cudaSetDevice(devs[(size_t) x.dev].id);
+                    const int bm = gg::bsoa_eligible_mask(x.hlay, g.dim, x.ffn, x.hblob);
+                    if (bm != 0) {
+                        gg::set_bsoa_mask(x.hlay, bm);
+                        if (m == 0) ++bsoa_layers;
+                    }
+                }
             }
         }
+        if (bsoa_layers > 0)
+            std::fprintf(stderr, "ds4: Volta sm_70 BSOA active (%d/%zu layers, DS4_BSOA=1)\n", bsoa_layers, L.size());
         // Early NVLink P2P peer-access probe so DS4_TP_IDX0 and DS4_KV_TP_SHARE know peer eligibility before
         // source flags, scratch buffers, and dense weights are allocated.
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
@@ -5369,6 +5512,30 @@ struct Model::Impl {
             if (g.n_mtp > 0 && (!dalloc(d, d.mtp_meta_d, 2, err) || !halloc(d.mtp_meta_h, 32, err) ||
                                 !dalloc(d, d.mtp_multi_pos_d, (size_t) kWin, err) ||
                                 !halloc(d.mtp_multi_pos_h, (size_t) 16 * kWin, err))) return false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            if (ffn_graph_setting()) {
+                std::string fg_err;
+                if (!dalloc(d, d.ffn_meta_d, 2, fg_err) || !halloc(d.ffn_meta_h, 256, fg_err)) {
+                    (void) cudaGetLastError();
+                    d.ffn_meta_d = nullptr;
+                    d.ffn_meta_h = nullptr;
+                }
+            }
+            if (fork_shared_setting()) {
+                cudaSetDevice(d.id);
+                if (cudaStreamCreateWithFlags(&d.sh_st, cudaStreamNonBlocking) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&d.ev_sh_go, cudaEventDisableTiming) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&d.ev_sh_done, cudaEventDisableTiming) == cudaSuccess &&
+                    (pk.gguf ? gg::prepare(d.sh_st) : x3::prepare(d.sh_st))) {
+                    // Ready for opt-in WFI-free 0xC3C0 fork-join shared_expert || routed_experts
+                } else {
+                    (void) cudaGetLastError();
+                    if (d.ev_sh_go) { cudaEventDestroy(d.ev_sh_go); d.ev_sh_go = nullptr; }
+                    if (d.ev_sh_done) { cudaEventDestroy(d.ev_sh_done); d.ev_sh_done = nullptr; }
+                    if (d.sh_st) { cudaStreamDestroy(d.sh_st); d.sh_st = nullptr; }
+                }
+            }
+#endif
             CK(cudaEventCreateWithFlags(&d.ev_out, cudaEventDisableTiming));
             cudaSetDevice(d.id);
             CK(cudaMemcpy(d.freqs_win, freqs_win.data(), freqs_win.size() * 4, cudaMemcpyHostToDevice));
@@ -5801,6 +5968,7 @@ struct Model::Impl {
                 sc0.push_back(d.scratch);
             }
             const size_t nh = host_allocs.size();
+            const size_t nh_thp = host_thp_allocs.size();
             std::string aerr;
             while (chunk > 0 && !alloc_chunks(aerr)) {
                 for (size_t di = 0; di < devs.size(); ++di) {
@@ -5823,6 +5991,16 @@ struct Model::Impl {
                 while (host_allocs.size() > nh) {
                     cudaFreeHost(host_allocs.back());
                     host_allocs.pop_back();
+                }
+                while (host_thp_allocs.size() > nh_thp) {
+                    os::ThpBuf tb = host_thp_allocs.back();
+                    host_thp_allocs.pop_back();
+                    if (tb.ptr != nullptr) {
+#if !defined(STRATA_METAL)
+                        (void) cudaHostUnregister(tb.ptr);
+#endif
+                        os::thp_free(tb);
+                    }
                 }
                 chunks.clear();
                 if (slab_auto_grew_) {   // the automatic slab did not fit: the 0.2.6 slab first, the chunk only if that does not fit either
@@ -5898,6 +6076,10 @@ struct Model::Impl {
 #endif
         }();
         core_threads = node_threads();
+        l0_plan = os::plan_l0_isolation(core_threads, os::l0_lane_free_setting(), o.cpu_threads);
+        if (l0_plan.reserved_phys_cores > 0 && o.verbose)
+            std::fprintf(stderr, "ds4: L0 core isolation: %d physical cores reserved for host dispatch, %d for CPU pools (svc cpu %d)\n",
+                         l0_plan.reserved_phys_cores, l0_plan.worker_phys_cores, l0_plan.svc_cpu);
         cores.clear();
         for (const auto& n : core_threads) {
             cores.emplace_back();
@@ -6053,7 +6235,7 @@ struct Model::Impl {
             ahead_fl.assign(L.size() * 1024, 0);
             ahead_rank.assign(L.size() * 1024, 0);
             ahead_for.assign(L.size(), 0);
-            const int core = !cores.empty() && !cores[0].empty() ? cores[0][0] : -1;
+            const int core = l0_plan.svc_cpu >= 0 ? l0_plan.svc_cpu : (!cores.empty() && !cores[0].empty() ? cores[0][0] : -1);
             const bool skip_svc_pin = (NH == 1 && cgroup_cpu_quota() > 0 && std::getenv("DS4_FORCE_PIN") == nullptr);
             service = std::thread([this, core, skip_svc_pin] {
                 if (core >= 0 && !skip_svc_pin) pin_self(core);
@@ -6083,11 +6265,25 @@ struct Model::Impl {
             cudaSetDevice(d.id);
             CK(cudaStreamSynchronize(d.st));
         }
-        if (par || chunk > 0)   // (the windows' threads; the prompt path's, whatever mode the windows take)
+        if (par || chunk > 0) {   // (the windows' threads; the prompt path's, whatever mode the windows take)
+            const bool skip_disp_pin = (NH == 1 && cgroup_cpu_quota() > 0 && std::getenv("DS4_FORCE_PIN") == nullptr);
             for (size_t di = 0; di < devs.size(); ++di) {
                 workers.push_back(std::make_unique<Worker>());
                 workers.back()->start();
+                if (!skip_disp_pin && os::l0_pin_dispatch_enabled()) {
+                    int pci_numa = -1;
+#if defined(__linux__) && !defined(STRATA_METAL) && !defined(STRATA_USE_HIP)
+                    char bus_id[32] = {};
+                    if (cudaDeviceGetPCIBusId(bus_id, (int) sizeof(bus_id), devs[di].id) == cudaSuccess)
+                        pci_numa = os::pci_numa_node(bus_id);
+                    else
+                        (void) cudaGetLastError();
+#endif
+                    const auto& dcpus = os::l0_dispatch_cpus(l0_plan, pci_numa);
+                    if (!dcpus.empty()) os::pin_thread_mask(workers.back()->th, dcpus);
+                }
             }
+        }
         tune_lane();   // (before calibrate_paths: its CPU-lane speed is the chosen pools')
         calibrate_paths();
         lane_setup();
@@ -6210,9 +6406,39 @@ struct Model::Impl {
     // it cannot hide inside the load; after it, a person typing gives it the seconds it needs.  A chunked pass that starts first
     // waits for it (warm_mu) - never later than that pass would have been without it - and a warm-up that finds the flow already
     // used does nothing.  DS4_WARM=0 turns it off.
+    static bool ar_pull_setting() {
+        static const bool on = [] {
+            const char* e = std::getenv("DS4_AR_PULL");
+            return e == nullptr || std::atoi(e) != 0;   // default ON on CUDA: 1-shot direct NVLink pull + hc_post (0-ULP)
+        }();
+        return on;
+    }
+    static bool ffn_graph_setting() {
+        static const bool on = [] {
+            const char* e = std::getenv("DS4_FFN_GRAPH");
+            return e != nullptr && std::atoi(e) != 0;   // opt-in piecewise per-layer FFN CUDA Graphs (0.00 MiB VRAM)
+        }();
+        return on;
+    }
+    static bool fork_shared_setting() {
+        static const bool on = [] {
+            const char* e = std::getenv("DS4_FORK_SHARED");
+            return e != nullptr && std::atoi(e) != 0;   // opt-in child-stream Fork-Join shared_expert || routed_experts
+        }();
+        return on;
+    }
     std::mutex warm_mu;
     std::atomic<bool> flow_used{false};
+    std::atomic<bool> warm_done{true};
     std::thread warm_bg;
+    void wait_warm() {
+        // Prevent warm_bg/warm_flow() from calling cudaMalloc/cublasSgemm/cudaStreamSynchronize/cudaFree on live
+        // devs[di].st concurrently with DS4_AR_P2P / xfer_get spin-wait kernels (steady-state cost: 1 acquire load).
+        if (!warm_done.load(std::memory_order_acquire)) {
+            flow_used.store(true, std::memory_order_release);
+            std::lock_guard<std::mutex> lk(warm_mu);
+        }
+    }
     void start_warm() {
 #if defined(STRATA_METAL)
         // Not on Metal: warm_flow() calls cublasSgemm / cublasGemmEx on tiny scratch inputs, and the Metal compatibility layer
@@ -6221,9 +6447,14 @@ struct Model::Impl {
         return;
 #endif
         if (chunk <= 0 ||(std::getenv("DS4_WARM") && std::atoi(std::getenv("DS4_WARM")) == 0)) return;
+        warm_done.store(false, std::memory_order_release);
         warm_bg = std::thread([this] {
             std::lock_guard<std::mutex> lk(warm_mu);
-            if (flow_used.load() || quit.load()) return;
+            struct MarkDone {
+                std::atomic<bool>& flag;
+                ~MarkDone() { flag.store(true, std::memory_order_release); }
+            } mark{warm_done};
+            if (flow_used.load(std::memory_order_acquire) || quit.load()) return;
             const double tw = now_ms();
             warm_flow();
             if (o.verbose) std::fprintf(stderr, "ds4: prompt path warmed up in %.0f ms\n", now_ms() - tw);
@@ -6333,6 +6564,7 @@ struct Model::Impl {
                 put(c.oa16, A * OG * g.o_lora);
                 if (base != nullptr) { c.attn_scratch = base + attn_beg; c.attn_scratch_bytes = off - attn_beg; }
                 put(c.iq, AI * g.ix_heads * g.ix_hd), put(c.scores, AI * ss);
+                if (base != nullptr) c.scores_bytes = AI * ss * sizeof(float);
                 put(c.bm, AI * bm_stride()), put(c.bounds, 2048), put(c.w16, c.w16_elems);
                 if (c.has_eg) put(c.eg_x, ES * cols * ehd), put(c.eg_x16, ES * cols * ehd), put(c.eg_kv, ES * (H + 1) * D);
             } else {
@@ -6345,6 +6577,7 @@ struct Model::Impl {
                 p1_max = std::max(p1_max, off);
                 off = p1_u0;
                 put(c.iq, AI * g.ix_heads * g.ix_hd), put(c.scores, AI * ss), put(c.bm, AI * bm_stride());
+                if (base != nullptr) c.scores_bytes = 0;   // part-1 union aliases c.scores with Engram/Attention
                 p1_max = std::max(p1_max, off);
                 off = p1_u0;
                 const size_t attn_beg = off;
@@ -6369,6 +6602,7 @@ struct Model::Impl {
                 const size_t ffn_b0 = off;
                 put(c.sg, Z * FF), put(c.su, Z * FF), put(c.sh16, Z * FF), put(c.h16, (Z + kH16Pad) * FF);
                 put(c.y, Z * D);
+                if (base != nullptr) c.y_bytes = Z * D * sizeof(float);
                 if (base != nullptr) {
                     c.ffn_borrow_base = base + ffn_b0;
                     c.ffn_borrow_bytes = off - ffn_b0;
@@ -6378,10 +6612,12 @@ struct Model::Impl {
             } else {
                 // DS4_CHUNK_ALIAS=1: persistent cross-phase buffers + mutually-exclusive phase unions (0 ULP)
                 put(c.h, Z * H * D), put(c.x, Z * D), put(c.acc, Z * D), put(c.x16, Z * D);
+                if (base != nullptr) c.x_bytes = Z * D * sizeof(float);
                 put(c.topk, Z * topk_stride()), put(c.cand, Z * cand_stride());
                 put(c.mix, Z * 32), put(c.pre, Z * 8), put(c.a_pre, Z * 8), put(c.a_post, Z * 8), put(c.a_comb, Z * 64);
                 put(c.f_pre, Z * 8), put(c.f_post, Z * 8), put(c.f_comb, Z * 64);
                 put(c.y, Z * D);
+                if (base != nullptr) c.y_bytes = Z * D * sizeof(float);
                 const size_t u0 = off;
                 size_t umax = u0;
                 // Union 0: entry / Engram (dead before attention starts)
@@ -6990,28 +7226,96 @@ struct Model::Impl {
     // the chunked prompt's dense GEMM is 11.1 s of a 4K prompt at the library's rate.  Same operands and the same values (the
     // k order differs, so it is rounding-level: the quality gate and the acceptance gate cover it); STRATA_DENSE_PFGEMM=0 keeps
     // hipBLAS for an A/B.
+    // Zero-VRAM temporary FP16 dense-weight cache carved from strictly dead Chunk scratch regions during
+    // Engram, indexer, and attention multi-slab loops (0 B extra VRAM; preserves exact gemm_cols() slicing
+    // for 0-ULP parity and never aliases c.w16 so cuBLASLt Split-K workspace carving stays disjoint).
+    struct DeadFfnPool {
+        struct Reg {
+            uint8_t* ptr = nullptr;
+            size_t cap = 0, off = 0;
+        };
+        Reg reg[4];
+        int n = 0;
+        void add(void* ptr, size_t bytes) {
+            if (ptr != nullptr && bytes >= 256 && n < 4) reg[n++] = {static_cast<uint8_t*>(ptr), bytes, 0};
+        }
+        uint16_t* alloc(size_t elems) {
+            if (elems == 0 || elems > (SIZE_MAX - 256) / sizeof(uint16_t)) return nullptr;
+            const size_t bytes = align256(elems * sizeof(uint16_t));
+            for (int i = 0; i < n; ++i) {
+                if (bytes <= reg[i].cap && reg[i].off <= reg[i].cap - bytes) {
+                    uint16_t* out = reinterpret_cast<uint16_t*>(reg[i].ptr + reg[i].off);
+                    reg[i].off += bytes;
+                    return out;
+                }
+            }
+            return nullptr;
+        }
+    };
+    struct CachedMat {
+        static constexpr int kMaxSlices = 32;
+        uint16_t* full = nullptr;
+        uint16_t* slice[kMaxSlices] = {};
+        int cols = 0, n_slices = 0;
+    };
+    static int gemm_cols(const Chunk& c, const x3::Mat& m) {
+        if (m.n <= 0 || m.k <= 0) return 128;
+        return std::max(128, (int) std::min<size_t>((size_t) m.n, c.w16_elems / (size_t) m.k) / 128 * 128);
+    }
+    static void dequant_mat(Dev& d, const x3::Mat& m, int c0, int nc, uint16_t* dst) {
+        if (m.fmt != 0) gg::rows(nc == m.n ? m : gg::view(m, c0, nc), dst, false, d.st);   // (a GGUF's)
+        else x3::reconstruct_rows(nc == m.n ? m : x3::view(m, c0, nc), dst, false, d.st);
+    }
+    static CachedMat cache_mat(Dev& d, const Chunk& c, const x3::Mat& m, DeadFfnPool& pool) {
+        CachedMat cm;
+        if (m.n <= 0 || m.k <= 0) return cm;
+        cm.cols = gemm_cols(c, m);
+        const int ns = (m.n + cm.cols - 1) / cm.cols;
+        if (ns > CachedMat::kMaxSlices) return cm;
+        cm.n_slices = ns;
+        if (uint16_t* full = pool.alloc((size_t) m.n * (size_t) m.k)) {
+            dequant_mat(d, m, 0, m.n, full);
+            cm.full = full;
+            for (int si = 0; si < ns; ++si) cm.slice[si] = full + (size_t) si * (size_t) cm.cols * (size_t) m.k;
+            return cm;
+        }
+        for (int si = 0; si < ns; ++si) {
+            const int c0 = si * cm.cols, nc = std::min(cm.cols, m.n - c0);
+            if (uint16_t* dst = pool.alloc((size_t) nc * (size_t) m.k)) {
+                dequant_mat(d, m, c0, nc, dst);
+                cm.slice[si] = dst;
+            }
+        }
+        return cm;
+    }
+
     bool gemm(Dev& d, Chunk& c, const x3::Mat& m, const uint16_t* x16, int ldx, int rows, float* y, int ldy, float beta,
-              std::string& err) {
+              std::string& err, const CachedMat* cached = nullptr) {
         if (rows <= 0) return true;
 #if defined(STRATA_USE_HIP)   // (wmma_gemm.cu is part of the AMD builds only: a CUDA build has no such kernel and keeps cuBLAS)
         static const bool pf = strata::ds4::dense_pfgemm_default(env_tri("STRATA_DENSE_PFGEMM"), defaults_026());
 #endif
-        const int cols = std::max(128, (int) std::min<size_t>((size_t) m.n, c.w16_elems / (size_t) m.k) / 128 * 128);
-        for (int c0 = 0; c0 < m.n; c0 += cols) {
+        const int cols = gemm_cols(c, m);
+        int si = 0;
+        for (int c0 = 0; c0 < m.n; c0 += cols, ++si) {
             const int nc = std::min(cols, m.n - c0);
-            if (m.fmt != 0) gg::rows(nc == m.n ? m : gg::view(m, c0, nc), c.w16, false, d.st);   // (a GGUF's)
-            else x3::reconstruct_rows(nc == m.n ? m : x3::view(m, c0, nc), c.w16, false, d.st);
+            const uint16_t* w16 =
+                (cached != nullptr && si < cached->n_slices && cached->cols == cols) ? cached->slice[si] : nullptr;
+            if (w16 == nullptr) {
+                dequant_mat(d, m, c0, nc, c.w16);
+                w16 = c.w16;
+            }
 #if defined(STRATA_USE_HIP)
             if (pf && rows >= 64 && ((uintptr_t) x16 & 15u) == 0 &&
-                strata_pf_gemm_f16_ld(x16, ldx, c.w16, m.k, y + c0, rows, nc, m.k, ldy, beta, d.st))
+                strata_pf_gemm_f16_ld(x16, ldx, w16, m.k, y + c0, rows, nc, m.k, ldy, beta, d.st))
                 continue;
 #else
             if (gg::iq::use_wmma_dense_gemm() && rows >= 32 &&
-                gg::iq::gemm_f16_f32_wmma(c.w16, m.k, x16, ldx, y + c0, ldy, rows, nc, m.k, beta, d.st))
+                gg::iq::gemm_f16_f32_wmma(w16, m.k, x16, ldx, y + c0, ldy, rows, nc, m.k, beta, d.st))
                 continue;
 #endif
             const float one = 1.0f;
-            if (!gemm_f16_ex(c, nc, rows, m.k, one, c.w16, m.k, x16, ldx, beta, y + c0, ldy, err)) return false;
+            if (!gemm_f16_ex(c, nc, rows, m.k, one, w16, m.k, x16, ldx, beta, y + c0, ldy, err)) return false;
         }
         return true;
     }
@@ -7083,8 +7387,8 @@ struct Model::Impl {
     bool fat_gate_up(Chunk& c, const x3::SetArgs& sa, const uint8_t* blob, int row, int n, int a, int D, int FF,
                      cudaStream_t s, std::string& err) {
         const int tg = gg::expert_type(sa.lay, 0);
-        if (!gg::iq::f16_rows(tg, blob + sa.lay.trellis[0], D, FF, c.fat_w, D, s) ||
-            !gg::iq::f16_rows(tg, blob + sa.lay.trellis[1], D, FF, c.fat_w + (size_t) FF * D, D, s)) {
+        if (!gg::iq::f16_rows(tg, blob + sa.lay.trellis[0], D, FF, c.fat_w, D, s, gg::is_bsoa_role(sa.lay, 0)) ||
+            !gg::iq::f16_rows(tg, blob + sa.lay.trellis[1], D, FF, c.fat_w + (size_t) FF * D, D, s, gg::is_bsoa_role(sa.lay, 1))) {
             err = "the busy experts' path: gate / up not decoded";
             return false;
         }
@@ -7103,7 +7407,7 @@ struct Model::Impl {
     // y[lr0 + r] = down(h16[lr0 + r]), r < n
     bool fat_down(Chunk& c, const x3::SetArgs& sa, const uint8_t* blob, int lr0, int n, int D, int FF, cudaStream_t s,
                   std::string& err) {
-        if (!gg::iq::f16_rows(gg::expert_type(sa.lay, 2), blob + sa.lay.trellis[2], FF, D, c.fat_w, FF, s)) {
+        if (!gg::iq::f16_rows(gg::expert_type(sa.lay, 2), blob + sa.lay.trellis[2], FF, D, c.fat_w, FF, s, gg::is_bsoa_role(sa.lay, 2))) {
             err = "the busy experts' path: down not decoded";
             return false;
         }
@@ -7215,6 +7519,10 @@ struct Model::Impl {
                                                  (size_t) g.dim, cudaMemcpyHostToDevice, cs) == cudaSuccess;
                 }
             }
+            const x3::ExpertLayout& glay = l.nm > 1 ? member(l, m).hlay : l.lay;
+            const int gff = l.nm > 1 ? member(l, m).ffn : g.ff;
+            if (ok && gg::bsoa_role_mask(glay) != 0)
+                ok = gg::repack_expert_soa_device(glay, g.dim, gff, dst, cs);
             if (!ok) err = "streaming layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed";
             return ok;
         }
@@ -7486,10 +7794,10 @@ struct Model::Impl {
                     if (t_off >= dl.tail_bak_b0 && t_off >= base_b0 && t_off + ub <= dl.tail_bak_b0 + dl.tail_bak_len) {
                         store_blob = dl.tail_bak + (t_off - base_b0);
                         in_ram = true;
-                        if (l.nm > 1) it.half_blob = true;
+                        it.half_blob = true;
+                        it.from_bsoa = true;
                         // If d.tail_bak is page-locked (DS4_TAIL_PIN=1), DMA directly without staging memcpy (TP=1 & TP=2)!
                         if ((size_t) lx.dev < tail_bak_pinned.size() && tail_bak_pinned[(size_t) lx.dev] > 0) {
-                            it.half_blob = true;
                             it.src[0] = store_blob;
                             it.stage = -1;
                             it.left.store(0, std::memory_order_relaxed);
@@ -7832,6 +8140,11 @@ struct Model::Impl {
             uint8_t* dst = c.ring + r * c.ring_stride;
             const x3::ExpertLayout& lay = l.nm > 1 ? lx.hlay : l.lay;
             if (it.direct) {   // (already in the slot)
+                if (!it.from_bsoa && gg::bsoa_role_mask(lay) != 0 &&
+                    !gg::repack_expert_soa_device(lay, g.dim, l.nm > 1 ? lx.ffn : g.ff, dst, c.cs)) {
+                    err = "BSOA device repack failed on layer " + std::to_string(it.il);
+                    return false;
+                }
                 CK(cudaEventRecord(c.ring_fill[r], c.cs));
                 c.stream_bytes += (double) unit(lx);
                 ++c.n_dma;
@@ -7861,6 +8174,11 @@ struct Model::Impl {
                                              cudaMemcpyHostToDevice, c.cs));
                 } else
                     CK(cudaMemcpyAsync(dst + lay.trellis[2], it.src[2], mx_part_bytes(l, 2), cudaMemcpyHostToDevice, c.cs));
+            }
+            if (!it.from_bsoa && gg::bsoa_role_mask(lay) != 0 &&
+                !gg::repack_expert_soa_device(lay, g.dim, l.nm > 1 ? lx.ffn : g.ff, dst, c.cs)) {
+                err = "BSOA device repack failed on layer " + std::to_string(it.il);
+                return false;
             }
             CK(cudaEventRecord(c.ring_fill[r], c.cs));
             if (it.stage >= 0) CK(cudaEventRecord(c.stage_ev[(size_t) it.stage], c.cs));
@@ -8835,18 +9153,10 @@ struct Model::Impl {
 #if defined(__linux__) && !defined(STRATA_METAL) && !defined(STRATA_USE_HIP)
                     {
                         char bus_id[32] = {};
-                        if (cudaDeviceGetPCIBusId(bus_id, (int) sizeof(bus_id), d.id) == cudaSuccess) {
-                            for (char* q = bus_id; *q; ++q)
-                                if (*q >= 'A' && *q <= 'Z') *q = (char) (*q - 'A' + 'a');
-                            std::string sys_p = std::string("/sys/bus/pci/devices/") + bus_id + "/numa_node";
-                            if (std::FILE* nf = std::fopen(sys_p.c_str(), "r")) {
-                                int nd = -1;
-                                if (std::fscanf(nf, "%d", &nd) == 1 && nd >= 0) tail_numa = nd;
-                                std::fclose(nf);
-                            }
-                        } else {
+                        if (cudaDeviceGetPCIBusId(bus_id, (int) sizeof(bus_id), d.id) == cudaSuccess)
+                            tail_numa = os::pci_numa_node(bus_id);
+                        else
                             (void) cudaGetLastError();
-                        }
                     }
 #endif
                     uint8_t* p = static_cast<uint8_t*>(os::anon_alloc(cap, tail_numa, tail_numa >= 0 ? std::max(2, NH) : 1));
@@ -9132,9 +9442,18 @@ struct Model::Impl {
                     for (int m = 0; m < l.nm && ok; ++m) {   // (a group: each member its part)
                         const Layer& x = member(l, m);
                         cudaSetDevice(devs[(size_t) x.dev].id);
-                        if (l.nm > 1) blob_to_half(l, stage, m, stage2);
-                        ok = cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(x)), l.nm > 1 ? stage2 : stage,
-                                        unit(x), cudaMemcpyHostToDevice) == cudaSuccess;
+                        const uint8_t* hsrc = stage;
+                        if (l.nm > 1) {
+                            blob_to_half(l, stage, m, stage2);
+                            if (gg::bsoa_role_mask(x.hlay) != 0)
+                                ok = gg::repack_expert_soa_host(x.hlay, g.dim, x.ffn, stage2, stage2);
+                            hsrc = stage2;
+                        } else if (gg::bsoa_role_mask(l.lay) != 0) {
+                            ok = gg::repack_expert_soa_host(l.lay, g.dim, g.ff, stage, stage2);
+                            hsrc = stage2;
+                        }
+                        ok = ok && cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(x)), hsrc,
+                                              unit(x), cudaMemcpyHostToDevice) == cudaSuccess;
                     }
                     if (!ok) {
                         std::lock_guard<std::mutex> lk(emu);
@@ -10035,7 +10354,7 @@ struct Model::Impl {
         // 5070 / PCIe 5.0 - the staging copy sits in the layer's critical path - and its answers depend on the timing of which lane
         // took which expert, the CPU lane's are the mmap path's byte for byte)
         const bool want_zc = std::getenv("DS4_STORE_ZC") && std::atoi(std::getenv("DS4_STORE_ZC")) != 0 && devs.size() == 1 &&
-                             L[0].nm == 1;
+                             L[0].nm == 1 && gg::bsoa_role_mask(L[0].lay) == 0;
         if (want_zc) {   // the arena's chunks registered for the GPU to read in place (zero-copy over PCIe)
             const int dev0 = devs[0].id;
             {   // (a unified-memory GPU whose budget the weights already fill: the registered store is the same RAM, past the budget the GPU faults)
@@ -10270,7 +10589,8 @@ struct Model::Impl {
     }
 
     std::vector<LaneCfg> lane_cfgs() const {
-        std::vector<std::vector<os::Core>> parts = core_threads;
+        const auto& base_nodes = !l0_plan.worker_nodes.empty() ? l0_plan.worker_nodes : core_threads;
+        std::vector<std::vector<os::Core>> parts = base_nodes;
         if ((int) parts.size() < NH && !parts.empty()) {   // (DS4_COPY_NUMA=2 on one node, a test: its cores split in NH)
             std::vector<os::Core> all = parts[0];
             parts.assign((size_t) NH, {});
@@ -10352,37 +10672,21 @@ struct Model::Impl {
             out.back().measured = has_q10 && (cg_quota <= 0);
         }
         if (mixed) out.push_back(make("pcores", false, [top](const os::Core& co) { return co.eff == top; }));
-        if (one_over_all && !core_threads.empty()) {
+        if (one_over_all && !base_nodes.empty()) {
             LaneCfg c;
             c.name = "node";
             c.cpus.emplace_back();
-            for (const os::Core& co : core_threads[0]) c.cpus[0].push_back(co.cpus[0]);
+            for (const os::Core& co : base_nodes[0]) c.cpus[0].push_back(co.cpus[0]);
             out.push_back(c);
         }
         return out;
     }
     std::vector<std::unique_ptr<Pool>> pools_for(const LaneCfg& c) const {
         std::vector<std::unique_ptr<Pool>> out;
-        const int svc = !cores.empty() && !cores[0].empty() ? cores[0][0] : -1;
+        const int svc = l0_plan.svc_cpu >= 0 ? l0_plan.svc_cpu : (!cores.empty() && !cores[0].empty() ? cores[0][0] : -1);
         for (size_t X = 0; X < c.cpus.size(); ++X) {
             std::vector<int> v = c.cpus[X];
-            if (X == 0) v.erase(std::remove(v.begin(), v.end(), svc), v.end());   // (the service thread's)
-            // cores of the first pool left free beside the host thread's, for the thread that launches the decode's kernels
-            // (and waits on the device) and whatever else the PC runs: with a worker spinning on every other logical CPU
-            // that thread waits for a core (Project Maya #359, a 20-core Windows 11 PC: decode 28.3 -> 55.5 tok/s).  Only
-            // when the lane would take every logical CPU and --cpu-threads is not given.
-            // STRATA_DS4_LANE_FREE: the cores left free (2 by default, 0: as before)
-            {
-                static const int lane_free = [] {
-                    const char* e = std::getenv("STRATA_DS4_LANE_FREE");
-                    return e != nullptr ? std::max(0, std::atoi(e)) : 2;
-                }();
-                size_t lane_cpus = 0;
-                for (const auto& cv : c.cpus) lane_cpus += cv.size();
-                const bool lane_takes_all = lane_cpus >= (size_t) std::max(1u, std::thread::hardware_concurrency());
-                if (X == 0 && o.cpu_threads <= 0 && lane_free > 0 && (int) v.size() > lane_free + 1 && lane_takes_all)
-                    v.resize(v.size() - (size_t) lane_free);
-            }
+            if (X == 0) v.erase(std::remove(v.begin(), v.end(), svc), v.end());   // (the service thread's; L0 dispatch cores already reserved in l0_plan)
             int nw = (int) v.size();
             if (o.cpu_threads > 0) nw = std::max(X == 0 ? 0 : 1, std::min(nw, o.cpu_threads / NH - (X == 0 ? 1 : 0)));
             const bool skip_pin = (NH == 1 && cgroup_cpu_quota() > 0 && std::getenv("DS4_FORCE_PIN") == nullptr);
@@ -10454,7 +10758,7 @@ struct Model::Impl {
         for (size_t i = 0; i < cfgs.size(); ++i)
             if (i != cur) cand[i] = pools_for(cfgs[i]);
         std::vector<double> best(cfgs.size(), 1e30);
-        const int svc = !cores.empty() && !cores[0].empty() ? cores[0][0] : -1;
+        const int svc = l0_plan.svc_cpu >= 0 ? l0_plan.svc_cpu : (!cores.empty() && !cores[0].empty() ? cores[0][0] : -1);
         std::thread th([&] {
             if (svc >= 0 && !(NH == 1 && cgroup_cpu_quota() > 0 && std::getenv("DS4_FORCE_PIN") == nullptr)) pin_self(svc);
             size_t set = 0;
@@ -14933,17 +15237,27 @@ struct Model::Impl {
         const std::vector<cudaStream_t>& copy_st = B.st;
         bool ok = copy_mode ? read_mx(l, sw.in, sw_a) : read_mx_file(l, sw.in, sw_a);   // (a copy holds its slot till
                                                                                           // this swap's switch)
+        const bool layer_bsoa = gg::bsoa_role_mask(l.nm > 1 ? member(l, 0).hlay : l.lay) != 0;
         for (int m = 0; m < l.nm && ok; ++m) {
             const Layer& x = member(l, m);
             cudaSetDevice(devs[(size_t) x.dev].id);
             cudaStream_t cs = copy_st[(size_t) x.dev];
-            if (l.nm > 1) blob_to_half(l, sw_a, m, sw_h);
+            const uint8_t* hsrc = sw_a;
+            if (l.nm > 1) {
+                blob_to_half(l, sw_a, m, sw_h);
+                if (gg::bsoa_role_mask(x.hlay) != 0)
+                    ok = gg::repack_expert_soa_host(x.hlay, g.dim, x.ffn, sw_h, sw_h);
+                hsrc = sw_h;
+            } else if (gg::bsoa_role_mask(l.lay) != 0) {
+                ok = gg::repack_expert_soa_host(l.lay, g.dim, g.ff, sw_a, sw_h);
+                hsrc = sw_h;
+            }
             if (l.spare_vram >= l.n_main) tail_bak_invalidate(x.dev, l.spare_vram - l.n_main);
-            ok = cudaMemcpyAsync(sat(l, x, l.spare_vram, unit(x)), l.nm > 1 ? sw_h : sw_a, unit(x),
-                                 cudaMemcpyHostToDevice, cs) == cudaSuccess &&
+            ok = ok && cudaMemcpyAsync(sat(l, x, l.spare_vram, unit(x)), hsrc, unit(x),
+                                       cudaMemcpyHostToDevice, cs) == cudaSuccess &&
                  cudaStreamSynchronize(cs) == cudaSuccess;
         }
-        if (sw.ram >= 0) {   // `out` from its VRAM slot (each member its part) into the spare RAM slot
+        if (sw.ram >= 0 && !layer_bsoa) {   // `out` from its VRAM slot (each member its part) into the spare RAM slot
             bool got = ok;
             for (int m = 0; m < l.nm && got; ++m) {
                 const Layer& x = member(l, m);
@@ -14956,7 +15270,10 @@ struct Model::Impl {
             }
             if (got) blob_to_ram(l, sw_b, sw.ram);
             else sw.ram = -1;   // (back to the file's pages then)
-        } else if (ok && store && l.nm == 1 && l.lay.fmt == gg::kFmtMXFP4 && strata::ds4::store_feature_default(env_tri("DS4_STORE_PUT"), defaults_026())) {
+        } else if (sw.ram >= 0 && layer_bsoa) {
+            sw.ram = -1;   // never copy BSOA VRAM bytes into AoS CPU RAM (file_experts reads AoS from file)
+        } else if (ok && store && l.nm == 1 && l.lay.fmt == gg::kFmtMXFP4 && gg::bsoa_role_mask(l.lay) == 0 &&
+                   strata::ds4::store_feature_default(env_tri("DS4_STORE_PUT"), defaults_026())) {
             // `out` goes back to the CPU lane: its blob is in VRAM, so it is copied into a store slot now - the lane would otherwise read it from
             // the SSD and wait for it (1-2 misses a token on the 251 GB R9700 box).  DS4_STORE_PUT=0: off.
             uint8_t* dst = store->put_begin(l.il, sw.out);
@@ -16208,7 +16525,8 @@ struct Model::Impl {
     int lane_class(int li) const { return li >= 0 && li < (int) ln_layer.size() ? ln_layer[(size_t) li] : -1; }
     // a layer the PCIe lane can serve: a trunk layer of one GPU, a GGUF's experts, whose decode picks fit the slots
     static bool lane_layer_ok(const Layer& l) {
-        return !l.mtp && l.nm == 1 && l.lay.fmt == gg::kFmtMXFP4 && l.k_exp > 0 && l.k_exp <= kPicks && l.blob > 0;
+        return !l.mtp && l.nm == 1 && l.lay.fmt == gg::kFmtMXFP4 && gg::bsoa_role_mask(l.lay) == 0 &&
+               l.k_exp > 0 && l.k_exp <= kPicks && l.blob > 0;
     }
     std::string lane_fmt(const Layer& l) const {
         return std::string(gg::type_name(gg::expert_type(l.lay, 0))) + "/" + gg::type_name(gg::expert_type(l.lay, 1)) +
@@ -17422,6 +17740,7 @@ struct Model::Impl {
         return ok;
     }
     bool draft_(int y, std::vector<int>& out, std::vector<float>& conf, std::string& err) {
+        wait_warm();
         out.clear();
         conf.clear();
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank;
@@ -18273,6 +18592,7 @@ struct Model::Impl {
 
     bool draft_multi_(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
                       std::vector<std::vector<float>>& conf, std::string& err) {
+        wait_warm();
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank, NR = n * T;
         WinPlan dp;   // (the rows: conversation sv[c]'s block at rows c * T .., its positions pos ..)
         dp.nrow = NR;
@@ -18754,17 +19074,35 @@ struct Model::Impl {
             uint8_t* host = c.eg_host[slot] + (size_t) l.eg * c.C * per;
             CK(cudaMemcpyAsync(c.eg_rows, host, (size_t) T * per, cudaMemcpyHostToDevice, s));
             CK(cudaEventRecord(c.eg_ev[slot], s));
+            CachedMat eg_w16;
+#if !defined(STRATA_METAL)
+            if (prefill_w16_cache_on() && T > 256) {
+                DeadFfnPool eg_pool;
+                if (c.ffn_borrow_base != nullptr && c.ffn_borrow_bytes > 0)
+                    eg_pool.add(c.ffn_borrow_base, c.ffn_borrow_bytes);
+                else if (c.y != nullptr && c.y_bytes > 0)
+                    eg_pool.add(c.y, c.y_bytes);
+                if (!chunk_alias_on()) {
+                    if (c.attn_scratch != nullptr && c.attn_scratch_bytes > 0)
+                        eg_pool.add(c.attn_scratch, c.attn_scratch_bytes);
+                    if (c.scores != nullptr && c.scores_bytes > 0)
+                        eg_pool.add(c.scores, c.scores_bytes);
+                }
+                eg_w16 = cache_mat(d, c, l.eg_wkv, eg_pool);
+            }
+#endif
+            const CachedMat* eg_w16_p = eg_w16.n_slices > 0 ? &eg_w16 : nullptr;
             for (int s0 = 0; s0 < T; s0 += 256) {
                 const int ns = std::min(256, T - s0);
                 engram_dequant_tok(c.eg_rows + (size_t) s0 * per, per, cols, ns, ehd, c.eg_x, s, (int) eg_fmt[(size_t) l.eg], eg_rb);
                 x3::rows_f16(c.eg_x, cols * ehd, nullptr, ns, cols * ehd, c.eg_x16, s);
                 if (l.eg_sharded) {
                     CK(cudaMemsetAsync(c.eg_kv, 0, (size_t) ns * (size_t) (H + 1) * (size_t) D * sizeof(float), s));
-                    if (!gemm(d, c, l.eg_wkv, c.eg_x16, cols * ehd, ns, c.eg_kv + l.eg_wkv_off, (H + 1) * D, 0.0f, err))
+                    if (!gemm(d, c, l.eg_wkv, c.eg_x16, cols * ehd, ns, c.eg_kv + l.eg_wkv_off, (H + 1) * D, 0.0f, err, eg_w16_p))
                         return false;
                     allreduce_chunks(c.eg_kv, (size_t) ns * (size_t) (H + 1) * (size_t) D, ab, mi, c.arb_seq, d.xcnt, s);
                 } else {
-                    if (!gemm(d, c, l.eg_wkv, c.eg_x16, cols * ehd, ns, c.eg_kv, (H + 1) * D, 0.0f, err)) return false;
+                    if (!gemm(d, c, l.eg_wkv, c.eg_x16, cols * ehd, ns, c.eg_kv, (H + 1) * D, 0.0f, err, eg_w16_p)) return false;
                 }
                 engram_gate(c.h + (size_t) s0 * H * D, c.eg_kv, l.eg_w, H, D, ns, g.eps, s);
             }
@@ -18927,6 +19265,7 @@ struct Model::Impl {
                     float* ix_bm = c.bm;
                     long long ix_ss = ss_dyn <= ss ? ss_dyn : ss;
                     long long ix_bm_ss = (l.cand_src && bm_ss_dyn <= (long long) bm_stride()) ? bm_ss_dyn : (long long) bm_stride();
+                    size_t ix_borrow_used = 0;
                     if (borrow_ix_on && c.ffn_borrow_base != nullptr && c.ffn_borrow_bytes > 4096) {
                         const size_t row_iq_b = (size_t) g.ix_heads * (size_t) g.ix_hd * sizeof(float);
                         const size_t row_sc_b = (size_t) ss_dyn * sizeof(float);
@@ -18951,6 +19290,7 @@ struct Model::Impl {
                                 ix_slab = cand_slab;
                                 ix_ss = ss_dyn;
                                 ix_bm_ss = bm_ss_dyn;
+                                ix_borrow_used = off;
                             } else {
                                 ix_iq = c.iq;
                                 ix_scores = c.scores;
@@ -18958,18 +19298,32 @@ struct Model::Impl {
                             }
                         }
                     }
+                    CachedMat iq_w16;
+#if !defined(STRATA_METAL)
+                    if (prefill_w16_cache_on() && T > ix_slab) {
+                        DeadFfnPool ix_pool;
+                        if (c.ffn_borrow_base != nullptr && c.ffn_borrow_bytes > ix_borrow_used)
+                            ix_pool.add(c.ffn_borrow_base + ix_borrow_used, c.ffn_borrow_bytes - ix_borrow_used);
+                        else if (c.ffn_borrow_base == nullptr && c.y != nullptr && c.y_bytes > 0)
+                            ix_pool.add(c.y, c.y_bytes);
+                        if (!chunk_alias_on() && c.attn_scratch != nullptr && c.attn_scratch_bytes > 0)
+                            ix_pool.add(c.attn_scratch, c.attn_scratch_bytes);
+                        iq_w16 = cache_mat(d, c, l.i_wq_b, ix_pool);
+                    }
+#endif
+                    const CachedMat* iq_w16_p = iq_w16.n_slices > 0 ? &iq_w16 : nullptr;
                     for (int a0 = 0; a0 < T; a0 += ix_slab) {
                         const int na = std::min(ix_slab, T - a0);
                         const int64_t pa = p0 + a0;
                         if (l.ix_sharded) {
                             CK(cudaMemsetAsync(ix_iq, 0, (size_t) na * (size_t) g.ix_heads * (size_t) g.ix_hd * sizeof(float), s));
                             if (!gemm(d, c, l.i_wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, ix_iq + l.i_wqb_off,
-                                      g.ix_heads * g.ix_hd, 0.0f, err))
+                                      g.ix_heads * g.ix_hd, 0.0f, err, iq_w16_p))
                                 return false;
                             allreduce_chunks(ix_iq, (size_t) na * (size_t) g.ix_heads * (size_t) g.ix_hd, ab, mi, c.arb_seq, d.xcnt, s);
                         } else {
                             if (!gemm(d, c, l.i_wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, ix_iq,
-                                      g.ix_heads * g.ix_hd, 0.0f, err))
+                                      g.ix_heads * g.ix_hd, 0.0f, err, iq_w16_p))
                                 return false;
                         }
                         Finish fi;
@@ -19064,49 +19418,44 @@ struct Model::Impl {
         prof_mark(d, 7);
         // the attention in slabs: q, the sparse attention, wo_a, wo_b (this member's share) into acc
         if (NHL == 0) CK(cudaMemsetAsync(c.acc, 0, (size_t) T * D * sizeof(*c.acc), s));   // (no heads)
-        uint16_t* wqb_w16 = nullptr;
-        uint16_t* woa_w16[64] = {};
+        CachedMat wqb_w16, wob_w16, woa_w16[64];
         bool defer_wob = false;
         uint16_t* oa16_all = nullptr;
 #if !defined(STRATA_METAL)
-        if (NHL > 0 && c.ffn_borrow_base != nullptr) {
-            const size_t wq_bytes = align256((size_t) l.wq_b.n * (size_t) l.wq_b.k * sizeof(uint16_t));
-            if (wq_bytes > 0 && wq_bytes <= c.ffn_borrow_bytes &&
-                (T > c.A || (size_t) l.wq_b.n * (size_t) l.wq_b.k > c.w16_elems)) {
-                wqb_w16 = reinterpret_cast<uint16_t*>(c.ffn_borrow_base);
-                dequant_mat_f16(l.wq_b, wqb_w16, s);
-                if (T > c.A && OG > 0 && OG <= 64) {
-                    size_t off_woa = wq_bytes;
-                    bool fits_woa = true;
-                    for (int gi = 0; gi < OG; ++gi) {
-                        const size_t gb = align256((size_t) l.wo_a[gi].n * (size_t) l.wo_a[gi].k * sizeof(uint16_t));
-                        if (gb == 0 || off_woa + gb > c.ffn_borrow_bytes) { fits_woa = false; break; }
-                        off_woa += gb;
-                    }
-                    if (fits_woa) {
-                        size_t cur = wq_bytes;
-                        for (int gi = 0; gi < OG; ++gi) {
-                            woa_w16[gi] = reinterpret_cast<uint16_t*>(c.ffn_borrow_base + cur);
-                            dequant_mat_f16(l.wo_a[gi], woa_w16[gi], s);
-                            cur += align256((size_t) l.wo_a[gi].n * (size_t) l.wo_a[gi].k * sizeof(uint16_t));
-                        }
-                    }
-                }
-            }
+        if (NHL > 0) {
             const size_t oa16_bytes = (size_t) T * (size_t) OG * (size_t) g.o_lora * sizeof(uint16_t);
             if (T > c.A && c.x != nullptr && oa16_bytes <= c.x_bytes) {
                 defer_wob = true;
                 oa16_all = reinterpret_cast<uint16_t*>(c.x);
             }
+            if (prefill_w16_cache_on() && (T > c.A || (size_t) l.wq_b.n * (size_t) l.wq_b.k > c.w16_elems)) {
+                DeadFfnPool attn_pool;
+                if (c.ffn_borrow_base != nullptr && c.ffn_borrow_bytes > 0)
+                    attn_pool.add(c.ffn_borrow_base, c.ffn_borrow_bytes);
+                else if (c.y != nullptr && c.y_bytes > 0)
+                    attn_pool.add(c.y, c.y_bytes);
+                if (!chunk_alias_on() && c.scores != nullptr && c.scores_bytes > 0)
+                    attn_pool.add(c.scores, c.scores_bytes);
+                wqb_w16 = cache_mat(d, c, l.wq_b, attn_pool);
+                if (T > c.A) {
+                    for (int gi = 0; gi < OG && gi < 64; ++gi) woa_w16[gi] = cache_mat(d, c, l.wo_a[gi], attn_pool);
+                    if (!defer_wob) wob_w16 = cache_mat(d, c, l.wo_b, attn_pool);
+                }
+            }
         }
 #endif
         for (int a0 = 0; a0 < T && NHL > 0; a0 += c.A) {
             const int na = std::min(c.A, T - a0);
-            if (wqb_w16 != nullptr) {
-                if (!gemm_f16_predecoded(d, c, wqb_w16, l.wq_b.n, l.wq_b.k, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora,
+#if !defined(STRATA_USE_HIP)
+            if (wqb_w16.full != nullptr) {
+                if (!gemm_f16_predecoded(d, c, wqb_w16.full, l.wq_b.n, l.wq_b.k, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora,
                                          na, c.q, HQ, 0.0f, err))
                     return false;
-            } else if (!gemm(d, c, l.wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.q, HQ, 0.0f, err)) return false;
+            } else
+#endif
+            if (!gemm(d, c, l.wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.q, HQ, 0.0f, err,
+                      wqb_w16.n_slices > 0 ? &wqb_w16 : nullptr))
+                return false;
             Finish fr;
             fr.rd = g.rd;
             fr.pos = (int) (p0 + a0);
@@ -19140,13 +19489,17 @@ struct Model::Impl {
             x3::rows_f16(c.o, HQ, nullptr, na, HQ, c.o16, s);
             const int per = HQ / OG;
             for (int gi = 0; gi < OG; ++gi) {
-                if (woa_w16[gi] != nullptr) {
-                    if (!gemm_f16_predecoded(d, c, woa_w16[gi], l.wo_a[gi].n, l.wo_a[gi].k,
+#if !defined(STRATA_USE_HIP)
+                if (gi < 64 && woa_w16[gi].full != nullptr) {
+                    if (!gemm_f16_predecoded(d, c, woa_w16[gi].full, l.wo_a[gi].n, l.wo_a[gi].k,
                                              c.o16 + (size_t) gi * per, HQ, na, c.oa + (size_t) gi * g.o_lora,
                                              OG * g.o_lora, 0.0f, err))
                         return false;
-                } else if (!gemm(d, c, l.wo_a[gi], c.o16 + (size_t) gi * per, HQ, na, c.oa + (size_t) gi * g.o_lora,
-                                 OG * g.o_lora, 0.0f, err))
+                } else
+#endif
+                if (!gemm(d, c, l.wo_a[gi], c.o16 + (size_t) gi * per, HQ, na, c.oa + (size_t) gi * g.o_lora,
+                          OG * g.o_lora, 0.0f, err,
+                          (gi < 64 && woa_w16[gi].n_slices > 0) ? &woa_w16[gi] : nullptr))
                     return false;
             }
             if (defer_wob) {
@@ -19154,7 +19507,10 @@ struct Model::Impl {
                              oa16_all + (size_t) a0 * OG * g.o_lora, s);
             } else {
                 x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora, c.oa16, s);
-                if (a0 + c.A >= T && c.ffn_borrow_base != nullptr) {
+                if (wob_w16.n_slices > 0) {
+                    if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err, &wob_w16))
+                        return false;
+                } else if (a0 + c.A >= T && c.ffn_borrow_base != nullptr) {
                     if (!gemm_with_scratch(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f,
                                            c.ffn_borrow_base, c.ffn_borrow_bytes, err))
                         return false;
@@ -19164,8 +19520,10 @@ struct Model::Impl {
             }
         }
         if (NHL > 0 && defer_wob) {
+            uint8_t* wob_scr = c.ffn_borrow_base != nullptr ? c.ffn_borrow_base : reinterpret_cast<uint8_t*>(c.y);
+            const size_t wob_scr_b = c.ffn_borrow_base != nullptr ? c.ffn_borrow_bytes : c.y_bytes;
             if (!gemm_with_scratch(d, c, l.wo_b, oa16_all, OG * g.o_lora, T, c.acc, D, 0.0f,
-                                   c.ffn_borrow_base, c.ffn_borrow_bytes, err))
+                                   wob_scr, wob_scr_b, err))
                 return false;
         }
         if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
@@ -19588,8 +19946,8 @@ struct Model::Impl {
             engram_rows(run.p0[(size_t) k], run.T[(size_t) k], li, c.eg_host[u % 2] + (size_t) li * c.C * eg_per);
         };
         size_t eg_u = 0;
-        std::future<void> eg_next;
-        if (!egu.empty()) eg_next = std::async(std::launch::async, read_eg, (size_t) 0);
+        EgPrefetcher eg_pf;
+        if (!egu.empty()) eg_pf.submit([&read_eg] { read_eg((size_t) 0); });
         for (size_t li = 0; li < c.fl_layers.size(); ++li) {
             const int il = c.fl_layers[li];
             Layer& L0 = L[(size_t) il];
@@ -19608,10 +19966,13 @@ struct Model::Impl {
                 run.snaps(p0, T, wp);
                 if (L0.eg >= 0) {   // this unit's rows ready, the next one's on their way
                     const double te = now_ms();
-                    eg_next.get();
+                    eg_pf.wait();
                     st.engram_ms += now_ms() - te;
                     wp.eg_slot = (int) (eg_u % 2);
-                    if (++eg_u < egu.size()) eg_next = std::async(std::launch::async, read_eg, eg_u);
+                    if (++eg_u < egu.size()) {
+                        const size_t next_u = eg_u;
+                        eg_pf.submit([&read_eg, next_u] { read_eg(next_u); });
+                    }
                 }
                 if (li == 0) {   // the chunk's input: its embedding rows
                     if (k >= 2) CK(cudaEventSynchronize(c.emb_ev[slot]));
@@ -19767,13 +20128,93 @@ struct Model::Impl {
             for (int m = 0; m < l0.nm; ++m)
                 if (member(l0, m).dev == di && !l0.mtp && l0.eg >= 0) egs.push_back(l0.eg);
         const size_t eg_per = (size_t) (pk.eg_ngram - 1) * pk.eg_heads * (eg_rb + pk.eg_hd / 32);
+        const bool use_eg_pipe = eg_pipe_on();
         auto read_eg = [this, &c, &run, &egs, eg_per](int k) {
             if (k >= 2) cudaEventSynchronize(c.eg_ev[k % 2]);
             for (int li : egs)
                 engram_rows(run.p0[(size_t) k], run.T[(size_t) k], li, c.eg_host[k % 2] + (size_t) li * c.C * eg_per);
         };
-        std::future<void> eg_next;
-        if (!egs.empty()) eg_next = std::async(std::launch::async, read_eg, 0);
+        // Per-layer async Engram overlap (Strata#11507) driven by persistent EgPrefetcher (zero per-chunk thread churn):
+        // layers before each Engram layer launch immediately while Engram rows finish reading in background, and
+        // chunk k+1 prefetches immediately after chunk k's last Engram layer on this device finishes.
+        struct EgPipe {
+            struct Slot {
+                int k = -1;
+                std::vector<std::unique_ptr<EgBatch>> batches;
+                std::vector<uint8_t> issued;
+                std::mutex mu;
+                std::condition_variable cv;
+            };
+            Impl* self;
+            Chunk* cp;
+            const Run* rp;
+            const std::vector<int>* egs;
+            size_t eg_per;
+            int nk;
+            Slot sl[2];
+            EgPrefetcher pf;
+
+            EgPipe(Impl* m, Chunk* c_, const Run* r_, const std::vector<int>* e_, size_t ep, int nk_)
+                : self(m), cp(c_), rp(r_), egs(e_), eg_per(ep), nk(nk_) {
+                for (int s = 0; s < 2; ++s) {
+                    sl[s].batches.reserve(egs->size());
+                    for (size_t i = 0; i < egs->size(); ++i) sl[s].batches.emplace_back(new EgBatch());
+                    sl[s].issued.assign(egs->size(), 0);
+                }
+            }
+            ~EgPipe() {
+                pf.stop();
+                for (int s = 0; s < 2; ++s)
+                    for (auto& bp : sl[s].batches)
+                        if (bp && bp->live) self->eg_finish(*bp);
+            }
+            void start(int k) {
+                if (egs->empty() || k < 0 || k >= nk) return;
+                const int s = k & 1;
+                pf.wait();
+                Slot& S = sl[s];
+                for (auto& bp : S.batches)
+                    if (bp && bp->live) self->eg_finish(*bp);
+                S.k = k;
+                std::fill(S.issued.begin(), S.issued.end(), 0);
+                pf.submit([this, &S, k, s] {
+                    if (k >= 2) cudaEventSynchronize(cp->eg_ev[s]);
+                    for (size_t idx = 0; idx < egs->size(); ++idx) {
+                        const int li = (*egs)[idx];
+                        self->eg_issue(rp->p0[(size_t) k], rp->T[(size_t) k], li,
+                                       cp->eg_host[s] + (size_t) li * cp->C * eg_per, *S.batches[idx]);
+                        {
+                            std::lock_guard<std::mutex> lk(S.mu);
+                            S.issued[idx] = 1;
+                        }
+                        S.cv.notify_all();
+                    }
+                });
+            }
+            void wait_layer(int k, int li) {
+                if (egs->empty()) return;
+                size_t idx = egs->size();
+                for (size_t i = 0; i < egs->size(); ++i)
+                    if ((*egs)[i] == li) {
+                        idx = i;
+                        break;
+                    }
+                if (idx == egs->size()) return;
+                Slot& S = sl[k & 1];
+                if (S.k != k) start(k);
+                {
+                    std::unique_lock<std::mutex> lk(S.mu);
+                    S.cv.wait(lk, [&] { return S.issued[idx] != 0; });
+                }
+                self->eg_finish(*S.batches[idx]);
+                if (idx + 1 == egs->size() && k + 1 < nk && sl[(k + 1) & 1].k != k + 1) start(k + 1);
+            }
+        } eg_pipe(this, &c, &run, &egs, eg_per, nk);
+        EgPrefetcher eg_pf;
+        if (!egs.empty() && nk > 0) {
+            if (use_eg_pipe) eg_pipe.start(0);
+            else eg_pf.submit([&read_eg] { read_eg(0); });
+        }
         // Remote KV/IK sources produced at or before run.yoco that are ONLY consumed by post-YOCO layers (> run.yoco)
         // on this device: drained lazily via the kSrChunkSlots ring so upstream groups in 2-pass YOCO never stall
         // waiting on downstream layer run.yoco during pre-cut chunks!
@@ -19849,11 +20290,18 @@ struct Model::Impl {
             const int64_t p0 = run.p0[(size_t) k];
             const int T = run.T[(size_t) k], slot = k % 2, sr_slot = k % Src::kSrChunkSlots;
             const bool last_k = k + 1 == nk;
-            if (!egs.empty()) {   // chunk k's rows ready, chunk k + 1's on their way
-                const double te = now_ms();
-                eg_next.get();
-                if (d.mi == 0) st.engram_ms += now_ms() - te;
-                if (k + 1 < nk) eg_next = std::async(std::launch::async, read_eg, k + 1);
+            if (!egs.empty()) {   // chunk k's rows ready (or per-layer overlapped via EgPipe)
+                if (use_eg_pipe) {
+                    if (eg_pipe.sl[slot].k != k) eg_pipe.start(k);
+                } else {
+                    const double te = now_ms();
+                    eg_pf.wait();
+                    if (d.mi == 0) st.engram_ms += now_ms() - te;
+                    if (k + 1 < nk) {
+                        const int next_k = k + 1;
+                        eg_pf.submit([&read_eg, next_k] { read_eg(next_k); });
+                    }
+                }
             }
             WinPlan wp;
             wp.par = true;
@@ -19870,6 +20318,11 @@ struct Model::Impl {
                 for (int m = 0; m < L0.nm; ++m)
                     if (member(L0, m).dev == di) mi = m;
                 if (mi < 0) continue;
+                if (use_eg_pipe && !L0.mtp && L0.eg >= 0) {
+                    const double te = now_ms();
+                    eg_pipe.wait_layer(k, L0.eg);
+                    if (d.mi == 0) st.engram_ms += now_ms() - te;
+                }
                 if (!started || (il > 0 && L[(size_t) il - 1].grp != L0.grp)) {   // input: embed or previous group's per-pass hand-off
                     started = true;
                     if (il == 0) {
@@ -20583,19 +21036,30 @@ struct Model::Impl {
                     const int e = jobs[i].e;
                     bool ok_j = l.blob <= rf_bytes && read_mx_file(l, e, stage);
                     std::vector<uint8_t> half_buf;
-                    if (ok_j && l.nm > 1) half_buf.resize(l.blob);
+                    const bool bsoa_nm1 = (l.nm == 1 && gg::bsoa_role_mask(l.lay) != 0);
+                    if (ok_j && (l.nm > 1 || bsoa_nm1)) half_buf.resize(l.blob);
                     for (int m = 0; m < l.nm && ok_j; ++m) {
                         const Layer& x = member(l, m);
                         cudaSetDevice(devs[(size_t) x.dev].id);
-                        if (l.nm > 1) blob_to_half(l, stage, m, half_buf.data());
-                        ok_j = cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(x)), l.nm > 1 ? half_buf.data() : stage,
-                                          unit(x), cudaMemcpyHostToDevice) == cudaSuccess;
+                        const uint8_t* hsrc = stage;
+                        if (l.nm > 1) {
+                            blob_to_half(l, stage, m, half_buf.data());
+                            if (gg::bsoa_role_mask(x.hlay) != 0)
+                                ok_j = gg::repack_expert_soa_host(x.hlay, g.dim, x.ffn, half_buf.data(), half_buf.data());
+                            hsrc = half_buf.data();
+                        } else if (bsoa_nm1) {
+                            ok_j = gg::repack_expert_soa_host(l.lay, g.dim, g.ff, stage, half_buf.data());
+                            hsrc = half_buf.data();
+                        }
+                        ok_j = ok_j && cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(x)), hsrc,
+                                                  unit(x), cudaMemcpyHostToDevice) == cudaSuccess;
                     }
                     bad[i] = !ok_j;
                     if (check && !bad[i]) {
                         back.resize(l.blob);
+                        const uint8_t* exp_ref = bsoa_nm1 ? half_buf.data() : stage;
                         if (cudaMemcpy(back.data(), sat(l, l, l.slot[(size_t) e], l.blob), l.blob, cudaMemcpyDeviceToHost) !=
-                                cudaSuccess || std::memcmp(back.data(), stage, l.blob) != 0)
+                                cudaSuccess || std::memcmp(back.data(), exp_ref, l.blob) != 0)
                             differ.fetch_add(1);
                     }
                     if (!bad[i])   // (one copy of it: in VRAM again)
@@ -21135,8 +21599,12 @@ struct Model::Impl {
                 for (int t = 0; t < T; ++t) wp.topk[il][t] = cur_topk_n[t];
             }
             if (wp.async) {
-                wp.seq[il] = ++seq_issued;
-                layer_of[wp.seq[il] % kRing].store(il, std::memory_order_release);
+                if (ffn_graph_setting() && host_free_trunk(l)) {
+                    wp.seq[il] = 0;
+                } else {
+                    wp.seq[il] = ++seq_issued;
+                    layer_of[wp.seq[il] % kRing].store(il, std::memory_order_release);
+                }
             }
         }
     }
@@ -21244,6 +21712,7 @@ struct Model::Impl {
     }
 
     bool forward(const int* tk, int T, int logits_rows, std::string& err, int seed_rows = -1) {
+        wait_warm();
 #if defined(STRATA_METAL)
         struct BusyAll {   // DS4_BUSY_ALL: the GPU is held busy for the whole step (the host gaps between its bursts too)
             bool on;
@@ -22488,8 +22957,19 @@ struct Model::Impl {
             const size_t per = (size_t) cols * (eg_rb + ehd / 32);
             eg_finish(*eg_win[(size_t) l.eg]);   // (asked for when the window began)
             uint8_t* src = h_eg + (size_t) l.eg * eg_cap * per;
-            CK(cudaMemcpyAsync(d.eg_rows, src, (size_t) T * per, cudaMemcpyHostToDevice, s));
-            engram_dequant_tok(d.eg_rows, per, cols, T, ehd, d.eg_x, s, (int) eg_fmt[(size_t) l.eg], eg_rb);
+            if (dump_s != nullptr || ds4_dbg("DS4_DBG_EG")) {
+                for (int t = 0; t < T; ++t)   // [token][rows | scales] -> [all rows][all scales]
+                    CK(cudaMemcpyAsync(d.eg_rows + (size_t) t * cols * eg_rb, src + (size_t) t * per, (size_t) cols * eg_rb,
+                                       cudaMemcpyHostToDevice, s));
+                uint8_t* sc = d.eg_rows + (size_t) T * cols * eg_rb;
+                for (int t = 0; t < T; ++t)
+                    CK(cudaMemcpyAsync(sc + (size_t) t * cols * (ehd / 32), src + (size_t) t * per + (size_t) cols * eg_rb,
+                                       (size_t) cols * (ehd / 32), cudaMemcpyHostToDevice, s));
+                engram_dequant(d.eg_rows, sc, T * cols, ehd, d.eg_x, s, (int) eg_fmt[(size_t) l.eg], eg_rb);
+            } else {
+                CK(cudaMemcpyAsync(d.eg_rows, src, (size_t) T * per, cudaMemcpyHostToDevice, s));
+                engram_dequant_tok(d.eg_rows, per, cols, T, ehd, d.eg_x, s, (int) eg_fmt[(size_t) l.eg], eg_rb);
+            }
             dump_sub(d, "eg_rows", l.il, p0, T, d.eg_rows, (size_t) T * cols * eg_rb);
             dump_sub(d, "eg_x", l.il, p0, T, d.eg_x, (size_t) T * cols * ehd * 4);
             if (ds4_dbg("DS4_DBG_EG")) {
@@ -22652,7 +23132,15 @@ struct Model::Impl {
             const unsigned off_ar = d.mtp_ar_ptr != nullptr ? ++d.mtp_ar_off : 0u;
             if (ar_post_on && dump_s == nullptr) {
                 const HcPost ahp{d.h, d.a_post, d.a_comb, D, H, d.h2};
-                attn_post_done = allreduce_post(d.ao, T * D, ag, mi, sq_ar, d.xcnt, s, ahp, d.mtp_ar_ptr, off_ar);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                if (ar_pull_setting() && nm == 2) {
+                    const float* peer_ao = devs[(size_t) member(L0, 1 - mi).dev].ao;
+                    attn_post_done = strata::ds4::nvl::allreduce_pull_post(
+                        d.ao, peer_ao, T * D, ag, mi, sq_ar, d.xcnt, s, ahp, d.mtp_ar_ptr, off_ar);
+                }
+#endif
+                if (!attn_post_done && !ar_pull_setting())
+                    attn_post_done = allreduce_post(d.ao, T * D, ag, mi, sq_ar, d.xcnt, s, ahp, d.mtp_ar_ptr, off_ar);
             }
             if (!attn_post_done)
                 allreduce(d.ao, T * D, ag, mi, sq_ar, d.xcnt, s, d.mtp_ar_ptr, off_ar);
@@ -22663,6 +23151,217 @@ struct Model::Impl {
         dump_sub(d, "h_attn", l.il, p0, T, d.h, (size_t) T * H * D * 4);
         prof_mark(d, 1);
         // the MoE
+        auto emit_shared_expert = [&](cudaStream_t sh_s) -> bool {
+            const int SFF = l.s1.n;
+            if (!gg::mv_swiglu(l.s1, l.s3, d.x, T, (size_t) D, g.lim, d.sh, (size_t) SFF, sh_s)) {
+                x3::MvJob j2[2] = {job(l.s1, d.x, d.sg, T, D, SFF), job(l.s3, d.x, d.su, T, D, SFF)};
+                if (!mv_any(j2, 2, sh_s)) { err = "exl3 mv failed"; return false; }
+                swiglu(d.sg, d.su, T * SFF, g.lim, d.sh, sh_s);
+            }
+            x3::MvJob j1 = job(l.s2, d.sh, d.sh_out, T, SFF, D);
+            if (!mv_any(&j1, 1, sh_s)) { err = "exl3 mv failed"; return false; }
+            return true;
+        };
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        const bool fork_sh_elig = fork_shared_setting() && wp.async && T >= 1 && T <= 8 &&
+                                  d.sh_st != nullptr && d.ev_sh_go != nullptr && d.ev_sh_done != nullptr &&
+                                  dump_s == nullptr && !prof_on && !prof_window && !ds4_dbg("DS4_TLOG2");
+        const bool ffn_gr_elig = ffn_graph_setting() && !ffn_graph_failed.load(std::memory_order_relaxed) &&
+                                 wp.async && !l.mtp && !d.mtp_graph_capturing && wp.seq[l.il] == 0 &&
+                                 l.n_exp > 0 && l.n_vram >= l.n_exp && !l.cpu_only && host_free_trunk(l) &&
+                                 wp.vl == 0ull && zc_stage_buf == nullptr && !ln_win &&
+                                 dump_s == nullptr && dump_l == nullptr && !prof_on && !prof_window &&
+                                 !ds4_dbg("DS4_DBG_MOE") && !ds4_dbg("DS4_TLOG2") &&
+                                 T >= 1 && T <= kWin && d.ffn_meta_d != nullptr && d.ffn_meta_h != nullptr &&
+                                 (nm == 1 || (nm == 2 && ag.p2p_mode > 0 && ag.p2p_flags[0] != nullptr &&
+                                              ag.p2p_flags[1] != nullptr));
+        if (ffn_gr_elig) {
+            const strata::ds4::nvl::FfnGraphKey fkey{l.il, T, d.h, d.h2, fork_sh_elig};
+            unsigned cap_ar = 0u;
+            cudaGraphExec_t fexec = d.ffn_graphs.lookup(fkey, &cap_ar);
+            bool fgr_ready = (fexec != nullptr);
+            unsigned base_ar = d.ar_seq;
+            if (!fgr_ready) {
+                static const size_t ffn_cap = [] {
+                    const char* e = std::getenv("DS4_FFN_GRAPH_CAP");
+                    const int v = e != nullptr ? std::atoi(e) : 128;
+                    return strata::ds4::nvl::FfnGraphCache<cudaGraphExec_t>::clamp_cap(v > 0 ? (size_t) v : 128u);
+                }();
+                d.ffn_graphs.evict_for(fkey, [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); }, ffn_cap);
+                float *h_sv = d.h, *h2_sv = d.h2;
+                const unsigned ar_sv = d.ar_seq;
+                const unsigned* prev_ar_ptr = d.mtp_ar_ptr;
+                const unsigned prev_ar_off = d.mtp_ar_off;
+                cudaGraph_t gr = nullptr;
+                const cudaError_t be = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
+                if (be == cudaSuccess) {
+                    d.mtp_graph_capturing = true;
+                    d.mtp_ar_ptr = (nm > 1) ? (d.ffn_meta_d + 1) : nullptr;
+                    d.mtp_ar_off = 0u;
+                    bool cok = true;
+                    bool fc_pre = false;
+                    if (hc_msn_on && H == 4) {
+                        HcMsn hm{};
+                        hm.fn = l.hcf_fn_bf16 == nullptr ? l.hcf_fn : nullptr;
+                        hm.fn16 = l.hcf_fn_bf16;
+                        hm.fn_is_fp16 = l.hcf_fn_is_fp16 ? 1 : 0;
+                        hm.n_mix = (2 + H) * H;
+                        hm.mix_eps = g.eps;
+                        hm.cnt = d.hccnt;
+                        hm.f = {d.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb,
+                                d.pre, d.h, d.a_pre, l.ffn_norm, D, g.eps, d.x};
+                        hc_msn(hm, s, T);
+                        fc_pre = true;
+                    } else {
+                        if (l.hcf_fn_bf16 != nullptr) {
+                            if (l.hcf_fn_is_fp16)
+                                hc_mix_split_fp16(d.h, l.hcf_fn_bf16, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt,
+                                                  l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, d.f_pre, d.f_post,
+                                                  d.f_comb, s);
+                            else
+                                hc_mix_split_bf16(d.h, l.hcf_fn_bf16, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt,
+                                                  l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, d.f_pre, d.f_post,
+                                                  d.f_comb, s);
+                        } else {
+                            hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hcf_scale,
+                                         l.hcf_base, H, g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, s);
+                        }
+                        hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
+                    }
+                    bool forked_live = false;
+                    if (fork_sh_elig) {
+                        if (cudaEventRecord(d.ev_sh_go, s) == cudaSuccess &&
+                            cudaStreamWaitEvent(d.sh_st, d.ev_sh_go, 0) == cudaSuccess) {
+                            forked_live = true;
+                            cok = emit_shared_expert(d.sh_st);
+                            if (cudaEventRecord(d.ev_sh_done, d.sh_st) != cudaSuccess) cok = false;
+                        } else {
+                            cok = false;
+                        }
+                    }
+                    run_gate(l, d.x, D, T, d.glog, s);
+                    route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx,
+                                  d.rw, d.plan_ptr, nullptr, 0u, s, l.gate_bias_vl, 0ull, 0, 0);
+                    if (cok && !fork_sh_elig) cok = emit_shared_expert(s);
+                    const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
+                    if (cok) {
+                        if (T == 1 && moe_token_path) {
+                            x3::MoeArgs ma;
+                            ma.plan_ptr = d.plan_ptr; ma.plan_w = d.rw;
+                            ma.cpu_part = nullptr; ma.cpu_flag = nullptr;
+                            ma.lay = lay; ma.k = l.k_exp; ma.n_embd = D; ma.n_ff = FF; ma.limit = g.lim;
+                            const bool mx = lay.fmt == gg::kFmtMXFP4;
+                            if (mx) gg::moe_gate_up(ma, d.x, d.xg, s);
+                            else x3::moe_gate_up(ma, d.x, d.xg, s);
+                            if (forked_live) {
+                                if (cudaStreamWaitEvent(s, d.ev_sh_done, 0) != cudaSuccess) cok = false;
+                                forked_live = false;
+                            }
+                            if (cok) {
+                                if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
+                                else x3::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
+                            }
+                        } else {
+                            gf::MoeWin mw;
+                            mw.plan_ptr = d.plan_ptr; mw.T = T; mw.k = l.k_exp;
+                            mw.grp_ptr = d.grp_ptr; mw.grp_start = d.grp_start;
+                            mw.grp_ent = d.grp_ent; mw.n_groups = d.n_groups;
+                            gf::moe_win_group(mw, s);
+                            if (forked_live) {
+                                if (cudaStreamWaitEvent(s, d.ev_sh_done, 0) != cudaSuccess) cok = false;
+                                forked_live = false;
+                            }
+                            if (cok) {
+                                x3::WinArgs wa{};
+                                wa.grp_ptr = d.grp_ptr; wa.grp_start = d.grp_start; wa.grp_ent = d.grp_ent;
+                                wa.n_groups = d.n_groups; wa.plan_ptr = d.plan_ptr; wa.plan_w = d.rw;
+                                wa.x = d.x; wa.x_stride = (size_t) D; wa.h = d.xg; wa.part = d.ed;
+                                wa.sh_out = d.sh_out; wa.out = d.moe_out; wa.out_stride = (size_t) D;
+                                wa.lay = lay; wa.T = T; wa.k = l.k_exp; wa.n_embd = D; wa.n_ff = FF; wa.limit = g.lim;
+                                if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s) : x3::win_experts(wa, s)))
+                                    cok = false;
+                            }
+                        }
+                    }
+                    if (forked_live) {
+                        (void) cudaStreamWaitEvent(s, d.ev_sh_done, 0);
+                        forked_live = false;
+                    }
+                    if (cok) {
+                        const HcPost fhp{d.h, d.f_post, d.f_comb, D, H, d.h2};
+                        bool mpd = false;
+                        if (nm > 1) {
+                            const unsigned sq_ar = ++d.ar_seq;
+                            const unsigned off_ar = d.mtp_ar_ptr != nullptr ? ++d.mtp_ar_off : 0u;
+                            if (ar_post_on) {
+                                if (ar_pull_setting() && nm == 2) {
+                                    const float* peer_mo = devs[(size_t) member(L0, 1 - mi).dev].moe_out;
+                                    mpd = strata::ds4::nvl::allreduce_pull_post(
+                                        d.moe_out, peer_mo, T * D, ag, mi, sq_ar, d.xcnt, s, fhp, d.mtp_ar_ptr, off_ar);
+                                }
+                                if (!mpd && !ar_pull_setting())
+                                    mpd = allreduce_post(d.moe_out, T * D, ag, mi, sq_ar, d.xcnt, s, fhp, d.mtp_ar_ptr,
+                                                         off_ar);
+                            }
+                            if (!mpd) allreduce(d.moe_out, T * D, ag, mi, sq_ar, d.xcnt, s, d.mtp_ar_ptr, off_ar);
+                        }
+                        if (!mpd) hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
+                        if (!fc_pre && cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s) != cudaSuccess)
+                            cok = false;
+                    }
+                    cap_ar = d.mtp_ar_off;
+                    d.mtp_ar_ptr = prev_ar_ptr;
+                    d.mtp_ar_off = prev_ar_off;
+                    d.mtp_graph_capturing = false;
+                    const cudaError_t ee = cudaStreamEndCapture(s, &gr);
+                    if (cok && ee == cudaSuccess && gr != nullptr) {
+                        const cudaError_t ie = cudaGraphInstantiate(&fexec, gr, nullptr, nullptr, 0);
+                        cudaGraphDestroy(gr);
+                        if (ie == cudaSuccess && fexec != nullptr) {
+                            d.ffn_graphs.store(fkey, fexec, [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); },
+                                               cap_ar, ffn_cap);
+                            fgr_ready = true;
+                        } else {
+                            if (fexec != nullptr) cudaGraphExecDestroy(fexec);
+                            fexec = nullptr;
+                            (void) cudaGetLastError();
+                        }
+                    } else {
+                        if (gr != nullptr) cudaGraphDestroy(gr);
+                        (void) cudaGetLastError();
+                    }
+                } else {
+                    (void) cudaGetLastError();
+                }
+                d.h = h_sv;
+                d.h2 = h2_sv;
+                d.ar_seq = ar_sv;
+                if (!fgr_ready) {
+                    ffn_graph_failed.store(true, std::memory_order_relaxed);
+                    err.clear();
+                }
+            }
+            if (fgr_ready && fexec != nullptr) {
+                base_ar = d.ar_seq;
+                bool launch_ok = true;
+                if (nm > 1) {
+                    unsigned* mh = d.ffn_meta_h + (size_t) ((d.ffn_meta_slot++ & 127) * 2);
+                    mh[0] = 0u;
+                    mh[1] = base_ar;
+                    if (cudaMemcpyAsync(d.ffn_meta_d, mh, 8, cudaMemcpyHostToDevice, s) != cudaSuccess)
+                        launch_ok = false;
+                }
+                if (launch_ok && cudaGraphLaunch(fexec, s) == cudaSuccess) {
+                    d.ar_seq = base_ar + cap_ar;
+                    if (mi == 0) st.experts += (int64_t) T * l.k_exp;
+                    std::swap(d.h, d.h2);
+                    return true;
+                }
+                (void) cudaGetLastError();
+                ffn_graph_failed.store(true, std::memory_order_relaxed);
+            }
+        }
+#endif
         bool ffn_pre_copied = false;
 #if defined(STRATA_METAL)
         hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hcf_scale, l.hcf_base, H,
@@ -22700,6 +23399,23 @@ struct Model::Impl {
         dump_sub(d, "f_comb", l.il, p0, T, d.f_comb, (size_t) T * 64 * 4);
         dump_sub(d, "ffn_x", l.il, p0, T, d.x, (size_t) T * D * 4);
         if (wp.async) {
+            bool sh_forked = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            if (fork_sh_elig && !d.mtp_graph_capturing) {
+                if (cudaEventRecord(d.ev_sh_go, s) == cudaSuccess &&
+                    cudaStreamWaitEvent(d.sh_st, d.ev_sh_go, 0) == cudaSuccess) {
+                    if (!emit_shared_expert(d.sh_st)) {
+                        (void) cudaEventRecord(d.ev_sh_done, d.sh_st);
+                        (void) cudaStreamWaitEvent(s, d.ev_sh_done, 0);
+                        return false;
+                    }
+                    CK(cudaEventRecord(d.ev_sh_done, d.sh_st));
+                    sh_forked = true;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+#endif
             // the routing goes to the service thread through the mailbox (a group's lead publishes it, the members
             // make the same plan) while the device runs the shared expert and the VRAM experts (from the plan the
             // router made), and waits for the answer only before the experts' sum
@@ -22722,12 +23438,9 @@ struct Model::Impl {
             route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
                           d.plan_ptr, use_host ? reqs + slot : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0ull : wp.vl, na[0],
                           na[1]);
-            const int SFF = l.s1.n;
-            if (!gg::mv_swiglu(l.s1, l.s3, d.x, T, (size_t) D, g.lim, d.sh, (size_t) SFF, s)) {
-                if (!mv(d, {job(l.s1, d.x, d.sg, T, D, SFF), job(l.s3, d.x, d.su, T, D, SFF)}, err)) return false;
-                swiglu(d.sg, d.su, T * SFF, g.lim, d.sh, s);
+            if (!sh_forked) {
+                if (!emit_shared_expert(s)) return false;
             }
-            if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, SFF, D)}, err)) return false;
             prof_mark(d, 2);
             static const bool moe_late_part_on = [] {
                 const char* e = std::getenv("DS4_MOE_LATE_PART");
@@ -22784,6 +23497,12 @@ struct Model::Impl {
                     gg::moe_gate_up(m2, d.x, d.xg, s);
                 }
                 if (use_host && !late) wait_seq(&resps[slot].seq, sq, s);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                if (sh_forked) {
+                    CK(cudaStreamWaitEvent(s, d.ev_sh_done, 0));
+                    sh_forked = false;
+                }
+#endif
                 const double m2 = tlog2 ? now_ms() : 0.0;
                 prof_mark(d, 4);
                 if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
@@ -22807,6 +23526,12 @@ struct Model::Impl {
                 mw.grp_ent = d.grp_ent;
                 mw.n_groups = d.n_groups;
                 gf::moe_win_group(mw, s);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                if (sh_forked) {
+                    CK(cudaStreamWaitEvent(s, d.ev_sh_done, 0));
+                    sh_forked = false;
+                }
+#endif
                 x3::WinArgs wa;
                 wa.grp_ptr = d.grp_ptr;
                 wa.grp_start = d.grp_start;
@@ -22843,8 +23568,17 @@ struct Model::Impl {
             if (nm > 1) {
                 const unsigned sq_ar = ++d.ar_seq;
                 const unsigned off_ar = d.mtp_ar_ptr != nullptr ? ++d.mtp_ar_off : 0u;
-                if (ar_post_on && !late && dump_s == nullptr)
-                    moe_post_done = allreduce_post(d.moe_out, T * D, ag, mi, sq_ar, d.xcnt, s, fhp, d.mtp_ar_ptr, off_ar);
+                if (ar_post_on && !late && dump_s == nullptr) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                    if (ar_pull_setting() && nm == 2) {
+                        const float* peer_mo = devs[(size_t) member(L0, 1 - mi).dev].moe_out;
+                        moe_post_done = strata::ds4::nvl::allreduce_pull_post(
+                            d.moe_out, peer_mo, T * D, ag, mi, sq_ar, d.xcnt, s, fhp, d.mtp_ar_ptr, off_ar);
+                    }
+#endif
+                    if (!moe_post_done && !ar_pull_setting())
+                        moe_post_done = allreduce_post(d.moe_out, T * D, ag, mi, sq_ar, d.xcnt, s, fhp, d.mtp_ar_ptr, off_ar);
+                }
                 if (!moe_post_done)
                     allreduce(d.moe_out, T * D, ag, mi, sq_ar, d.xcnt, s, d.mtp_ar_ptr, off_ar);
             }
@@ -23276,6 +24010,7 @@ struct Model::Impl {
     bool pipe_submit(int s, const int* sv, const int* tk, int n,
                      const float* temps, const float* top_ps, const int* top_ks, const float* min_ps,
                      const uint64_t* seeds, const uint64_t* counters, std::string& err) {
+        wait_warm();
         if (!pipe_ready()) { err = "DS4_PIPE not ready"; return false; }
         if (!pipe_make(err)) return false;
         if (s < 0 || s >= kPipeSlots || pslot[s].live) { err = "pipe_submit: bad or busy slot"; return false; }
@@ -23384,6 +24119,7 @@ struct Model::Impl {
     bool pipe_submit_pass0(int s, const int* sv, const int* tk, int n,
                            const float* temps, const float* top_ps, const int* top_ks, const float* min_ps,
                            const uint64_t* seeds, const uint64_t* counters, std::string& err) {
+        wait_warm();
         if (max_passes != 2) return pipe_submit(s, sv, tk, n, temps, top_ps, top_ks, min_ps, seeds, counters, err);
         if (!pipe_ready()) { err = "DS4_PIPE not ready"; return false; }
         if (!pipe_make(err)) return false;
@@ -24348,6 +25084,7 @@ struct Model::Impl {
     }
     bool pipe_spec_submit(int s, const int* sv, const int* const* toks, const int* lens, int n,
                           const Model::VerifySpec* specs, std::string& err) {
+        wait_warm();
         if (!pipe_spec_ready()) { err = "DS4_PIPE_SPEC not ready"; return false; }
         if (!spipe_make(err)) return false;
         if (s < 0 || s >= spipe_n || spipe[s].live || pslot[s].live) { err = "pipe_spec_submit: bad or busy slot"; return false; }
@@ -24560,6 +25297,7 @@ struct Model::Impl {
     }
     bool pipe_spec_submit_pass0(int s, const int* sv, const int* const* toks, const int* lens, int n,
                                 const Model::VerifySpec* specs, std::string& err) {
+        wait_warm();
         if (max_passes != 2) return pipe_spec_submit(s, sv, toks, lens, n, specs, err);
         if (!pipe_spec_ready()) { err = "DS4_PIPE_SPEC not ready"; return false; }
         if (!spipe_make(err)) return false;
@@ -24808,6 +25546,7 @@ struct Model::Impl {
     // `spec` each run is a verify window (its backups kept, its drafter rings left for verify_multi to seed with the
     // rows it keeps), without it every row seeds its conversation's drafter rings here (Project Maya #611)
     bool step_runs(const int* sv, const int* const* toks, const int* lens, int n, bool spec, std::string& err) {
+        wait_warm();
         if (sqs.empty()) {
             err = "one conversation (no --parallel)";
             return false;
