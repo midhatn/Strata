@@ -7502,96 +7502,44 @@ q5k_mma884_kernel(const uint8_t* __restrict__ w, size_t ld, const __half* __rest
         x_ptr[tg] = reinterpret_cast<const uint4*>(x + (size_t) tok * K) + 2 * qp;
     }
 
-    if constexpr (TG == 1) {
-        if (warp < nblk) {
-            const uint8_t* bp = wrow + (size_t) warp * 176;
-            uint4 hdr = ld_cs_u4(reinterpret_cast<const uint4*>(bp));
-            uint4 hv  = ld_cs_u4(reinterpret_cast<const uint4*>(bp + 16 + half16));
-#pragma unroll 1
-            for (int blk = warp; blk < nblk; blk += Warps) {
-                const uint4 cur_hdr = hdr;
-                const uint4 cur_hv  = hv;
-                const uint8_t* qs = bp + 48 + half16;
-                const int nxt_blk = blk + Warps;
-                const uint8_t* nxt_bp = wrow + (size_t) nxt_blk * 176;
-                if (nxt_blk < nblk) {
-                    hdr = ld_cs_u4(reinterpret_cast<const uint4*>(nxt_bp));
-                    hv  = ld_cs_u4(reinterpret_cast<const uint4*>(nxt_bp + 16 + half16));
-                }
-                const float d = __half2float(__ushort_as_half((uint16_t) (cur_hdr.x & 0xFFFFu)));
-                const float dmin = __half2float(__ushort_as_half((uint16_t) (cur_hdr.x >> 16)));
-                const uint32_t hw[4] = {cur_hv.x, cur_hv.y, cur_hv.z, cur_hv.w};
+    for (int blk = warp; blk < nblk; blk += Warps) {
+        const uint8_t* bp = wrow + (size_t) blk * 176;
+        // 1x uint4 header LDG.128 + hoisted qh LDG.128 outside pair=0..3
+        const uint4 hdr = ld_cs_u4(reinterpret_cast<const uint4*>(bp));
+        const uint4 hv  = ld_cs_u4(reinterpret_cast<const uint4*>(bp + 16 + half16));
+        const float d = __half2float(__ushort_as_half((uint16_t) (hdr.x & 0xFFFFu)));
+        const float dmin = __half2float(__ushort_as_half((uint16_t) (hdr.x >> 16)));
+        const uint32_t hw[4] = {hv.x, hv.y, hv.z, hv.w};
+        const uint8_t* qs = bp + 48 + half16;
 #pragma unroll
-                for (int pair = 0; pair < 4; ++pair) {
-                    const int win = blk * 4 + pair;
-                    const int sb = pair * 2 + sb_off;
-                    int isc, imn;
-                    q5k_hdr_sc_min(cur_hdr, sb, isc, imn);
-                    const __half2 hsf = __float2half2_rn(__fmul_rn(d, (float) isc));
-                    const __half2 hmf = __float2half2_rn(-__fmul_rn(dmin, (float) imn));
-                    const uint4 qv = ld_cs_u4(reinterpret_cast<const uint4*>(qs + pair * 32));
-                    const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
-                    uint32_t wreg[8];
+        for (int pair = 0; pair < 4; ++pair) {
+            const int win = blk * 4 + pair;
+            const int sb = pair * 2 + sb_off;
+            int isc, imn;
+            q5k_hdr_sc_min(hdr, sb, isc, imn);
+            const __half2 hsf = __float2half2_rn(__fmul_rn(d, (float) isc));
+            const __half2 hmf = __float2half2_rn(-__fmul_rn(dmin, (float) imn));
+            const uint4 qv = ld_cs_u4(reinterpret_cast<const uint4*>(qs + pair * 32));
+            const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
+            uint32_t wreg[8];
 #pragma unroll
-                    for (int g = 0; g < 4; ++g) {
-                        const uint32_t q4 = ((qw[g] >> qsh) & 0x0f0f0f0fu) | (((hw[g] >> sb) & 0x01010101u) << 4);
-                        const uint32_t u0 = (__byte_perm(q4, 0, 0x4140) << 5) | 0x50005000u;
-                        const uint32_t u1 = (__byte_perm(q4, 0, 0x4342) << 5) | 0x50005000u;
-                        const __half2 p0 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u0), c32), hsf, hmf);
-                        const __half2 p1 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u1), c32), hsf, hmf);
-                        wreg[2 * g + 0] = *reinterpret_cast<const uint32_t*>(&p0);
-                        wreg[2 * g + 1] = *reinterpret_cast<const uint32_t*>(&p1);
-                    }
-                    const uint4 xa = __ldg(x_ptr[0] + 8 * win);
-                    const uint4 xb = __ldg(x_ptr[0] + 8 * win + 1);
-                    acc[0].mma(wreg[0], wreg[1], xa.x, xa.y);
-                    acc[0].mma(wreg[2], wreg[3], xa.z, xa.w);
-                    acc[0].mma(wreg[4], wreg[5], xb.x, xb.y);
-                    acc[0].mma(wreg[6], wreg[7], xb.z, xb.w);
-                }
-                bp = nxt_bp;
+            for (int g = 0; g < 4; ++g) {
+                const uint32_t q4 = ((qw[g] >> qsh) & 0x0f0f0f0fu) | (((hw[g] >> sb) & 0x01010101u) << 4);
+                const uint32_t u0 = (__byte_perm(q4, 0, 0x4140) << 5) | 0x50005000u;
+                const uint32_t u1 = (__byte_perm(q4, 0, 0x4342) << 5) | 0x50005000u;
+                const __half2 p0 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u0), c32), hsf, hmf);
+                const __half2 p1 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u1), c32), hsf, hmf);
+                wreg[2 * g + 0] = *reinterpret_cast<const uint32_t*>(&p0);
+                wreg[2 * g + 1] = *reinterpret_cast<const uint32_t*>(&p1);
             }
-        }
-    } else {
-        for (int blk = warp; blk < nblk; blk += Warps) {
-            const uint8_t* bp = wrow + (size_t) blk * 176;
-            // 1x uint4 header LDG.128 + hoisted qh LDG.128 outside pair=0..3
-            const uint4 hdr = ld_cs_u4(reinterpret_cast<const uint4*>(bp));
-            const uint4 hv  = ld_cs_u4(reinterpret_cast<const uint4*>(bp + 16 + half16));
-            const float d = __half2float(__ushort_as_half((uint16_t) (hdr.x & 0xFFFFu)));
-            const float dmin = __half2float(__ushort_as_half((uint16_t) (hdr.x >> 16)));
-            const uint32_t hw[4] = {hv.x, hv.y, hv.z, hv.w};
-            const uint8_t* qs = bp + 48 + half16;
 #pragma unroll
-            for (int pair = 0; pair < 4; ++pair) {
-                const int win = blk * 4 + pair;
-                const int sb = pair * 2 + sb_off;
-                int isc, imn;
-                q5k_hdr_sc_min(hdr, sb, isc, imn);
-                const __half2 hsf = __float2half2_rn(__fmul_rn(d, (float) isc));
-                const __half2 hmf = __float2half2_rn(-__fmul_rn(dmin, (float) imn));
-                const uint4 qv = ld_cs_u4(reinterpret_cast<const uint4*>(qs + pair * 32));
-                const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
-                uint32_t wreg[8];
-#pragma unroll
-                for (int g = 0; g < 4; ++g) {
-                    const uint32_t q4 = ((qw[g] >> qsh) & 0x0f0f0f0fu) | (((hw[g] >> sb) & 0x01010101u) << 4);
-                    const uint32_t u0 = (__byte_perm(q4, 0, 0x4140) << 5) | 0x50005000u;
-                    const uint32_t u1 = (__byte_perm(q4, 0, 0x4342) << 5) | 0x50005000u;
-                    const __half2 p0 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u0), c32), hsf, hmf);
-                    const __half2 p1 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u1), c32), hsf, hmf);
-                    wreg[2 * g + 0] = *reinterpret_cast<const uint32_t*>(&p0);
-                    wreg[2 * g + 1] = *reinterpret_cast<const uint32_t*>(&p1);
-                }
-#pragma unroll
-                for (int tg = 0; tg < TG; ++tg) {
-                    const uint4 xa = __ldg(x_ptr[tg] + 8 * win);
-                    const uint4 xb = __ldg(x_ptr[tg] + 8 * win + 1);
-                    acc[tg].mma(wreg[0], wreg[1], xa.x, xa.y);
-                    acc[tg].mma(wreg[2], wreg[3], xa.z, xa.w);
-                    acc[tg].mma(wreg[4], wreg[5], xb.x, xb.y);
-                    acc[tg].mma(wreg[6], wreg[7], xb.z, xb.w);
-                }
+            for (int tg = 0; tg < TG; ++tg) {
+                const uint4 xa = __ldg(x_ptr[tg] + 8 * win);
+                const uint4 xb = __ldg(x_ptr[tg] + 8 * win + 1);
+                acc[tg].mma(wreg[0], wreg[1], xa.x, xa.y);
+                acc[tg].mma(wreg[2], wreg[3], xa.z, xa.w);
+                acc[tg].mma(wreg[4], wreg[5], xb.x, xb.y);
+                acc[tg].mma(wreg[6], wreg[7], xb.z, xb.w);
             }
         }
     }

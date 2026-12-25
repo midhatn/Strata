@@ -6088,23 +6088,13 @@ void hc_msn(const HcMsn& a, cudaStream_t s, int T) {
         const char* e = std::getenv("DS4_HC_MSN_WIDE");
         return e == nullptr || std::atoi(e) != 0;
     }();
-    if (wide_on && T >= 6 && a.n_mix == 24 && a.f.hc == 4 && (a.f.dim & 3) == 0) {
-        if (T >= 16) {
-            const dim3 wgrid(5u, (unsigned) T);
-            if (a.fn16 != nullptr) {
-                if (a.fn_is_fp16) strata_ds4_launch(hc_msn_wide_kernel<2, 6>, wgrid, 256, 0, s, a);
-                else strata_ds4_launch(hc_msn_wide_kernel<1, 6>, wgrid, 256, 0, s, a);
-            } else {
-                strata_ds4_launch(hc_msn_wide_kernel<0, 6>, wgrid, 256, 0, s, a);
-            }
+    if (wide_on && T >= 16 && a.n_mix == 24 && a.f.hc == 4 && (a.f.dim & 3) == 0) {
+        const dim3 wgrid(5u, (unsigned) T);
+        if (a.fn16 != nullptr) {
+            if (a.fn_is_fp16) strata_ds4_launch(hc_msn_wide_kernel<2, 6>, wgrid, 256, 0, s, a);
+            else strata_ds4_launch(hc_msn_wide_kernel<1, 6>, wgrid, 256, 0, s, a);
         } else {
-            const dim3 wgrid(7u, (unsigned) T);
-            if (a.fn16 != nullptr) {
-                if (a.fn_is_fp16) strata_ds4_launch(hc_msn_wide_kernel<2, 4>, wgrid, 256, 0, s, a);
-                else strata_ds4_launch(hc_msn_wide_kernel<1, 4>, wgrid, 256, 0, s, a);
-            } else {
-                strata_ds4_launch(hc_msn_wide_kernel<0, 4>, wgrid, 256, 0, s, a);
-            }
+            strata_ds4_launch(hc_msn_wide_kernel<0, 6>, wgrid, 256, 0, s, a);
         }
         return;
     }
