@@ -29,33 +29,41 @@ namespace strata::ds4::sync_s17 {
 
 // ---- Runtime environment controls (all 100% opt-in / fallback-safe) ----
 
-// DS4_STREAM_MEMOPS: default ON (1) when all active GPUs report CAN_USE_STREAM_MEM_OPS_V1 == 1.
-// Set DS4_STREAM_MEMOPS=0 to force legacy host_wait_at_least + SM xfer_get/set_flag/wait_flags.
+// DS4_STREAM_MEMOPS: explicit opt-in (default 0). Set DS4_STREAM_MEMOPS=1 to enable HW GPFIFO Wait/WriteValue32
+// when all active GPUs report CAN_USE_STREAM_MEM_OPS_V1 == 1.
 inline bool stream_memops_env_enabled() noexcept {
     static const bool on = [] {
         const char* e = std::getenv("DS4_STREAM_MEMOPS");
-        return e == nullptr || std::atoi(e) != 0;
+        return e != nullptr && std::atoi(e) != 0;
     }();
     return on;
 }
 
-// DS4_PREFILL_PEER_CE: direct GPU-to-GPU cudaMemcpyPeerAsync + NV6 intra-pair broadcast for stage handoffs (default 1).
-// Set DS4_PREFILL_PEER_CE=0 to use 2-deep pinned host bounce + 4-slice full-duplex CE + NV6 broadcast.
+// DS4_PREFILL_PEER_CE: explicit opt-in (default 0). Set DS4_PREFILL_PEER_CE=1 (with DS4_STREAM_MEMOPS=1)
+// for direct GPU-to-GPU cudaMemcpyPeerAsync + NV6 intra-pair broadcast on stage handoffs.
 inline bool prefill_peer_ce_enabled() noexcept {
     static const bool on = [] {
         const char* e = std::getenv("DS4_PREFILL_PEER_CE");
-        return e == nullptr || std::atoi(e) != 0;
+        return e != nullptr && std::atoi(e) != 0;
     }();
     return on;
 }
 
-// DS4_PREFILL_PEER_KV: direct append-only cudaMemcpyPeerAsync for remote KV/IK sources (default 1 when memops active).
+// DS4_PREFILL_PEER_KV: explicit opt-in (default 0). Set DS4_PREFILL_PEER_KV=1 (with DS4_STREAM_MEMOPS=1)
+// for direct append-only cudaMemcpyPeerAsync on remote KV/IK sources (guarded off under VMM KV TP-sharing).
 inline bool prefill_peer_kv_enabled() noexcept {
     static const bool on = [] {
         const char* e = std::getenv("DS4_PREFILL_PEER_KV");
-        return e == nullptr || std::atoi(e) != 0;
+        return e != nullptr && std::atoi(e) != 0;
     }();
     return on;
+}
+
+// Guard direct GPU-to-GPU PeerCE KV/IK pulls: disallowed when the VMM KV pool uses cross-GPU
+// NV6 TP-sharing (DS4_KV_TP_SHARE=1), because physical 2 MiB chunks mapped behind the owner's VA
+// may reside on the peer NV6 GPU (which has no P2P with remote pipeline stages).
+inline bool peer_kv_vmm_safe(bool kv_pool_on, bool kv_tp_share_active) noexcept {
+    return !(kv_pool_on && kv_tp_share_active);
 }
 
 // DS4_STREAM_MEMOPS_DECODE: byte threshold for hardware MemOps + CE DMA on decode inter-stage hops.
@@ -86,20 +94,22 @@ inline int xfer_slices_setting() noexcept {
     return n;
 }
 
-// DS4_PREFILL_CE_KV: offload KV/IK broadcast & deferred YOCO H2D onto dedicated CE stream c.dma_st (default 1).
+// DS4_PREFILL_CE_KV: explicit opt-in (default 0). Set DS4_PREFILL_CE_KV=1 (with DS4_STREAM_MEMOPS=1)
+// to offload KV/IK broadcast & deferred YOCO H2D onto dedicated CE stream c.dma_st.
 inline bool prefill_ce_kv_enabled() noexcept {
     static const bool on = [] {
         const char* e = std::getenv("DS4_PREFILL_CE_KV");
-        return e == nullptr || std::atoi(e) != 0;
+        return e != nullptr && std::atoi(e) != 0;
     }();
     return on;
 }
 
-// DS4_PREFILL_TBO: 2-microbatch Copy-Engine stage-entry & stage-exit compute/DMA overlap (default 1).
+// DS4_PREFILL_TBO: explicit opt-in (default 0). Set DS4_PREFILL_TBO=1 (with DS4_STREAM_MEMOPS=1)
+// for 2-microbatch Copy-Engine stage-entry & stage-exit compute/DMA overlap.
 inline bool prefill_tbo_enabled() noexcept {
     static const bool on = [] {
         const char* e = std::getenv("DS4_PREFILL_TBO");
-        return e == nullptr || std::atoi(e) != 0;
+        return e != nullptr && std::atoi(e) != 0;
     }();
     return on;
 }
@@ -361,10 +371,12 @@ inline bool chunk_xfer_get_slices_memops(const ChunkXferDesc& d, const unsigned*
                                          int n_slices, int si_beg, int si_end,
                                          unsigned* ack_flag, cudaStream_t s,
                                          unsigned* nv6_flag_base = nullptr, uint32_t nv6_seq = 0u) noexcept {
-    if (flag_base == nullptr || d.T <= 0 || n_slices < 1) return false;
+    if (d.T <= 0 || n_slices < 1) return false;
     for (int si = si_beg; si < si_end; ++si) {
         const int fidx = xfer_slice_flag_idx(si, n_slices);
-        if (!stream_wait_ge_u32(s, flag_base + fidx, seq)) return false;
+        if (flag_base != nullptr) {
+            if (!stream_wait_ge_u32(s, flag_base + fidx, seq)) return false;
+        }
         int rb = 0, re = 0;
         xfer_slice_rows(d.T, n_slices, si, rb, re);
         const size_t nr = (size_t) (re - rb);

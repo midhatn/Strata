@@ -378,6 +378,79 @@ static void test_t2b_vmm_peer_ce(int ndev) {
 #endif
 }
 
+
+// [T2c] DS4_KV_TP_SHARE=1 PeerCE VMM guard + opt-in defaults + zero-wait warmup + poison-unblock test.
+static void test_t2c_vmm_tp_share_guard_and_poison(int ndev) {
+    using namespace strata::ds4::sync_s17;
+    (void) ndev;
+    // 1. Verify safe opt-in defaults when env vars are unset.
+    if (std::getenv("DS4_STREAM_MEMOPS") == nullptr)
+        CHECK(!stream_memops_env_enabled(), "DS4_STREAM_MEMOPS default must be 0");
+    if (std::getenv("DS4_PREFILL_PEER_CE") == nullptr)
+        CHECK(!prefill_peer_ce_enabled(), "DS4_PREFILL_PEER_CE default must be 0");
+    if (std::getenv("DS4_PREFILL_PEER_KV") == nullptr)
+        CHECK(!prefill_peer_kv_enabled(), "DS4_PREFILL_PEER_KV default must be 0");
+    if (std::getenv("DS4_PREFILL_CE_KV") == nullptr)
+        CHECK(!prefill_ce_kv_enabled(), "DS4_PREFILL_CE_KV default must be 0");
+    if (std::getenv("DS4_PREFILL_TBO") == nullptr)
+        CHECK(!prefill_tbo_enabled(), "DS4_PREFILL_TBO default must be 0");
+    if (std::getenv("DS4_DSPARK_FUSED_GRAPH") == nullptr)
+        CHECK(dspark_fused_graph_enabled(), "DS4_DSPARK_FUSED_GRAPH default must be 1");
+
+    // 2. Verify peer_kv_vmm_safe() truth table (blocks PeerCE KV when kv_pool_on && kv_tp_share).
+    CHECK(peer_kv_vmm_safe(false, false), "peer_kv_vmm_safe(false, false) must be true");
+    CHECK(peer_kv_vmm_safe(false, true),  "peer_kv_vmm_safe(false, true) must be true");
+    CHECK(peer_kv_vmm_safe(true,  false), "peer_kv_vmm_safe(true, false) must be true");
+    CHECK(!peer_kv_vmm_safe(true, true),  "peer_kv_vmm_safe(true, true) must be false");
+
+    // 3. Verify HostCE fallback (used when peer_kv_vmm_safe==false) + zero-wait warmup (flag_base==nullptr)
+    //    + 0x7fffffff poison unblock of a pending cuStreamWaitValue32!
+    CK(cudaSetDevice(0));
+    cudaStream_t s = nullptr;
+    CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    const int T = 128;
+    const size_t rb = 256;
+    const size_t bytes = (size_t) T * rb;
+    uint8_t *d_src = nullptr, *d_dst = nullptr, *h_stage = nullptr;
+    unsigned* flag = nullptr;
+    CK(cudaMalloc(&d_src, bytes));
+    CK(cudaMalloc(&d_dst, bytes));
+    CK(cudaHostAlloc(&h_stage, bytes, cudaHostAllocMapped | cudaHostAllocPortable));
+    CK(cudaHostAlloc(&flag, 32 * sizeof(unsigned), cudaHostAllocMapped | cudaHostAllocPortable));
+    std::memset(flag, 0, 32 * sizeof(unsigned));
+    std::vector<uint8_t> h_in(bytes), h_out(bytes, 0);
+    for (size_t i = 0; i < bytes; ++i) h_in[i] = (uint8_t) ((i * 53u + 19u) & 0xffu);
+    CK(cudaMemcpyAsync(d_src, h_in.data(), bytes, cudaMemcpyHostToDevice, s));
+    CK(cudaStreamSynchronize(s));
+
+    ChunkXferDesc put_d{}, get_d{};
+    put_d.T = T; put_d.n = 1; put_d.arr[0] = {d_src, h_stage, rb};
+    get_d.T = T; get_d.n = 1; get_d.arr[0] = {d_dst, h_stage, rb};
+    CHECK(chunk_xfer_put_slices_memops(put_d, flag, 1u, 4, 0, 4, s), "T2c HostCE put failed");
+    CK(cudaStreamSynchronize(s));
+    CHECK(chunk_xfer_get_slices_memops(get_d, nullptr, 1u, 4, 0, 4, flag + 8, s), "T2c zero-wait warmup get failed");
+    CK(cudaStreamSynchronize(s));
+    CHECK(flag[8] == 1u, "T2c ack mismatch");
+    CK(cudaMemcpy(h_out.data(), d_dst, bytes, cudaMemcpyDeviceToHost));
+    CHECK(std::memcmp(h_in.data(), h_out.data(), bytes) == 0, "T2c HostCE zero-wait warmup parity mismatch");
+
+    // 4. Verify 0x7fffffff poison unblock immediately releases a pending cuStreamWaitValue32!
+    flag[0] = 0u;
+    CHECK(stream_wait_ge_u32(s, flag, 999u), "T2c poison wait enqueue failed");
+    CHECK(cudaStreamQuery(s) == cudaErrorNotReady, "T2c stream should be parked on flag==0");
+    volatile unsigned* vf = flag;
+    vf[0] = 0x7fffffffu;
+    __sync_synchronize();
+    CK(cudaStreamSynchronize(s));
+    std::printf("[T2c] VMM TP-share guard + opt-in defaults + zero-wait warmup + 0x7fffffff poison unblock PASS\n");
+
+    CK(cudaStreamDestroy(s));
+    CK(cudaFree(d_src));
+    CK(cudaFree(d_dst));
+    CK(cudaFreeHost(h_stage));
+    CK(cudaFreeHost(flag));
+}
+
 static void test_t3_cublas_zero_deadlock(int ndev) {
     using namespace strata::ds4::sync_s17;
     const int dev0 = 0;
@@ -630,6 +703,7 @@ int main() {
     test_t1_capability(ndev, memops_ok);
     test_t2_stress_and_bench(ndev);
     test_t2b_vmm_peer_ce(ndev);
+    test_t2c_vmm_tp_share_guard_and_poison(ndev);
     test_t3_cublas_zero_deadlock(ndev);
     test_t4_chunk_xfer_sliced_parity(ndev);
     test_t5_fused_dspark_graph();
