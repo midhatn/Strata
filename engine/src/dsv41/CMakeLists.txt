@@ -463,6 +463,20 @@ if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s15b_cpu_test.cpp")
   add_test(NAME ds4_s15b_cpu_test COMMAND ds4_s15b_cpu_test)
 endif()
 
+# Host Wave S16-Pipe unit test (REST 3-tier SA, PCTree, TETRIS budget, YOCO cone, EPxTP2; zero GPU required).
+if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s16_pipe_test.cpp")
+  add_executable(ds4_s16_pipe_test "${_dsv41_tests_dir}/ds4_s16_pipe_test.cpp")
+  target_include_directories(ds4_s16_pipe_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${_dsv41_engine_root}/include"
+  )
+  if(MSVC)
+    target_compile_options(ds4_s16_pipe_test PRIVATE /utf-8)
+  endif()
+  set_target_properties(ds4_s16_pipe_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME ds4_s16_pipe_test COMMAND ds4_s16_pipe_test)
+endif()
+
 # Cleanroom multi-vendor backends (Apple Metal + AMD HIP 4-arch + Intel SYCL Xe2).
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dsv41_multivendor.cmake")
   include("${CMAKE_CURRENT_SOURCE_DIR}/dsv41_multivendor.cmake")

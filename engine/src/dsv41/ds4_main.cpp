@@ -32,6 +32,8 @@
 #include "ds4_marks.hpp"
 #include "ds4_model.hpp"
 #include "ds4_pld.hpp"
+#include "ds4_pctree.hpp"
+#include "ds4_rest_sa.hpp"
 #include "ds4_experts_rule.hpp"
 #include "ds4_os.hpp"
 #include "strata/platform/io_priority.hpp"
@@ -284,6 +286,7 @@ static double rt_now() { return std::chrono::duration<double, std::milli>(std::c
 // O(1) Hash-Indexed Full-1M-Ctx Prompt-Lookup / Suffix Drafter (DS4_PLD=1 / --suffix-lookahead).
 // Zero VRAM, < 15 us O(1) lookup, exact lossless verification for both temperature == 0 and temperature > 0.
 static strata::ds4::PldDrafter g_suffix;
+static strata::ds4::RestSpecPool g_rest;
 static bool g_suffix_cli_val = false;
 
 // Adaptive backoff for DSpark on tight-VRAM cards (<=16 GiB): compares rolling ms/tok of speculative rounds
@@ -356,6 +359,28 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
         ran = true;
         return true;
     };
+    // Try 3-Tier Lossless REST Workspace SA / Cross-Agent SAM BEFORE DSpark (0 ms GPU cost, exact lossless at any T)
+    if (spec && room > 2 && g_rest.cfg.enabled) {
+        std::vector<int> rdrafts;
+        const int seq_id = m.seq_count() > 0 ? m.seq_bound() : 0;
+        if (g_rest.propose(m.tokens(), tok, room, rdrafts) > 0) {
+            int acc = 0, next = -1;
+            m.clear_draft_q();
+            const double rt1 = rt_now();
+            if (!m.verify(tok, rdrafts, temperature, top_p, top_k, min_p, seed, counter, acc, next, err)) return false;
+            g_rt.verify += rt_now() - rt1;
+            ++g_rt.spec_rounds;
+            ++g_rt.rounds;
+            g_rest.record((int) rdrafts.size(), acc);
+            counter += (unsigned long long) acc + 1;
+            for (int i = 0; i < acc; ++i) out.push_back(rdrafts[(size_t) i]);
+            out.push_back(next);
+            g_rest.observe_emitted(seq_id, out.data(), (int) out.size());
+            offered = (int) rdrafts.size();
+            accepted = acc;
+            return true;
+        }
+    }
     // Try O(1) Prompt-Lookup Drafting BEFORE DSpark on exact hit (0 ms draft cost, exact lossless at any temperature)
     if (g_suffix.cfg.enabled && g_suffix.cfg.try_before_dspark) {
         bool pld_ran = false;
@@ -402,6 +427,7 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
             for (int i = 0; i < acc; ++i) out.push_back(drafts[(size_t) i]);
             out.push_back(next);
             g_dspark_adapt.on_spec(rt_now() - rt0, acc + 1);
+            if (g_rest.cfg.enabled) g_rest.observe_emitted(m.seq_count() > 0 ? m.seq_bound() : 0, out.data(), (int) out.size());
             offered = keep;
             accepted = acc;
             return true;
@@ -621,8 +647,25 @@ struct SpanCache {
     }
 };
 
+static bool read_ids_bin(const std::string& path, std::vector<int32_t>& out) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) return false;
+    if (std::fseek(f, 0, SEEK_END) != 0) { std::fclose(f); return false; }
+    const long sz = std::ftell(f);
+    if (std::fseek(f, 0, SEEK_SET) != 0) { std::fclose(f); return false; }
+    constexpr long kMaxBinBytes = (long) (16 << 20) * (long) sizeof(int32_t);
+    if (sz <= 0 || sz > kMaxBinBytes || (sz % (long) sizeof(int32_t)) != 0) { std::fclose(f); return false; }
+    const size_t n = (size_t) sz / sizeof(int32_t);
+    out.resize(n);
+    const size_t got = std::fread(out.data(), sizeof(int32_t), n, f);
+    std::fclose(f);
+    if (got != n) { out.clear(); return false; }
+    return !out.empty();
+}
+
 bool parse_gen(const std::string& line, Req& r, bool geni) {
-    const char* p = line.c_str() + (geni ? 5 : 4);
+    const size_t sp0 = line.find(' ');
+    const char* p = (sp0 != std::string::npos) ? (line.c_str() + sp0 + 1) : (line.c_str() + (geni ? 5 : 4));
     char* e = nullptr;
     r.max_new = std::strtoll(p, &e, 10);
     if (e == p) return false;
@@ -669,6 +712,9 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "penalty_present") r.pen_present = std::strtof(v.c_str(), nullptr);
         else if (k == "rid") r.rid = std::atoll(v.c_str());
         else if (k == "cache_key") r.cache_key = v;
+        else if (k == "ids_bin") {
+            if (!read_ids_bin(v, r.ids)) return false;
+        }
     }
     return !r.ids.empty() && (!geni || !r.file.empty());
 }
@@ -1286,6 +1332,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         size_t next_pp = 0;      // (the next PP line's)
         bool continued = false;  // (the conversation goes on - its anchor stays)
         std::vector<Pic> pics;
+        std::vector<strata::ds4::Image> imgs;    // per-Act encoded spans (re-bound per piece; fixes CUA GENI HOL freeze)
         std::vector<strata::ds4::MarkAt> cuts;   // the restore points the read stops at (ds4_marks.hpp)
         size_t next_cut = 0;                     // (the next of them)
         int64_t tail_at = -1;                    // (the tail point the read keeps, TailCost)
@@ -1525,7 +1572,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 imgs.push_back({q.start, rows});
             }
             if (ok) {
-                m.set_images(std::move(imgs));
+                P.imgs = std::move(imgs);
+                m.set_images(P.imgs);
                 std::fprintf(stderr, "maya ds4 serve: %zu pictures, %d read (%.0f ms)\n", pics.size(), encoded,
                              now_ms() - te);
             }
@@ -1751,6 +1799,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     };
     const auto prompt_end = [&](Prompt& P) {
         held = std::move(P.pics);
+        P.imgs.clear();
+        m.set_images({});
         m.checkpoint(0);
         if (!P.continued && (slot_max > 0 || kv_host_cache.enabled())) m.pin();   // (a new run of prompts: where it may be rendered again from)
     };
@@ -1767,8 +1817,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         settle_stop();    // (a line arrived, or the input closed)
         if (!have_line) break;
         if (line == "QUIT") break;
-        const bool geni = line.rfind("GENI ", 0) == 0;
-        if (!geni && line.rfind("GEN ", 0) != 0) {
+        const bool geni = line.rfind("GENI ", 0) == 0 || line.rfind("GENIB ", 0) == 0;
+        const bool gen_ok = geni || line.rfind("GEN ", 0) == 0 || line.rfind("GENB ", 0) == 0;
+        if (!gen_ok) {
             std::printf("ERR unsupported command '%s' (GEN, GENI, STOP and QUIT)\n", line.substr(0, line.find(' ')).c_str());
             std::fflush(stdout);
             continue;
@@ -1917,6 +1968,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             long long produced = 0, limit = 0, d_off = 0, d_acc = 0;
             const char* finish = "length";
             bool cool = false, done = false, inflight = false;
+            float spec_ema = 0.75f;  // smoothed per-token acceptance rate for TETRIS/D-cut batched spec
             bool reading = false;   // its prompt is being read, a piece a turn
             bool ended = false;     // it ended while its prompt was read (its DONE written)
             unsigned long long counter = 0;   // (its own: its picks the same alone or beside others)
@@ -2066,6 +2118,15 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             if (sl < 0) return false;
             const int nn = (int) grp.size();
             const int vmax = std::max(1, m.verify_max());
+            static const bool spipe_adapt = [] {
+                const char* v = std::getenv("DS4_PIPE_SPEC_ADAPTIVE");
+                return v != nullptr && std::atoi(v) != 0;
+            }();
+            static const int spipe_budget_env = [] {
+                const char* v = std::getenv("DS4_PIPE_SPEC_BUDGET");
+                return v != nullptr ? std::atoi(v) : 0;
+            }();
+            const int row_budget = std::clamp(spipe_budget_env > 0 ? spipe_budget_env : vmax, nn, vmax);
             const int share = std::max(1, vmax / nn);
             SpecPipeGroup pg;
             pg.slot = sl;
@@ -2074,29 +2135,73 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             pg.tried.assign((size_t) nn, 0);
             std::vector<std::vector<float>> confs((size_t) nn);
             std::vector<int> rooms((size_t) nn, 1), dsv, dys, dix;
+            std::vector<char> rest_hit((size_t) nn, 0);
             static const int spipe_nospec_min = [] {
                 const char* v = std::getenv("DS4_SPIPE_NOSPEC_MIN");
                 if (v == nullptr) v = std::getenv("MAYA_DS4_SPIPE_NOSPEC_MIN");
                 return v != nullptr ? std::max(0, std::atoi(v)) : 0;
             }();
             const bool group_nospec = spipe_nospec_min > 0 && nn >= spipe_nospec_min;
-            for (int i = 0; i < nn; ++i) {
-                Act& a = *pg.acts[(size_t) i];
-                int room = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.seq_pos(a.seq));
-                rooms[(size_t) i] = room = std::max(1, std::min(room, share));
-                const bool want_s = !group_nospec && (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
-                if (!want_s) continue;
-                if (g_suffix.cfg.enabled && g_suffix.cfg.try_before_dspark && room > 2) {
-                    if (g_suffix.propose(a.seq, m.seq_tokens(a.seq), a.tok, std::min(room, g_spec_depth + 1),
-                                         pg.drafts[(size_t) i])) {
-                        continue;
+            // Adaptive TETRIS/D-cut allocation keeps sum(1 + K_i) <= row_budget (<= kWin=64, 0 B extra VRAM!)
+            std::vector<int> k_cap((size_t) nn, 0);
+            if (spipe_adapt && !group_nospec) {
+                std::vector<strata::ds4::TetrisSlotInput> tin((size_t) nn);
+                const int db = std::max(1, m.draft_block());
+                for (int i = 0; i < nn; ++i) {
+                    Act& a = *pg.acts[(size_t) i];
+                    const int raw_room = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.seq_pos(a.seq));
+                    const bool want_s = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
+                    if (!want_s || raw_room <= 1) continue;
+                    if (g_rest.cfg.enabled && raw_room > 2) {
+                        if (g_rest.propose(m.seq_tokens(a.seq), a.tok, std::min(raw_room, 1 + g_rest.cfg.max_draft),
+                                           pg.drafts[(size_t) i]) > 0) {
+                            rest_hit[(size_t) i] = 1;
+                            tin[(size_t) i] = {(int) pg.drafts[(size_t) i].size(), 0.92f, true};
+                            continue;
+                        }
+                    }
+                    if (m.draft_block() > 0 && m.seq_pos(a.seq) + db <= m.max_context()) {
+                        tin[(size_t) i] = {std::min(raw_room - 1, std::min(db, g_spec_depth)), a.spec_ema, false};
                     }
                 }
-                if (!(room > 1 && m.draft_block() > 0 && m.seq_pos(a.seq) + m.draft_block() <= m.max_context())) continue;
-                pg.tried[(size_t) i] = 1;
-                dsv.push_back(a.seq);
-                dys.push_back(a.tok);
-                dix.push_back(i);
+                k_cap = strata::ds4::tetris_allocate_budget(tin, row_budget);
+                for (int i = 0; i < nn; ++i) {
+                    rooms[(size_t) i] = 1 + k_cap[(size_t) i];
+                    if (rest_hit[(size_t) i]) {
+                        if ((int) pg.drafts[(size_t) i].size() > k_cap[(size_t) i])
+                            pg.drafts[(size_t) i].resize((size_t) k_cap[(size_t) i]);
+                        continue;
+                    }
+                    if (k_cap[(size_t) i] > 0) {
+                        Act& a = *pg.acts[(size_t) i];
+                        pg.tried[(size_t) i] = 1;
+                        dsv.push_back(a.seq);
+                        dys.push_back(a.tok);
+                        dix.push_back(i);
+                    }
+                }
+            } else {
+                for (int i = 0; i < nn; ++i) {
+                    Act& a = *pg.acts[(size_t) i];
+                    int room = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.seq_pos(a.seq));
+                    rooms[(size_t) i] = room = std::max(1, std::min(room, share));
+                    const bool want_s = !group_nospec && (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
+                    if (!want_s) continue;
+                    if (g_rest.cfg.enabled && room > 2) {
+                        if (g_rest.propose(m.seq_tokens(a.seq), a.tok, room, pg.drafts[(size_t) i]) > 0) continue;
+                    }
+                    if (g_suffix.cfg.enabled && g_suffix.cfg.try_before_dspark && room > 2) {
+                        if (g_suffix.propose(a.seq, m.seq_tokens(a.seq), a.tok, std::min(room, g_spec_depth + 1),
+                                             pg.drafts[(size_t) i])) {
+                            continue;
+                        }
+                    }
+                    if (!(room > 1 && m.draft_block() > 0 && m.seq_pos(a.seq) + m.draft_block() <= m.max_context())) continue;
+                    pg.tried[(size_t) i] = 1;
+                    dsv.push_back(a.seq);
+                    dys.push_back(a.tok);
+                    dix.push_back(i);
+                }
             }
             const int nd = (int) dsv.size();
             const int db = std::max(1, m.draft_block());
@@ -2192,9 +2297,14 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 a.counter += (uint64_t) m_acc + 1;
                 a.d_off += (long long) d.size();
                 a.d_acc += m_acc;
+                if (!d.empty()) {
+                    const float obs = (float) m_acc / (float) d.size();
+                    a.spec_ema = 0.70f * a.spec_ema + 0.30f * std::clamp(obs, 0.05f, 0.99f);
+                }
                 a.cool = pg.tried[(size_t) i] && d.empty();
                 a.got.assign(d.begin(), d.begin() + m_acc);
                 a.got.push_back(nxt[(size_t) i]);
+                if (g_rest.cfg.enabled) g_rest.observe_emitted(a.seq, a.got.data(), (int) a.got.size());
                 std::reverse(a.got.begin(), a.got.end());
                 a.tok = a.got.back();
                 a.got.pop_back();
@@ -2424,7 +2534,13 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         for (const SpecPipeGroup& pg : spipe_q) sin_air += pg.acts.size();
         for (const SpecPipeGroup& pg : spipe_p0) sin_air += pg.acts.size();
         const int spipe_nsl = m.pipe_spec_ready() ? std::min(8, m.pipe_spec_slots()) : 0;
-        const size_t spipe_max_grp = (size_t) std::min(8, std::max(1, m.verify_max() / std::max(1, 1 + m.draft_block())));
+        static const bool spipe_adapt_cap = [] {
+            const char* v = std::getenv("DS4_PIPE_SPEC_ADAPTIVE");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        const size_t spipe_max_grp = spipe_adapt_cap
+            ? (size_t) std::min(32, std::max(1, m.verify_max()))
+            : (size_t) std::min(10, std::max(1, m.verify_max() / std::max(1, 1 + m.draft_block())));
         bool spipe_ok = spipe_nsl >= 2 && (need.size() + sin_air >= (size_t) spipe_min) &&
                         (need.size() + sin_air <= (size_t) spipe_nsl * spipe_max_grp);
         for (Act* a : need) {
@@ -2644,6 +2760,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // the piece ends early at a chunk the model reaches once a line is waiting
         const auto read_turn = [&](Act& a, size_t piece, bool yield) {
             bind(a.seq);
+            if (!a.P.imgs.empty()) m.set_images(a.P.imgs);
+            else m.set_images({});
             const long long rid = a.r.rid;
             std::function<bool()> y;
             if (yield) y = [&] { return lines_posted.load(std::memory_order_acquire) != lines_taken; };
@@ -2668,7 +2786,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         };
         // a GEN line into a free conversation: its prompt begun, and read in turn (arrival, or with pictures: whole now)
         const auto admit = [&](const std::string& ln) {
-            const bool geni = ln.rfind("GENI ", 0) == 0;
+            const bool geni = ln.rfind("GENI ", 0) == 0 || ln.rfind("GENIB ", 0) == 0;
             auto a = std::make_unique<Act>();
             Req& r = a->r;
             if (!parse_gen(ln, r, geni)) {
@@ -2817,8 +2935,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const bool defer_pipe_pf = pipe_pf_on && m.pipe_ready() && a->P.pics.empty() &&
                                        no_pen_admit && r.ids.size() > a->P.done && (r.ids.size() - a->P.done <= pipe_pf_max);
             // Never run synchronous read_turn() inside admit() (kLine priority) while other prompts/answers are active,
-            // preventing long/marked prompts from starving queued short prompts in read_line (BUG-29).
-            if ((!read_pieces && !defer_pipe_pf && read_line.empty() && acts.empty()) || !a->P.pics.empty()) {   // (pictures: the prompt whole now)
+            // preventing long/marked prompts (including CUA GENI with per-Act P.imgs) from starving queued/decoding agents!
+            if (!read_pieces && !defer_pipe_pf && read_line.empty() && acts.empty()) {
                 read_turn(*a, r.ids.size(), false);
                 if (a->ended) {
                     in.forget(rid);
@@ -3271,12 +3389,53 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 if (!by_slot && kv_host_cache.enabled()) marked += kv_host_cache.mark_closed_rid(id);
                 std::printf("OK CLOSE %lld %d\n", id, marked);
                 std::fflush(stdout);
-            } else if (ln.rfind("GEN ", 0) == 0 || ln.rfind("GENI ", 0) == 0) {
+            } else if (ln.rfind("GEN ", 0) == 0 || ln.rfind("GENI ", 0) == 0 ||
+                       ln.rfind("GENB ", 0) == 0 || ln.rfind("GENIB ", 0) == 0) {
                 settle_stop();   // (a request: the idle ends)
                 waiting.push_back(ln);
                 admit_waiting();
+            } else if (ln.rfind("WARM ", 0) == 0) {
+                // Pre-warm DS4SLOT2 Host-RAM L2 entry into an idle VRAM slot before user hits Enter (0 ms restore TTFT!)
+                std::vector<int32_t> wids;
+                const std::string arg = ln.substr(5);
+                if (arg.rfind("ids_bin=", 0) == 0) (void) read_ids_bin(arg.substr(8), wids);
+                else wids = parse_ids(arg);
+                int dst_s = -1;
+                size_t restored = 0;
+                if (!wids.empty() && kv_host_cache.enabled() && acts.empty()) {
+                    uint64_t best_u = UINT64_MAX;
+                    for (int s = 0; s < nseq; ++s) {
+                        if (seq_rid[(size_t) s] >= 0) continue;
+                        if (seq_closed[(size_t) s] || seq_used[(size_t) s] < best_u) {
+                            best_u = seq_closed[(size_t) s] ? 0 : seq_used[(size_t) s];
+                            dst_s = s;
+                            if (seq_closed[(size_t) s]) break;
+                        }
+                    }
+                    if (dst_s >= 0) {
+                        pipe_drain();
+                        bind(dst_s);
+                        bool whole_w = false;
+                        std::vector<Pic> wpics;
+                        std::vector<strata::ds4::SlotPic> rpics;
+                        restored = kv_host_take(wids, wpics, 0, whole_w, rpics, nullptr, -1);
+                        if (restored > 0) {
+                            seq_closed[(size_t) dst_s] = false;
+                            m.seq_set_closed(dst_s, false);
+                            seq_used[(size_t) dst_s] = ++use_clock;
+                        }
+                    }
+                }
+                std::printf("OK WARM %zu %d\n", restored, dst_s);
+                std::fflush(stdout);
+            } else if (ln.rfind("REST_ADD ", 0) == 0) {
+                const std::string pth = ln.substr(9);
+                const bool ok_r = g_rest.static_sa.load_binary_file(pth, (size_t) g_rest.cfg.max_corpus);
+                if (ok_r) g_rest.cfg.enabled = true;
+                std::printf("OK REST_ADD %zu\n", ok_r ? g_rest.static_sa.size() : (size_t) 0);
+                std::fflush(stdout);
             } else {
-                std::printf("ERR unsupported command '%s' (GEN, GENI, STOP, CLOSE and QUIT)\n",
+                std::printf("ERR unsupported command '%s' (GEN, GENI, GENB, GENIB, WARM, REST_ADD, STOP, CLOSE and QUIT)\n",
                             ln.substr(0, ln.find(' ')).c_str());
                 std::fflush(stdout);
             }
@@ -3978,6 +4137,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     g_suffix.configure_from_env(g_suffix_cli_set, g_suffix_cli_val, m.is_tight_vram(), m.draft_block() > 0);
+    g_rest.configure_from_env();
     if (m.is_tight_vram() && m.draft_block() > 0 && std::getenv("DS4_NO_DSPARK_BACKOFF") == nullptr) {
         g_dspark_adapt.active = true;
     }
@@ -4150,6 +4310,12 @@ int main(int argc, char** argv) {
     const double t2 = now_ms();
     const auto& s = m.stats();
     const double nt = std::max<double>(1.0, (double) (s.tokens - s0.tokens));
+    if (g_rest.queries > 0)
+        std::fprintf(stderr, "ds4: REST spec: queries=%llu hits(T1=%llu T2=%llu T3=%llu) offered=%llu accepted=%llu (%.1f%%)\n",
+                     (unsigned long long) g_rest.queries, (unsigned long long) g_rest.hits_t1,
+                     (unsigned long long) g_rest.hits_t2, (unsigned long long) g_rest.hits_t3,
+                     (unsigned long long) g_rest.offered, (unsigned long long) g_rest.accepted,
+                     g_rest.offered > 0 ? 100.0 * (double) g_rest.accepted / (double) g_rest.offered : 0.0);
     if (g_suffix.rounds > 0)
         std::fprintf(stderr, "suffix lookahead (0-VRAM): %lld rounds, %lld drafts offered, %lld accepted (%.1f%%)\n",
                      g_suffix.rounds, g_suffix.offered, g_suffix.accepted,
