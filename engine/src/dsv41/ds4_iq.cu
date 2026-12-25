@@ -2852,9 +2852,11 @@ bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s) {
         return true;
 #endif
     if (is_tq(a.tg)) return tq::gate_up(a, groups, ne_max, s);
+    const bool bsoa_req = (a.bsoa & 3) != 0;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     if (v100_moe::try_launch_bsoa_decode<true>(a, groups, ne_max, s)) return true;
 #endif
+    if (bsoa_req) return false;
     if (a.n_embd % 256 != 0 || a.n_ff % (kWarps * kGuRW) != 0) return false;
 #define GU_(T) gu_ne<T>(a, groups, ne_max, s)
     DS4_IQ_SWITCH(a.tg, GU_)
@@ -2870,9 +2872,11 @@ bool down(const Args& a, int groups, int ne_max, cudaStream_t s) {
         return true;
 #endif
     if (is_tq(a.td)) return tq::down(a, groups, ne_max, s);
+    const bool bsoa_req = (a.bsoa & 4) != 0;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     if (v100_moe::try_launch_bsoa_decode<false>(a, groups, ne_max, s)) return true;
 #endif
+    if (bsoa_req) return false;
     if (a.n_ff % 256 != 0 || a.n_embd % (kWarps * kDnRW) != 0) return false;
 #define DN_(T) dn_ne<T>(a, groups, ne_max, s)
     DS4_IQ_SWITCH(a.td, DN_)
@@ -3597,6 +3601,8 @@ static bool cfg_one() {
     return true;
 }
 
+static void cfg_bsoa_all();
+
 static bool dev_ready(int dev, cudaStream_t s) {
     if (dev < 0 || dev >= 64) return false;
     DevState& ds = g_dev[dev];
@@ -3612,6 +3618,7 @@ static bool dev_ready(int dev, cudaStream_t s) {
               cfg_one<kIQ2_XXS, true>() && cfg_one<kIQ2_XXS, false>() &&
               cfg_one<kIQ2_S, true>() && cfg_one<kIQ2_S, false>();
     if (ok) {
+        cfg_bsoa_all();
         init_luts_kernel<<<1, 256, 0, s>>>();
         ok = cudaGetLastError() == cudaSuccess && cudaStreamSynchronize(s) == cudaSuccess;
         if (ok) {
@@ -4666,6 +4673,28 @@ iq_bsoa_skinny_m8_win_kernel(const Args a) {
 #endif
 }
 
+
+template <int TY, bool GU>
+static void cfg_bsoa_one() {
+    auto carve = [](auto k) {
+        (void) cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    };
+    carve(iq_bsoa_regdirect_kernel<TY, GU, 16, 4>);
+    carve(iq_bsoa_regdirect_kernel<TY, GU, 32, 2>);
+    carve(iq_bsoa_regdirect_kernel<TY, GU, 64, 2>);
+    carve(iq_bsoa_skinny_m8_set_kernel<TY, GU>);
+    carve(iq_bsoa_skinny_m8_win_kernel<TY, GU, false>);
+    carve(iq_bsoa_skinny_m8_win_kernel<TY, GU, true>);
+}
+
+static void cfg_bsoa_all() {
+    cfg_bsoa_one<kIQ1_S, true>();
+    cfg_bsoa_one<kIQ1_S, false>();
+    cfg_bsoa_one<kIQ2_XXS, true>();
+    cfg_bsoa_one<kIQ2_XXS, false>();
+    (void) cudaGetLastError();
+}
+
 template <int TY, bool GU>
 static bool dispatch_bsoa_set(const SetArgs& a, cudaStream_t s, int dev, const int* h_bounds) {
     const int n_out = GU ? a.n_ff : a.n_embd;
@@ -5454,9 +5483,11 @@ bool set_gate_up(const SetArgs& a, cudaStream_t s, const int* h_bounds) {
         return true;
 #endif
     if (is_tq(a.tg)) return tq::set_gate_up(a, s);
+    const bool bsoa_req = (a.bsoa & 3) != 0;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     if (v100_moe::try_launch_bsoa_set<true>(a, s, h_bounds)) return true;
 #endif
+    if (bsoa_req) return false;
     if (a.n_embd % 256 != 0 || a.n_ff % BN != 0) return false;
     SetArgs t = a;
     int lcap = light_max_rows_cap();
@@ -5490,9 +5521,11 @@ bool set_down(const SetArgs& a, cudaStream_t s, const int* h_bounds) {
         return true;
 #endif
     if (is_tq(a.td)) return tq::set_down(a, s);
+    const bool bsoa_req = (a.bsoa & 4) != 0;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     if (v100_moe::try_launch_bsoa_set<false>(a, s, h_bounds)) return true;
 #endif
+    if (bsoa_req) return false;
     if (a.n_ff % 256 != 0 || a.n_embd % BN != 0) return false;
     SetArgs t = a;
     int lcap = light_max_rows_cap();
@@ -5583,7 +5616,7 @@ bool f16_rows(int type, const uint8_t* w, int k, int n, uint16_t* dst, int ldd, 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     if (bsoa) return v100_moe::try_launch_bsoa_f16_rows(type, w, k, n, dst, ldd, s);
 #else
-    (void) bsoa;
+    if (bsoa) return false;
 #endif
     const unsigned blocks = grid_for((long long) n * (k / 8));
 #define FR_(T) strata_ds4_launch(f16_rows_kernel<T>, blocks, kThreads, 0, s, w, k, n, dst, ldd)

@@ -23,8 +23,10 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace strata::ds4::gguf {
@@ -2350,13 +2352,13 @@ static bool env_enabled() {
 
 static bool dev_supported() {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-    static std::atomic<int> st[16];   // 0: unknown, 1: yes (sm_70..75), 2: no
+    static std::atomic<int> st[16];   // 0: unknown, 1: yes (sm_70), 2: no
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
     int v = st[dev].load(std::memory_order_acquire);
     if (v == 0) {
         cudaDeviceProp p{};
-        bool ok = (cudaGetDeviceProperties(&p, dev) == cudaSuccess) && (p.major == 7);
+        bool ok = (cudaGetDeviceProperties(&p, dev) == cudaSuccess) && (p.major == 7 && p.minor == 0);
         v = ok ? 1 : 2;
         st[dev].store(v, std::memory_order_release);
     }
@@ -2416,7 +2418,8 @@ __device__ __forceinline__ void mx_unpack_q4_2m14(
 }
 
 __device__ __forceinline__ float mx_scale_2p14(uint32_t e) {
-    return __uint_as_float((e + 14u) << 23);
+    if (e <= 240u) return __uint_as_float((e + 14u) << 23);
+    return __uint_as_float(e << 23) * 16384.0f;
 }
 
 __device__ __forceinline__ float swiglu_fast(float g, float u, float lim) {
@@ -2842,7 +2845,7 @@ mx_bsoa_gemv_win_kernel(const MxArgs a) {
 // Prefill expert-set variant (SetK) for MXFP4 Block-Major SoA (handles all FF%32==0, incl. 1152/1216/2304!).
 template <bool GU, int MT>
 __global__ void __launch_bounds__(128, MT == 2 ? 2 : 4)
-mx_hmma884_bsoa_set_kernel(const SetK k, const uint16_t* __restrict__ xf16) {
+mx_hmma884_bsoa_set_kernel(const SetK k, const uint16_t* __restrict__ xf16, int skip_ge) {
     constexpr int kT = 128;
     constexpr int kBM = 8 * MT;
     constexpr int kBN = 128;
@@ -2855,7 +2858,7 @@ mx_hmma884_bsoa_set_kernel(const SetK k, const uint16_t* __restrict__ xf16) {
     const int e = (int) blockIdx.z;
     const int lo = k.bounds[e] - k.row0, hi = k.bounds[e + 1] - k.row0;
     const int n_rows = hi - lo;
-    if (n_rows <= k.skip_le) return;
+    if (n_rows <= k.skip_le || (skip_ge > 0 && n_rows >= skip_ge)) return;
     const int mo = (int) blockIdx.x * kBM;
     if (mo >= n_rows) return;
     const int nr = min(kBM, n_rows - mo);
@@ -3111,11 +3114,16 @@ struct RepackBuf {
     size_t cap = 0;
 };
 static std::mutex g_rpk_mu;
-static std::unordered_map<cudaStream_t, RepackBuf> g_rpk_buf;
+static std::map<std::pair<int, cudaStream_t>, RepackBuf> g_rpk_buf;
 
 static uint8_t* get_repack_tmp(cudaStream_t cs, size_t need) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
     std::lock_guard<std::mutex> lk(g_rpk_mu);
-    RepackBuf& rb = g_rpk_buf[cs];
+    RepackBuf& rb = g_rpk_buf[{dev, cs}];
     if (rb.cap >= need) return rb.ptr;
     if (rb.ptr != nullptr) {
         (void) cudaStreamSynchronize(cs);
@@ -3330,7 +3338,7 @@ void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s)
         ia.xq = sc->xq;
         ia.xd = sc->xd;
         iq_act_quant(x, (size_t) a.n_embd, 1, a.n_embd, sc->xq, sc->xd, s);
-        iq::gate_up(ia, a.k, 1, s);
+        if (!iq::gate_up(ia, a.k, 1, s)) fail("moe_gate_up: iq not covered");
         check("moe_gate_up");
         return;
     }
@@ -3339,14 +3347,18 @@ void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s)
     m.x = x;
     m.x_stride = (size_t) a.n_embd;
     m.h = h;
+    if ((bmask & 3) != 0) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-    if ((bmask & 3) == 3 && bsoa_mx::dev_supported()) {
-        const dim3 grid((unsigned) ((a.n_ff + 31) / 32), (unsigned) a.k);
-        strata_ds4_launch(bsoa_mx::mx_bsoa_gemv_win_kernel<true, false, 1>, grid, 256, 0, s, m);
-        check("moe_gate_up");
+        if ((bmask & 3) == 3 && bsoa_mx::dev_supported()) {
+            const dim3 grid((unsigned) ((a.n_ff + 31) / 32), (unsigned) a.k);
+            strata_ds4_launch(bsoa_mx::mx_bsoa_gemv_win_kernel<true, false, 1>, grid, 256, 0, s, m);
+            check("moe_gate_up");
+            return;
+        }
+#endif
+        fail("moe_gate_up: bsoa layout unsupported on device");
         return;
     }
-#endif
     Scratch* sc = scratch(s);
     if (sc == nullptr) return;
     m.xq = sc->xq;
@@ -3385,14 +3397,22 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
         iq_act_quant(h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
         ia.hq = sc->hq;
         ia.hd = sc->hd;
-        iq::down(ia, a.k, 1, s);
-    } else {
+        if (!iq::down(ia, a.k, 1, s)) {
+            fail("moe_down: iq not covered");
+            return;
+        }
+    } else if ((bmask & 4) != 0) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-        if ((bmask & 4) != 0 && bsoa_mx::dev_supported()) {
+        if (bsoa_mx::dev_supported()) {
             const dim3 grid((unsigned) ((a.n_embd + 31) / 32), (unsigned) a.k);
             strata_ds4_launch(bsoa_mx::mx_bsoa_gemv_win_kernel<false, false, 1>, grid, 128, 0, s, m);
         } else
 #endif
+        {
+            fail("moe_down: bsoa layout unsupported on device");
+            return;
+        }
+    } else
         {
             q8_quant(h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
 #if defined(STRATA_METAL)
@@ -3431,6 +3451,10 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
 #else
     const bool mx_bsoa = false;
 #endif
+    if (mx && bmask != 0 && !mx_bsoa) {
+        fail("win_experts: mxfp4 bsoa layout unsupported on device");
+        return false;
+    }
     if (a.T < 1 || (!mx_bsoa && a.T > kMaxEnt) || !mx_geometry("win_experts", a.k, a.n_embd, a.n_ff) ||
         a.h == nullptr || a.part == nullptr || a.out == nullptr) {
         std::fprintf(stderr, "ds4 gguf win_experts: not covered (T %d)\n", a.T);
@@ -3519,9 +3543,15 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
                 launch_groups<DownK>(m, a.n_embd, groups, a.T, s);
         } else {
             if (!gu_bsoa) iq_act_quant(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
-            iq::gate_up(ia, groups, a.T, s);
+            if (!iq::gate_up(ia, groups, a.T, s)) {
+                fail("win_experts: iq gate_up not covered");
+                return false;
+            }
             if (!dn_bsoa) iq_act_quant(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);
-            iq::down(ia, groups, a.T, s);
+            if (!iq::down(ia, groups, a.T, s)) {
+                fail("win_experts: iq down not covered");
+                return false;
+            }
         }
     }
 #if !defined(STRATA_METAL)
@@ -3593,30 +3623,34 @@ void set_gate_up(const x3::SetArgs& sa, const float* x, int ldx, const int* row_
         check("set_gate_up");
         return;
     }
+    if ((bsoa_role_mask(sa.lay) & 3) != 0) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-    if ((bsoa_role_mask(sa.lay) & 3) == 3 && bsoa_mx::dev_supported()) {
-        SetK k{};
-        k.wbase = sa.wbase;
-        k.stride = sa.stride;
-        for (int r = 0; r < 3; ++r) k.tr[r] = sa.lay.trellis[r];
-        k.bounds = sa.bounds;
-        k.row0 = sa.row0;
-        k.n_embd = sa.n_embd;
-        k.n_ff = sa.n_ff;
-        k.limit = sa.limit;
-        k.xf = x;
-        k.idx = row_idx;
-        k.ldx = ldx;
-        k.h = (__half*) h16;
-        k.ldo = ldh;
-        const int bm = (sa.max_rows <= 8) ? 8 : 16;
-        const dim3 grid((unsigned) ((sa.max_rows + bm - 1) / bm), (unsigned) ((sa.n_ff + 127) / 128), (unsigned) sa.n_exp);
-        if (bm == 8) strata_ds4_launch(bsoa_mx::mx_hmma884_bsoa_set_kernel<true, 1>, grid, 128, 0, s, k, sa.x16);
-        else strata_ds4_launch(bsoa_mx::mx_hmma884_bsoa_set_kernel<true, 2>, grid, 128, 0, s, k, sa.x16);
-        check("set_gate_up");
+        if ((bsoa_role_mask(sa.lay) & 3) == 3 && bsoa_mx::dev_supported()) {
+            SetK k{};
+            k.wbase = sa.wbase;
+            k.stride = sa.stride;
+            for (int r = 0; r < 3; ++r) k.tr[r] = sa.lay.trellis[r];
+            k.bounds = sa.bounds;
+            k.row0 = sa.row0;
+            k.n_embd = sa.n_embd;
+            k.n_ff = sa.n_ff;
+            k.limit = sa.limit;
+            k.xf = x;
+            k.idx = row_idx;
+            k.ldx = ldx;
+            k.h = (__half*) h16;
+            k.ldo = ldh;
+            const int bm = (sa.max_rows <= 8) ? 8 : 16;
+            const dim3 grid((unsigned) ((sa.max_rows + bm - 1) / bm), (unsigned) ((sa.n_ff + 127) / 128), (unsigned) sa.n_exp);
+            if (bm == 8) strata_ds4_launch(bsoa_mx::mx_hmma884_bsoa_set_kernel<true, 1>, grid, 128, 0, s, k, sa.x16, sa.skip_ge);
+            else strata_ds4_launch(bsoa_mx::mx_hmma884_bsoa_set_kernel<true, 2>, grid, 128, 0, s, k, sa.x16, sa.skip_ge);
+            check("set_gate_up");
+            return;
+        }
+#endif
+        fail("set_gate_up: mxfp4 bsoa layout unsupported on device");
         return;
     }
-#endif
     int skip = 0;
     {   // the experts of at most 16 rows: the light kernels (each weight read once; ds4_iq.cuh), the others the tiles
         iq::SetArgs q = iq_set(sa);
@@ -3679,28 +3713,32 @@ void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int
         check("set_down");
         return;
     }
+    if (is_bsoa_role(sa.lay, 2)) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-    if (is_bsoa_role(sa.lay, 2) && bsoa_mx::dev_supported()) {
-        SetK k{};
-        k.wbase = sa.wbase;
-        k.stride = sa.stride;
-        for (int r = 0; r < 3; ++r) k.tr[r] = sa.lay.trellis[r];
-        k.bounds = sa.bounds;
-        k.row0 = sa.row0;
-        k.n_embd = sa.n_embd;
-        k.n_ff = sa.n_ff;
-        k.xh = (const __half*) h16;
-        k.ldx = ldh;
-        k.y = y;
-        k.ldo = ldy;
-        const int bm = (sa.max_rows <= 8) ? 8 : 16;
-        const dim3 grid((unsigned) ((sa.max_rows + bm - 1) / bm), (unsigned) ((sa.n_embd + 127) / 128), (unsigned) sa.n_exp);
-        if (bm == 8) strata_ds4_launch(bsoa_mx::mx_hmma884_bsoa_set_kernel<false, 1>, grid, 128, 0, s, k, nullptr);
-        else strata_ds4_launch(bsoa_mx::mx_hmma884_bsoa_set_kernel<false, 2>, grid, 128, 0, s, k, nullptr);
-        check("set_down");
+        if (bsoa_mx::dev_supported()) {
+            SetK k{};
+            k.wbase = sa.wbase;
+            k.stride = sa.stride;
+            for (int r = 0; r < 3; ++r) k.tr[r] = sa.lay.trellis[r];
+            k.bounds = sa.bounds;
+            k.row0 = sa.row0;
+            k.n_embd = sa.n_embd;
+            k.n_ff = sa.n_ff;
+            k.xh = (const __half*) h16;
+            k.ldx = ldh;
+            k.y = y;
+            k.ldo = ldy;
+            const int bm = (sa.max_rows <= 8) ? 8 : 16;
+            const dim3 grid((unsigned) ((sa.max_rows + bm - 1) / bm), (unsigned) ((sa.n_embd + 127) / 128), (unsigned) sa.n_exp);
+            if (bm == 8) strata_ds4_launch(bsoa_mx::mx_hmma884_bsoa_set_kernel<false, 1>, grid, 128, 0, s, k, nullptr, sa.skip_ge);
+            else strata_ds4_launch(bsoa_mx::mx_hmma884_bsoa_set_kernel<false, 2>, grid, 128, 0, s, k, nullptr, sa.skip_ge);
+            check("set_down");
+            return;
+        }
+#endif
+        fail("set_down: mxfp4 bsoa layout unsupported on device");
         return;
     }
-#endif
     int skip = 0;
     {   // (as set_gate_up's)
         iq::SetArgs q = iq_set(sa);
