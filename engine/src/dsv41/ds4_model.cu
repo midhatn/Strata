@@ -11319,16 +11319,14 @@ struct Model::Impl {
                 if (kv_slot_spilled[(size_t) s]) { kv_mirror_slot(s); return true; }
             }
         kv_mirror_slot(s);
-        if (sync_new || promoted_any) {
-            for (size_t di = 0; di < devs.size(); ++di)
-                if (touched[di]) {
-                    cudaSetDevice(devs[di].id);
-                    if (cudaStreamSynchronize(devs[di].st) != cudaSuccess) {
-                        err = "kv_pool: stream sync failed";
-                        return false;
-                    }
+        for (size_t di = 0; di < devs.size(); ++di)
+            if (touched[di] && (sync_new || promoted_any || (di < kv_vmm_peer.size() && kv_vmm_peer[di] >= 0))) {
+                cudaSetDevice(devs[di].id);
+                if (cudaStreamSynchronize(devs[di].st) != cudaSuccess) {
+                    err = "kv_pool: stream sync failed";
+                    return false;
                 }
-        }
+            }
         return true;
 #else
         (void) s; (void) need_pos; (void) active_mask; (void) parked; (void) err; (void) sync_new;
@@ -18273,6 +18271,7 @@ struct Model::Impl {
             const int64_t pfx_ik_n = (pfx_ik != nullptr && l.ik_src >= 0) ? seq_pfx_rows(sq_bound, srcs[(size_t) l.ik_src].ratio) : 0;
             const bool idx0_p = tp_idx0_grp(l.grp);
             const bool kvs_p = kv_shared_grp(l.grp);
+            bool ik_fenced_p = false;
             if (l.ix_src && (!idx0_p || mi == 0)) {
                 Src& ks = srcs[(size_t) l.ik_src];
                 if (l.owns_k && ng > 0 && ks.ik[(size_t) l.dev] != nullptr && !kv_vmm_slave((size_t) l.dev)) {
@@ -18289,6 +18288,10 @@ struct Model::Impl {
                     fi.pdst = ks.ik[(size_t) l.dev] + (size_t) (g_first - pfx_ik_n) * ik_rb();
                     fi.pdst_stride = (long long) ik_rb();
                     finish(c.ikr, ng, g.ix_hd, g.ix_hd, fi, s);
+                }
+                if (kvs_p && !idx0_p && l.owns_k && ng > 0 && clen_max > 0 && !kv_only) {
+                    tp_p2p_kv_sync(d, mi, nullptr, 0, s);
+                    ik_fenced_p = true;
                 }
                 if (clen_max > 0 && !kv_only) {
                     if (!gemm_f16w(c, l.i_wproj, g.ix_heads, D, c.x16, D, T,
@@ -18412,7 +18415,7 @@ struct Model::Impl {
             }
             {
                 const bool need_topk_bc = l.ix_src && clen_max > 0 && !kv_only && idx0_p;
-                const bool need_kv_fence = kvs_p && ((l.kv_src && ng > 0) || (l.ix_src && l.owns_k && ng > 0));
+                const bool need_kv_fence = kvs_p && ((l.kv_src && ng > 0) || (l.ix_src && l.owns_k && ng > 0 && !ik_fenced_p));
                 if (need_topk_bc || need_kv_fence) {
                     const size_t n_ints = need_topk_bc ? ((size_t) T * topk_stride()) : 0u;
                     tp_p2p_kv_sync(d, mi, need_topk_bc ? c.topk : nullptr, n_ints, s);
@@ -21092,6 +21095,7 @@ struct Model::Impl {
             const bool idx0_c = wp.par && tp_idx0_grp(l.grp);
             const bool kvs_c = wp.par && kv_shared_grp(l.grp);
             bool need_topk_bc_c = false;
+            bool ik_fenced_c = false;
             if (l.ix_src) {
                 Src& ks = srcs[(size_t) l.ik_src];
                 if (l.owns_k && ng > 0 && (!idx0_c || mi == 0) && !kv_vmm_slave((size_t) l.dev) && (*A.ik)[(size_t) l.dev] != nullptr) {
@@ -21126,6 +21130,10 @@ struct Model::Impl {
                         need_topk_bc_c = true;
                     } else {
                         if (idx0_c) need_topk_bc_c = true;
+                        else if (kvs_c && l.owns_k && ng > 0) {
+                            tp_p2p_kv_sync(d, mi, nullptr, 0, s);
+                            ik_fenced_c = true;
+                        }
                     if (l.ix_sharded) {
                         CK(cudaMemsetAsync(d.iq, 0, (size_t) T * (size_t) g.ix_heads * (size_t) g.ix_hd * sizeof(float), s));
                         if (!mv(d, {job(l.i_wq_b, qr, d.iq + l.i_wqb_off, T, g.q_lora, (size_t) g.ix_heads * g.ix_hd)}, err))
@@ -21223,7 +21231,7 @@ struct Model::Impl {
                 }
             }
             {
-                const bool need_kv_fence = kvs_c && ((l.kv_src && ng > 0) || (l.ix_src && l.owns_k && ng > 0));
+                const bool need_kv_fence = kvs_c && ((l.kv_src && ng > 0) || (l.ix_src && l.owns_k && ng > 0 && !ik_fenced_c));
                 if (need_topk_bc_c || need_kv_fence) {
                     const size_t n_ints = need_topk_bc_c ? ((size_t) T * topk_stride()) : 0u;
                     tp_p2p_kv_sync(d, mi, need_topk_bc_c ? topk_r : nullptr, n_ints, s);
@@ -21307,6 +21315,7 @@ struct Model::Impl {
         const bool idx0_s = wp.par && tp_idx0_grp(l.grp);
         const bool kvs_s = wp.par && kv_shared_grp(l.grp);
         bool need_topk_bc_s = false;
+        bool ik_fenced_s = false;
         if (l.ix_src) {
             Src& ks = srcs[(size_t) l.ik_src];
             if (l.owns_k && ng > 0 && (!idx0_s || mi == 0) && !kv_vmm_slave((size_t) l.dev) && (*A.ik)[(size_t) l.dev] != nullptr) {
@@ -21341,6 +21350,10 @@ struct Model::Impl {
                     need_topk_bc_s = true;
                 } else {
                     if (idx0_s) need_topk_bc_s = true;
+                    else if (kvs_s && l.owns_k && ng > 0) {
+                        tp_p2p_kv_sync(d, mi, nullptr, 0, s);
+                        ik_fenced_s = true;
+                    }
                     if (l.ix_sharded) {
                         CK(cudaMemsetAsync(d.iq, 0, (size_t) T * (size_t) g.ix_heads * (size_t) g.ix_hd * sizeof(float), s));
                         if (!mv(d, {job(l.i_wq_b, qr, d.iq + l.i_wqb_off, T, g.q_lora, (size_t) g.ix_heads * g.ix_hd)}, err))
@@ -21424,7 +21437,7 @@ struct Model::Impl {
         }
         if (need_topk_bc_s) {
             tp_p2p_kv_sync(d, mi, topk_r, (size_t) T * topk_stride(), s);
-        } else if (!skip_ix && kvs_s && ((l.kv_src && ng > 0) || (l.ix_src && l.owns_k && ng > 0))) {
+        } else if (!skip_ix && kvs_s && ((l.kv_src && ng > 0) || (l.ix_src && l.owns_k && ng > 0 && !ik_fenced_s))) {
             tp_p2p_kv_sync(d, mi, nullptr, 0, s);
         }
         for (int t = 0; t < T; ++t) nsel_out[t] = lim.n[t] > 0 ? wp.topk[l.il][r0 + t] : 0;
@@ -21618,17 +21631,23 @@ struct Model::Impl {
                 ck.pfx_n[u.r0 + i] = (int) A.pfx_ckv_n;
             }
         }
+        bool any_ng_m = false;
+        if (sel_multi && wp.par && kv_shared_grp(l.grp) && (l.kv_src || (l.ix_src && l.owns_k)) && l.ratio > 0) {
+            for (int k = 0; k < mp.nrun; ++k) {
+                const MaRun& u = mp.run[k];
+                if ((u.p0 + u.n) / l.ratio > u.p0 / l.ratio) { any_ng_m = true; break; }
+            }
+        }
+        bool kv_fenced_m = false;
+        if (any_ng_m && !tp_idx0_grp(l.grp) && l.ix_src && l.owns_k) {
+            // Rank 0 finished writing both ik and ckv across all runs in attn_sel; fence before Rank 1 reads ik.
+            tp_p2p_kv_sync(d, mi, nullptr, 0, s);
+            kv_fenced_m = true;
+        }
         bool idx_synced = false;
         if (sel_multi && !attn_indexer_multi(l, mi, d, L0, mp, wp, err, &idx_synced)) return false;
-        if (sel_multi && !idx_synced && wp.par && kv_shared_grp(l.grp) && (l.kv_src || (l.ix_src && l.owns_k))) {
-            bool any_ng = false;
-            if (l.ratio > 0) {
-                for (int k = 0; k < mp.nrun; ++k) {
-                    const MaRun& u = mp.run[k];
-                    if ((u.p0 + u.n) / l.ratio > u.p0 / l.ratio) { any_ng = true; break; }
-                }
-            }
-            if (any_ng) tp_p2p_kv_sync(d, mi, nullptr, 0, s);
+        if (any_ng_m && !kv_fenced_m && !idx_synced) {
+            tp_p2p_kv_sync(d, mi, nullptr, 0, s);
         }
         if (NHL == 0) return true;
         const float scale = 1.0f / std::sqrt((float) HD);
