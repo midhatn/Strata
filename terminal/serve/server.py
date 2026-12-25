@@ -44,6 +44,17 @@ try:
 except ImportError:
     _orjson = None
 
+try:
+    import xxhash as _xxhash  # type: ignore
+except ImportError:
+    _xxhash = None
+
+
+def _fast_hash128(data: bytes) -> bytes:
+    if _xxhash is not None:
+        return _xxhash.xxh3_128_digest(data)
+    return hashlib.sha256(data).digest()
+
 
 def _fast_json_loads(raw: bytes | str):
     if _orjson is not None:
@@ -5870,9 +5881,12 @@ def _prefix_memo_enabled() -> bool:
 class _PrefixTokenMemo:
     """Thread-safe LRU memoization of full prompts and prefix-free special-token boundaries.
 
-    Caching only splits at the end of special tokens that are not a prefix of any longer special
-    token (and bypasses whenever `plain` spans or NFC normalization are active), so
-    `encode(prefix + suffix) == encode(prefix) + encode(suffix)` is bit-exact.
+    Fast path uses xxh3_128 (fallback SHA-256) with zero regex scans on hits:
+      1. Exact full-prompt hit: single hash lookup.
+      2. Sibling prefix hit: checks only active cached prefix lengths L_p in descending order
+         using an O(1) trailing delimiter check `text.endswith(delim, 0, L_p)` before hashing
+         `text[:L_p]`.
+      3. Full regex boundary scan runs only on cold misses (and on the short tail of prefix hits).
     """
 
     def __init__(self, tok=None, *, max_entries: int = 256, max_tokens: int = 2_000_000):
@@ -5880,10 +5894,13 @@ class _PrefixTokenMemo:
         self.max_tokens = max(1024, int(max_tokens))
         self._lock = threading.Lock()
         self._entries: OrderedDict[tuple[bytes, int], tuple[int, ...]] = OrderedDict()
+        self._key_delim: dict[tuple[bytes, int], str] = {}
+        self._prefix_counts: dict[tuple[int, str], int] = {}
         self._total_tokens = 0
         self.full_hits = 0
         self.prefix_hits = 0
         self.misses = 0
+        self.regex_scans = 0
         self._tok = None
         self._special_re = None
         self._safe_specials: frozenset[str] = frozenset()
@@ -5892,6 +5909,8 @@ class _PrefixTokenMemo:
     def _bind_locked(self, tok) -> None:
         self._tok = tok
         self._entries.clear()
+        self._key_delim.clear()
+        self._prefix_counts.clear()
         self._total_tokens = 0
         self._special_re = None
         self._safe_specials = frozenset()
@@ -5903,8 +5922,6 @@ class _PrefixTokenMemo:
         keys = [k for k in sp_map if isinstance(k, str) and k]
         if not keys:
             return
-        # A special token is split-safe iff no longer special token begins with it, so left-to-right
-        # longest-first matching up to the token end is invariant to any appended suffix.
         sorted_desc = sorted(keys, key=len, reverse=True)
         safe = set()
         for i, tok_s in enumerate(sorted_desc):
@@ -5918,78 +5935,87 @@ class _PrefixTokenMemo:
         self._special_re = pat
         self._safe_specials = frozenset(safe)
 
-    def _put_locked(self, key: tuple[bytes, int], ids_tuple: tuple[int, ...]) -> None:
+    def _untrack_delim_locked(self, key: tuple[bytes, int]) -> None:
+        delim = self._key_delim.pop(key, None)
+        if delim is not None:
+            bucket = (key[1], delim)
+            cnt = self._prefix_counts.get(bucket, 0) - 1
+            if cnt <= 0:
+                self._prefix_counts.pop(bucket, None)
+            else:
+                self._prefix_counts[bucket] = cnt
+
+    def _put_locked(self, key: tuple[bytes, int], ids_tuple: tuple[int, ...], delim: str | None = None) -> None:
         n = len(ids_tuple)
         if n > self.max_tokens:
             return
         old = self._entries.pop(key, None)
         if old is not None:
             self._total_tokens = max(0, self._total_tokens - len(old))
+            prev_delim = self._key_delim.get(key)
+            if delim is None and prev_delim is not None:
+                delim = prev_delim
+            self._untrack_delim_locked(key)
         self._entries[key] = ids_tuple
         self._total_tokens += n
+        if delim is not None:
+            self._key_delim[key] = delim
+            bucket = (key[1], delim)
+            self._prefix_counts[bucket] = self._prefix_counts.get(bucket, 0) + 1
         while self._entries and (len(self._entries) > self.max_entries or self._total_tokens > self.max_tokens):
-            _, ev = self._entries.popitem(last=False)
-            self._total_tokens = max(0, self._total_tokens - len(ev))
-
-    def _scan_boundaries(self, text: str, pat, safe_specials: frozenset[str]) -> tuple[tuple[bytes, int], list[tuple[tuple[bytes, int], int]]]:
-        """Single incremental SHA-256 pass producing the full key and all safe-special boundary keys."""
-        h = hashlib.sha256()
-        boundaries: list[tuple[tuple[bytes, int], int]] = []
-        pos = 0
-        text_len = len(text)
-        if pat is not None and safe_specials:
-            for m in pat.finditer(text):
-                end = m.end()
-                if end > pos:
-                    h.update(text[pos:end].encode("utf-8"))
-                    pos = end
-                if end < text_len and m.group(0) in safe_specials:
-                    boundaries.append(((h.digest(), end), end))
-        if pos < text_len:
-            h.update(text[pos:].encode("utf-8"))
-        return (h.digest(), text_len), boundaries
+            ev_key, ev_ids = self._entries.popitem(last=False)
+            self._total_tokens = max(0, self._total_tokens - len(ev_ids))
+            self._untrack_delim_locked(ev_key)
 
     @staticmethod
-    def _select_store_boundaries(boundaries: list[tuple[tuple[bytes, int], int]]) -> list[tuple[tuple[bytes, int], int]]:
+    def _select_offsets(boundaries: list[tuple[int, str]]) -> list[tuple[int, str]]:
         """Keep at most 3 high-value boundaries per prompt (first >=64 chars + last 2) to prevent LRU thrash."""
         if not boundaries:
             return []
-        picked: list[tuple[tuple[bytes, int], int]] = []
+        picked: list[tuple[int, str]] = []
         seen_offs: set[int] = set()
-        first = next((b for b in boundaries if b[1] >= 64), boundaries[0])
+        first = next((b for b in boundaries if b[0] >= 64), boundaries[0])
         picked.append(first)
-        seen_offs.add(first[1])
+        seen_offs.add(first[0])
         for b in boundaries[-2:]:
-            if b[1] not in seen_offs:
+            if b[0] not in seen_offs:
                 picked.append(b)
-                seen_offs.add(b[1])
+                seen_offs.add(b[0])
         return picked
 
     def encode(self, tok, text: str, prompts=None, store: bool = True) -> list[int]:
+        text_len = len(text)
+        full_key = (_fast_hash128(text.encode("utf-8")), text_len)
+
+        # Tier 1: O(1) exact full-prompt hit (zero regex scan).
         with self._lock:
             if tok is not self._tok:
                 self._bind_locked(tok)
+            exact = self._entries.get(full_key)
+            if exact is not None:
+                self._entries.move_to_end(full_key)
+                self.full_hits += 1
+                return list(exact)
             pat = self._special_re
             safe_specials = self._safe_specials
+            cands = [b for b in self._prefix_counts if b[0] < text_len]
 
-        full_key, boundaries = self._scan_boundaries(text, pat, safe_specials)
-
-        # Lookup under lock (never hold lock during tokenization).
+        # Tier 2: zero-regex sibling prefix hit over active cached lengths L_p (longest first).
         hit_prefix: tuple[int, tuple[int, ...]] | None = None
-        with self._lock:
-            if tok is self._tok:
-                exact = self._entries.get(full_key)
-                if exact is not None:
-                    self._entries.move_to_end(full_key)
-                    self.full_hits += 1
-                    return list(exact)
-                for b_key, b_end in reversed(boundaries):
-                    pref = self._entries.get(b_key)
-                    if pref is not None:
-                        self._entries.move_to_end(b_key)
-                        self.prefix_hits += 1
-                        hit_prefix = (b_end, pref)
-                        break
+        if cands:
+            cands.sort(key=lambda b: b[0], reverse=True)
+            for b_end, delim in cands:
+                if not text.endswith(delim, 0, b_end):
+                    continue
+                p_key = (_fast_hash128(text[:b_end].encode("utf-8")), b_end)
+                with self._lock:
+                    if tok is self._tok:
+                        pref = self._entries.get(p_key)
+                        if pref is not None:
+                            self._entries.move_to_end(p_key)
+                            self.prefix_hits += 1
+                            hit_prefix = (b_end, pref)
+                            break
 
         if hit_prefix is not None:
             b_end, pref_ids = hit_prefix
@@ -6002,26 +6028,34 @@ class _PrefixTokenMemo:
             ids = list(pref_ids)
             ids.extend(tail_ids)
             if store:
-                mark_map: dict[int, int] = {}
-                if tail_marks:
+                tail_bounds: list[tuple[tuple[bytes, int], int, str]] = []
+                if pat is not None and safe_specials and tail_marks:
+                    mark_map: dict[int, int] = {}
                     base_tok = len(pref_ids)
                     for t_off, t_cnt in tail_marks:
                         mark_map[b_end + t_off] = base_tok + t_cnt
-                to_store = self._select_store_boundaries(boundaries)
+                    tail_offs: list[tuple[int, str]] = []
+                    for m in pat.finditer(tail):
+                        abs_end = b_end + m.end()
+                        if abs_end < text_len and m.group(0) in safe_specials:
+                            tail_offs.append((abs_end, m.group(0)))
+                    for b_pos, delim in tail_offs[-2:]:
+                        cnt = mark_map.get(b_pos)
+                        if cnt is not None and 0 < cnt <= len(ids):
+                            b_key = (_fast_hash128(text[:b_pos].encode("utf-8")), b_pos)
+                            tail_bounds.append((b_key, cnt, delim))
                 with self._lock:
                     if tok is self._tok:
-                        for b_key, b_pos in to_store:
-                            cnt = mark_map.get(b_pos)
-                            if cnt is not None and 0 < cnt <= len(ids):
-                                self._put_locked(b_key, tuple(ids[:cnt]))
+                        for b_key, cnt, delim in tail_bounds:
+                            self._put_locked(b_key, tuple(ids[:cnt]), delim=delim)
                         self._put_locked(full_key, tuple(ids))
             return ids
 
-        # Total miss: tokenize via PromptEncoder if available, else encode_marked / encode.
+        # Cold miss: tokenize via PromptEncoder if available, else encode_marked / encode.
         mark_map = {}
         if prompts is not None:
             ids = prompts.encode(text, (), store)
-            if store and boundaries:
+            if store and pat is not None and safe_specials:
                 plock = getattr(prompts, "lock", None)
                 if plock is not None:
                     with plock:
@@ -6037,16 +6071,211 @@ class _PrefixTokenMemo:
         else:
             ids = tok.encode(text, parse_special=True)
 
+        # Regex scan runs ONLY on cold miss when storing new prefix boundaries.
+        to_store_items: list[tuple[tuple[bytes, int], int, str]] = []
+        if store and pat is not None and safe_specials and mark_map:
+            raw_bounds: list[tuple[int, str]] = []
+            for m in pat.finditer(text):
+                end = m.end()
+                if end < text_len and m.group(0) in safe_specials:
+                    raw_bounds.append((end, m.group(0)))
+            for b_pos, delim in self._select_offsets(raw_bounds):
+                cnt = mark_map.get(b_pos)
+                if cnt is not None and 0 < cnt <= len(ids):
+                    b_key = (_fast_hash128(text[:b_pos].encode("utf-8")), b_pos)
+                    to_store_items.append((b_key, cnt, delim))
+
         with self._lock:
             self.misses += 1
+            if store and pat is not None and safe_specials and mark_map:
+                self.regex_scans += 1
             if store and tok is self._tok:
-                for b_key, b_pos in self._select_store_boundaries(boundaries):
-                    cnt = mark_map.get(b_pos)
-                    if cnt is not None and 0 < cnt <= len(ids):
-                        self._put_locked(b_key, tuple(ids[:cnt]))
+                for b_key, cnt, delim in to_store_items:
+                    self._put_locked(b_key, tuple(ids[:cnt]), delim=delim)
                 self._put_locked(full_key, tuple(ids))
         return ids
 
+
+class _ClientDisconnectWatcher:
+    """Single Service-owned event-driven select.epoll() disconnect watcher for all active requests.
+
+    Eliminates per-request watcher thread creation and polling overhead at N=128 concurrency while
+    detecting peer FIN/RST (EPOLLRDHUP/EPOLLHUP/EPOLLERR) immediately (<1 ms). Falls back cleanly
+    to per-request select.poll()/select.select() when epoll is unavailable or a socket lacks an OS fd.
+    """
+
+    def __init__(self, svc: "Service"):
+        self._svc = svc
+        self._lock = threading.Lock()
+        self._entries: dict[int, tuple[int, object, threading.Event, threading.Event, object]] = {}
+        self._next_token = 0
+        self._ep = None
+        self._thread: threading.Thread | None = None
+        self._hangup_mask = (
+            getattr(select, "EPOLLHUP", 0)
+            | getattr(select, "EPOLLERR", 0)
+            | getattr(select, "EPOLLRDHUP", 0)
+        )
+        self._in_mask = getattr(select, "EPOLLIN", 0)
+        self._nval_mask = getattr(select, "EPOLLNVAL", 0)
+
+    def _ensure_started_locked(self) -> bool:
+        if not hasattr(select, "epoll"):
+            return False
+        if self._ep is None:
+            try:
+                self._ep = select.epoll()
+            except OSError:
+                self._ep = None
+                return False
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(target=self._loop, daemon=True, name="strata-epoll-watch")
+            self._thread.start()
+        return True
+
+    def watch(self, sock, cancel: threading.Event, done: threading.Event, on_disconnect, poll_s: float):
+        fd = -1
+        try:
+            raw_fd = sock.fileno()
+            if isinstance(raw_fd, int) and raw_fd >= 0:
+                fd = raw_fd
+        except (OSError, ValueError, AttributeError):
+            fd = -1
+        if fd >= 0 and hasattr(select, "epoll"):
+            with self._lock:
+                if self._ensure_started_locked():
+                    self._next_token += 1
+                    token = self._next_token
+                    self._entries[fd] = (token, sock, cancel, done, on_disconnect)
+                    mask = self._in_mask | self._hangup_mask
+                    try:
+                        self._ep.register(fd, mask)
+                    except FileExistsError:
+                        try:
+                            self._ep.modify(fd, mask)
+                        except OSError:
+                            self._entries.pop(fd, None)
+                            return None
+                    except OSError:
+                        self._entries.pop(fd, None)
+                        return None
+                    return (fd, token)
+        # Fallback for non-Linux or mock sockets without a valid OS fileno.
+        self._watch_fallback(sock, cancel, done, on_disconnect, poll_s)
+        return None
+
+    def unwatch(self, handle) -> None:
+        if handle is None:
+            return
+        fd, token = handle
+        with self._lock:
+            cur = self._entries.get(fd)
+            if cur is None or cur[0] != token:
+                return
+            self._entries.pop(fd, None)
+            ep = self._ep
+        if ep is not None:
+            try:
+                ep.unregister(fd)
+            except (OSError, ValueError, KeyError):
+                pass
+
+    def _drop_fd_locked(self, fd: int, token: int) -> None:
+        cur = self._entries.get(fd)
+        if cur is not None and cur[0] == token:
+            self._entries.pop(fd, None)
+            if self._ep is not None:
+                try:
+                    self._ep.unregister(fd)
+                except (OSError, ValueError, KeyError):
+                    pass
+
+    def _loop(self) -> None:
+        ep = self._ep
+        hangup_mask = self._hangup_mask
+        in_mask = self._in_mask
+        nval_mask = self._nval_mask
+        while ep is not None:
+            try:
+                events = ep.poll(0.25)
+            except InterruptedError:
+                continue
+            except (OSError, ValueError):
+                return
+            if not events:
+                # Sweep any entries whose request finished without explicit unwatch.
+                with self._lock:
+                    stale = [
+                        (fd, ent[0])
+                        for fd, ent in list(self._entries.items())
+                        if ent[2].is_set() or ent[3].is_set()
+                    ]
+                    for fd, token in stale:
+                        self._drop_fd_locked(fd, token)
+                continue
+            callbacks = []
+            for fd, ev in events:
+                with self._lock:
+                    ent = self._entries.get(fd)
+                if ent is None:
+                    try:
+                        ep.unregister(fd)
+                    except (OSError, ValueError, KeyError):
+                        pass
+                    continue
+                token, sock, cancel, done, on_disconnect = ent
+                if done.is_set() or cancel.is_set() or (nval_mask and (ev & nval_mask)):
+                    with self._lock:
+                        self._drop_fd_locked(fd, token)
+                    continue
+                gone = False
+                if ev & hangup_mask:
+                    gone = True
+                elif ev & in_mask:
+                    try:
+                        gone = sock.recv(1, socket.MSG_PEEK) == b""
+                    except (ConnectionError, TimeoutError):
+                        gone = True
+                    except (OSError, ValueError):
+                        with self._lock:
+                            self._drop_fd_locked(fd, token)
+                        continue
+                    if not gone:
+                        # Non-EOF unread bytes (e.g. pipelined data): drop EPOLLIN so level-triggered
+                        # epoll never spins while still waking immediately on EPOLLRDHUP/HUP/ERR.
+                        with self._lock:
+                            cur = self._entries.get(fd)
+                            if cur is not None and cur[0] == token and self._ep is not None:
+                                try:
+                                    self._ep.modify(fd, hangup_mask)
+                                except OSError:
+                                    self._drop_fd_locked(fd, token)
+                if gone and not done.is_set():
+                    with self._lock:
+                        self._drop_fd_locked(fd, token)
+                    callbacks.append(on_disconnect)
+            for cb in callbacks:
+                try:
+                    cb()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _watch_fallback(sock, cancel: threading.Event, done: threading.Event, on_disconnect, poll_s: float) -> None:
+        def watch():
+            while not done.wait(poll_s) and not cancel.is_set():
+                try:
+                    readable, _, _ = select.select([sock], [], [], 0)
+                    gone = bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
+                except (ConnectionError, TimeoutError):
+                    gone = True
+                except (OSError, ValueError):
+                    return
+                if gone and not done.is_set():
+                    on_disconnect()
+                    return
+
+        threading.Thread(target=watch, daemon=True, name="strata-client-watch").start()
 
 class _FileStore:
     """Thread-safe, content-addressed, LRU-bounded directory store for /v1/files."""
@@ -6501,6 +6730,8 @@ class Service:
             self.prompts = PromptEncoder(tokenizer, keep=slots) if slots is not None and slots > 0 \
                 else PromptEncoder(tokenizer)
         self._prefix_memo = _PrefixTokenMemo(tokenizer, max_entries=256)
+        self._disconnect_watcher = _ClientDisconnectWatcher(self)
+        self._note_tls = threading.local()
         self.http_keepalive: bool = os.environ.get("STRATA_HTTP_KEEPALIVE", "").strip().lower() in ("1", "true", "yes", "on")
         self._rest_lock = threading.Lock()
         self._rest_cache: dict = {}
@@ -8542,23 +8773,93 @@ class Service:
                 pass
         return None
 
-    def _note(self, n, evs, st=None, rate=None):
+    def _note(self, n, evs, st=None, rate=None, force: bool = False):
+        s = self.status if st is None else st
+        r = self.rate if rate is None else rate
+        tls = getattr(self, "_note_tls", None)
+        target_id = id(s)
+        now_m = time.monotonic()
+        phase = None
+        tool_name = None
+        tail_piece = ""
+        urgent = force or n <= 1
+        for ev in evs:
+            k = ev.kind
+            if k == "reasoning":
+                phase = "thinking"
+            elif k == "content":
+                phase = "answering"
+            elif k == "tool_start":
+                phase, tool_name = f"writing a tool call: {ev.call.name}", ev.call.name
+                urgent = True
+            elif k == "tool_call":
+                phase = "tool call complete"
+                urgent = True
+            if ev.text:
+                tail_piece += ev.text
+
+        if tls is not None:
+            state = getattr(tls, "state", None)
+            if state is None or state[0] is not s:
+                # [target_dict, last_flush_mono, last_phase, pending_tail, last_n, target_rate]
+                state = [s, 0.0, None, "", 0, r]
+                tls.state = state
+                urgent = True
+            if phase is not None and phase != state[2]:
+                urgent = True
+            if tail_piece:
+                state[3] = (state[3] + tail_piece)[-600:]
+            state[4] = n
+            state[5] = r
+            if not urgent and (now_m - state[1]) < 0.10:
+                return
+            tail_to_flush = state[3]
+            state[3] = ""
+            state[1] = now_m
+            if phase is not None:
+                state[2] = phase
+        else:
+            tail_to_flush = tail_piece
+
+        now_t = time.time()
         with self.status_lock:
-            s = self.status if st is None else st
             s["generated"] = n
             if s.get("first_token") is None:
-                s["first_token"] = time.time()
-            (self.rate if rate is None else rate).append((time.time(), n))   # the live rate's window (RATE_WINDOW_S)
-            for ev in evs:
-                if ev.kind == "reasoning":
-                    s["phase"] = "thinking"
-                elif ev.kind == "content":
-                    s["phase"] = "answering"
-                elif ev.kind == "tool_start":
-                    s["phase"], s["tool"] = f"writing a tool call: {ev.call.name}", ev.call.name
-                elif ev.kind == "tool_call":
-                    s["phase"] = "tool call complete"
-                s["tail"] = ((s.get("tail") or "") + (ev.text or ""))[-600:]
+                s["first_token"] = now_t
+            r.append((now_t, n))   # the live rate's window (RATE_WINDOW_S)
+            if phase is not None:
+                s["phase"] = phase
+            if tool_name is not None:
+                s["tool"] = tool_name
+            if tail_to_flush:
+                s["tail"] = ((s.get("tail") or "") + tail_to_flush)[-600:]
+
+    def _flush_note(self, st=None) -> None:
+        """Flush any throttled _note() delta on request completion."""
+        tls = getattr(self, "_note_tls", None)
+        if tls is None:
+            return
+        state = getattr(tls, "state", None)
+        if state is None:
+            return
+        s = self.status if st is None else st
+        if state[0] is not s:
+            return
+        pending_tail = state[3]
+        last_n = state[4]
+        r = state[5]
+        tls.state = None
+        if pending_tail or last_n > 0:
+            now_t = time.time()
+            with self.status_lock:
+                if last_n > (s.get("generated") or 0):
+                    s["generated"] = last_n
+                if s.get("first_token") is None and last_n > 0:
+                    s["first_token"] = now_t
+                if last_n > 0:
+                    r.append((now_t, last_n))
+                if pending_tail:
+                    s["tail"] = ((s.get("tail") or "") + pending_tail)[-600:]
 
     def _progress(self, last_print, every=1.0, st=None):
         """A progress line in the server window every `every` seconds while a request runs."""
@@ -9444,6 +9745,7 @@ class Service:
                             finish = "stop"
                             break
                         prompt = prompt + seg + extra
+                    self._flush_note(st)
                     if cancel.is_set():
                         finish = "cancel"
                     elif looped:
@@ -9901,7 +10203,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 yield from first()
                 yield chunk({"tool_calls": [{"index": calls, "id": ev.call.id, "type": "function",
                                              "function": {"name": ev.call.name,
-                                                          "arguments": json.dumps(ev.call.arguments, ensure_ascii=False)}}]})
+                                                          "arguments": _json_bytes(ev.call.arguments).decode("utf-8")}}]})
                 calls += 1
         else:
             answered_done = True
@@ -10059,7 +10361,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
             if ev_kind != "tool_start":
                 used_tool = True
                 yield "content_block_delta", {"type": "content_block_delta", "index": index, "delta": {
-                    "type": "input_json_delta", "partial_json": json.dumps(ev.call.arguments, ensure_ascii=False)}}
+                    "type": "input_json_delta", "partial_json": _json_bytes(ev.call.arguments).decode("utf-8")}}
         elif kind == "ping":
             yield None
         else:
@@ -10161,6 +10463,7 @@ def make_handler(svc: Service):
 
         record = None                                       # #332: this request's monitor record, if kept
         watch_done = None                                   # #430 #431: stops this request's disconnect watcher
+        _watch_handle = None
         cancel_event = None                                 # active generation owned by this handler
         body_read = False                                   # whether a handler took this request's body
         DRAIN_SECONDS = 5                                   # the longest an unread body is read and dropped
@@ -10426,12 +10729,12 @@ def make_handler(svc: Service):
             super().end_headers()
 
         def _watch_client(self, cancel: threading.Event) -> None:
-            """#430 #431: cancel the request as soon as its client hangs up.  A non-streamed request writes nothing
-            until it ends, and a streamed one only a keep-alive per prompt chunk (and the first write after a hang-up
-            usually still succeeds), so a dropped request kept the engine busy until its answer or the whole prompt
-            was done.  Polls every STRATA_DISCONNECT_POLL_MS (default 250 ms; <=0 disables) using select.poll() when
-            available (avoiding FD_SETSIZE=1024 limits and detecting POLLRDHUP/POLLHUP/POLLERR immediately)."""
+            """#430 #431: cancel the request as soon as its client hangs up.  Registers the client socket on the
+            Service's single centralized select.epoll() watcher (STRATA_DISCONNECT_POLL_MS<=0 disables watching
+            cleanly for rollback), avoiding per-request watcher thread storms at N=128 concurrency while detecting
+            peer FIN/RST immediately."""
             done = self.watch_done = threading.Event()
+            self._watch_handle = None
             self.cancel_event = cancel
             # #5004 (the config's "api_keys"): carry the key this request arrived on to Service.run(), where the
             # per-key limits count it.  Every inference path watches its cancel Event right after creating it.
@@ -10441,53 +10744,15 @@ def make_handler(svc: Service):
             poll_s = _disconnect_poll_s()
             if poll_s <= 0.0:
                 return
-            sock = self.connection
 
-            def watch():
-                poller = None
-                hangup_mask = (
-                    getattr(select, "POLLHUP", 0)
-                    | getattr(select, "POLLERR", 0)
-                    | getattr(select, "POLLRDHUP", 0)
-                )
-                nval_mask = getattr(select, "POLLNVAL", 0)
-                if hasattr(select, "poll"):
-                    try:
-                        fd = sock.fileno()
-                        if isinstance(fd, int) and fd >= 0:
-                            poller = select.poll()
-                            poller.register(fd, select.POLLIN | hangup_mask)
-                    except (OSError, ValueError, AttributeError):
-                        poller = None
-                while not done.wait(poll_s) and not cancel.is_set():
-                    try:
-                        if poller is not None:
-                            events = poller.poll(0)
-                            if not events:
-                                gone = False
-                            else:
-                                ev = events[0][1]
-                                if nval_mask and (ev & nval_mask):
-                                    return
-                                if ev & hangup_mask:
-                                    gone = True
-                                elif ev & select.POLLIN:
-                                    gone = sock.recv(1, socket.MSG_PEEK) == b""
-                                else:
-                                    gone = False
-                        else:
-                            readable, _, _ = select.select([sock], [], [], 0)
-                            gone = bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
-                    except (ConnectionError, TimeoutError):
-                        gone = True
-                    except (OSError, ValueError):            # the socket was closed here: the request has ended
-                        return
-                    if gone and not done.is_set():
-                        self._note(outcome="disconnected")
-                        svc.note_client_disconnect(cancel, "the client closed its connection (seen by the 0.5 s watcher)")
-                        return
+            def on_disconnect():
+                if not done.is_set():
+                    self._note(outcome="disconnected")
+                    svc.note_client_disconnect(cancel, "the client closed its connection (seen by the 0.5 s watcher)")
 
-            threading.Thread(target=watch, daemon=True, name="strata-client-watch").start()
+            self._watch_handle = svc._disconnect_watcher.watch(
+                self.connection, cancel, done, on_disconnect, poll_s
+            )
 
         def _note(self, **values):
             """#332: what the monitor shows about this request (nothing when the monitor is off)."""
@@ -11309,6 +11574,9 @@ def make_handler(svc: Service):
                 svc.drop_embeddings()                        # the images' file of a request that never got to run()
                 if self.watch_done is not None:
                     self.watch_done.set()
+                if self._watch_handle is not None:
+                    svc._disconnect_watcher.unwatch(self._watch_handle)
+                    self._watch_handle = None
                 if self.cancel_event is not None:
                     with svc.status_lock:
                         svc.active_cancels.discard(self.cancel_event)
@@ -11771,7 +12039,7 @@ def make_handler(svc: Service):
             error = {"type": kind, **({"code": code} if code else {}), "message": message}
             self._note(error=error)
             try:
-                self.wfile.write(b"data: " + json.dumps({"error": error}).encode() + b"\n\ndata: [DONE]\n\n")
+                self.wfile.write(b"data: " + _json_bytes({"error": error}) + b"\n\ndata: [DONE]\n\n")
                 self.wfile.flush()
             except OSError:
                 self._note(outcome="disconnected")
@@ -12132,7 +12400,7 @@ def make_handler(svc: Service):
                 for item in events:
                     if item is None:
                         if time.monotonic() - last_ping >= SSE_PING_S:
-                            self.wfile.write(b"event: ping\ndata: " + json.dumps({"type": "ping"}).encode() + b"\n\n")
+                            self.wfile.write(b"event: ping\ndata: " + _json_bytes({"type": "ping"}) + b"\n\n")
                             last_ping = time.monotonic()
                         else:
                             self.wfile.write(b": keep-alive\n\n")
@@ -12149,16 +12417,16 @@ def make_handler(svc: Service):
             except EngineDied as e:                          # mid-stream: Anthropic's error event
                 err = {"type": "error", "error": {"type": "api_error", "message": died_note(e)}}
                 self._note(error=err["error"])
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self.wfile.write(b"event: error\ndata: " + _json_bytes(err) + b"\n\n")
             except QueueWaitExpired as e:
                 err = {"type": "error", "error": {"type": "rate_limit_error", "code": "queue_wait_timeout",
                                                    "message": str(e)}}
                 self._note(error=err["error"])
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self.wfile.write(b"event: error\ndata: " + _json_bytes(err) + b"\n\n")
             except ValueError as e:                          # the engine's ERR after the stream started
                 err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
                 self._note(error=err["error"])
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self.wfile.write(b"event: error\ndata: " + _json_bytes(err) + b"\n\n")
             except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:   # _post would write HTTP into the stream's body
                 self._anthropic_failed(str(e), "overloaded_error" if isinstance(e, GpuBusy) else "api_error")
             except ClientGone:
@@ -12170,7 +12438,7 @@ def make_handler(svc: Service):
             err = {"type": "error", "error": {"type": kind, "message": message}}
             self._note(error=err["error"])
             try:
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self.wfile.write(b"event: error\ndata: " + _json_bytes(err) + b"\n\n")
             except OSError:
                 self._note(outcome="disconnected")
 

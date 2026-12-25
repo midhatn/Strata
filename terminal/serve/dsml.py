@@ -33,7 +33,7 @@ _TAG_MAX = 600                  # a tag (a tool name, a parameter name) longer t
 
 _CALLS = re.compile(r"<｜DSML｜\s*(?:tool_|function_)?calls\s*>")
 _CALLS_END = re.compile(r"</｜DSML｜\s*(?:tool_|function_)?calls\s*>")
-_INVOKE = re.compile(r'<｜DSML｜\s*invoke\s+name\s*=\s*"([^"]*)"\s*>')
+_INVOKE = re.compile(r'<｜DSML｜\s*invoke\s+name\s*=\s*"([^"]*)"\s*(/?)\s*>')
 _INVOKE_END = re.compile(r"</｜DSML｜\s*invoke\s*>")
 _PARAM = re.compile(r'<｜DSML｜\s*parameter\s+name\s*=\s*"([^"]*)"(?:\s+string\s*=\s*"(true|false)")?\s*>')
 _PARAM_END = re.compile(r"</｜DSML｜\s*parameter\s*>")
@@ -255,6 +255,11 @@ class DsmlTranslator:
                 if self.on_invoke is not None:
                     self.on_invoke(self.tool)
                 out = [f"<function={self.tool}>\n"]
+            elif tag == "self_invoke":
+                yield "".join(out)
+                if self.on_invoke is not None:
+                    self.on_invoke(self.tool)
+                out = [f"<function={self.tool}>\n</function>\n</tool_call>\n"]
             elif tag is None:                   # an ordinary '<'
                 self._text("<", out)
                 self.buf = self.buf[1:]
@@ -326,7 +331,13 @@ class DsmlTranslator:
             if self.state == "invoke":          # the previous call's closing tag was left out
                 out("</function>\n</tool_call>\n")
             self.buf = s[gt + 1:]
-            self.state, self.tool = "invoke", m.group(1)
+            self.tool = m.group(1)
+            if m.group(2) == "/":               # self-closing 0-arg call: <｜DSML｜ invoke name="..."/>
+                self.state = "calls" if self._in_calls else "text"
+                self._layout = self._in_calls
+                out("<tool_call>\n")
+                return "self_invoke"
+            self.state = "invoke"
             self._layout = True
             out("<tool_call>\n")
             return "invoke"
