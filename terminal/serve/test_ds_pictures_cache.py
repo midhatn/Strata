@@ -5,6 +5,7 @@ import base64
 import concurrent.futures
 import io
 import os
+import struct
 import sys
 import tempfile
 import unittest
@@ -98,6 +99,100 @@ class DsPicturesCacheAndParallel(unittest.TestCase):
             os.unlink(path)
             pics.clear_caches()
 
+
+
+class DsPicturesDsi2Tests(unittest.TestCase):
+    @staticmethod
+    def _parse_dsi1(path: str):
+        raw = Path(path).read_bytes()
+        assert raw[:4] == b"DSI1"
+        n, = struct.unpack_from("<i", raw, 4)
+        off = 8
+        out = []
+        for _ in range(n):
+            start, w, h = struct.unpack_from("<qii", raw, off)
+            off += 16
+            rgb = raw[off:off + w * h * 3]
+            off += w * h * 3
+            out.append((start, w, h, rgb))
+        assert off == len(raw)
+        return out
+
+    @staticmethod
+    def _parse_dsi2(path: str):
+        """Exact Python mirror of engine/src/dsv41/ds4_main.cpp read_pics() + load_pic_rgb()."""
+        raw = Path(path).read_bytes()
+        assert raw[:4] == b"DSI2"
+        n, = struct.unpack_from("<i", raw, 4)
+        off = 8
+        out = []
+        for _ in range(n):
+            start, w, h, hash64, plen = struct.unpack_from("<qiiQI", raw, off)
+            off += 28
+            assert 0 < plen <= 4096
+            pb = raw[off:off + plen]
+            off += plen
+            assert 0 not in pb
+            rgb_path = pb.decode("utf-8")
+            rgb = Path(rgb_path).read_bytes()
+            assert len(rgb) == w * h * 3
+            out.append((start, w, h, hash64, rgb_path, rgb))
+        assert off == len(raw)
+        return out
+
+    @staticmethod
+    def _mk_png(w: int, h: int, color: tuple[int, int, int]) -> bytes:
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (w, h), color).save(buf, format="PNG")
+        return buf.getvalue()
+
+    def test_dsi2_manifest_matches_cpp_reader_and_dsi1_bit_exact(self):
+        import concurrent.futures
+        imgs = [self._mk_png(84, 42, (i * 30, 50, 200 - i * 20)) for i in range(4)]
+        with tempfile.TemporaryDirectory() as td:
+            p1 = ds_pictures.DsPictures(image_token=999, tmp_dir=td, dsi2=False)
+            p2 = ds_pictures.DsPictures(image_token=999, tmp_dir=td, dsi2=True, rgb_cache_max_entries=2)
+            base = [10, 999, 20, 999, 30, 999, 40, 999, 50]
+
+            ids1, path1 = p1.build(list(base), imgs)
+            ids2, path2 = p2.build(list(base), imgs)
+            self.assertEqual(ids1, ids2)
+
+            e1 = self._parse_dsi1(path1)
+            e2 = self._parse_dsi2(path2)
+            self.assertEqual(len(e1), 4)
+            self.assertEqual(len(e2), 4)
+            # All 4 keep_keys survived despite rgb_cache_max_entries=2, and RGB bytes match DSI1 bit-for-bit!
+            for (s1, w1, h1, rgb1), (s2, w2, h2, h64, rpath, rgb2) in zip(e1, e2):
+                self.assertEqual((s1, w1, h1), (s2, w2, h2))
+                self.assertEqual(rgb1, rgb2)
+                self.assertGreater(h64, 0)
+                self.assertTrue(Path(rpath).is_file())
+            self.assertLess(Path(path2).stat().st_size, 1024)
+
+            # Incremental 4+1 turn reuses all 4 existing .rgb paths & hashes
+            img5 = self._mk_png(84, 42, (250, 10, 10))
+            ids2b, path2b = p2.build(list(base) + [999], imgs + [img5])
+            e2b = self._parse_dsi2(path2b)
+            self.assertEqual([x[4] for x in e2b[:4]], [x[4] for x in e2])
+            self.assertEqual([x[3] for x in e2b[:4]], [x[3] for x in e2])
+
+            # 16-thread stress + zero leaked .rgb/.dsi after clear_caches()
+            def worker(_):
+                _, pp = p2.build(list(base), imgs)
+                parsed = self._parse_dsi2(pp)
+                os.unlink(pp)
+                return len(parsed)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+                self.assertEqual(list(ex.map(worker, range(32))), [4] * 32)
+
+            for pp in (path1, path2, path2b):
+                os.unlink(pp)
+            p1.clear_caches()
+            p2.clear_caches()
+            self.assertEqual(list(Path(td).iterdir()), [])
 
 if __name__ == "__main__":
     unittest.main()

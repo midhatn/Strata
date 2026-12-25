@@ -31,6 +31,19 @@ def _hash128(data: bytes) -> bytes:
     return hashlib.blake2b(data, digest_size=16).digest()
 
 
+def _hash64_rgb(w: int, h: int, rgb: bytes) -> int:
+    """Fast 64-bit content digest over (width, height, RGB) for DSI2 SpanCache keys."""
+    hdr = struct.pack("<ii", w, h)
+    if _xxhash is not None:
+        hx = _xxhash.xxh3_64()
+        hx.update(hdr)
+        hx.update(rgb)
+        return hx.intdigest()
+    hb = hashlib.blake2b(hdr, digest_size=8)
+    hb.update(rgb)
+    return int.from_bytes(hb.digest(), "little")
+
+
 def _str_bytes(s: str) -> bytes:
     try:
         return s.encode("ascii")
@@ -121,7 +134,9 @@ class DsPictures:
                  tmp_dir=None, patch: int = PATCH, merge: int = MERGE,
                  cache_max_entries: int = 128, cache_max_bytes: int = 512 << 20,
                  dsi_cache_max_entries: int = 8, dsi_cache_max_bytes: int = 512 << 20,
-                 decode_workers: int = 8):
+                 decode_workers: int = 8,
+                 dsi2: bool | None = None,
+                 rgb_cache_max_entries: int = 256, rgb_cache_max_bytes: int = 512 << 20):
         self.image_token = int(image_token)
         self.max_tokens = int(max_tokens)
         self.min_pixels = int(min_pixels)
@@ -139,6 +154,11 @@ class DsPictures:
         self._dsi_max_entries = max(0, int(dsi_cache_max_entries))
         self._dsi_max_bytes = max(0, int(dsi_cache_max_bytes))
         self._dsi_paths: set[str] = set()
+        self._dsi2_override = dsi2
+        self._rgb_cache: OrderedDict[tuple[bytes, int], tuple[str, int, int]] = OrderedDict()
+        self._rgb_bytes = 0
+        self._rgb_max_entries = max(0, int(rgb_cache_max_entries))
+        self._rgb_max_bytes = max(0, int(rgb_cache_max_bytes))
         self._decode_workers = max(1, int(decode_workers))
         self._finalizer = weakref.finalize(self, _cleanup_paths, self._dsi_paths)
 
@@ -150,6 +170,8 @@ class DsPictures:
             self._src_cache.clear()
             self._dsi_cache.clear()
             self._dsi_bytes = 0
+            self._rgb_cache.clear()
+            self._rgb_bytes = 0
             paths = list(self._dsi_paths)
             self._dsi_paths.clear()
         for p in paths:
@@ -449,6 +471,66 @@ class DsPictures:
             except OSError:
                 pass
 
+    def _use_dsi2(self) -> bool:
+        if self._dsi2_override is not None:
+            return bool(self._dsi2_override)
+        return os.environ.get("STRATA_DSI2", "").strip().lower() in ("1", "true", "yes")
+
+    def _ensure_rgb_file(self, key: tuple[bytes, int], w: int, h: int, rgb: bytes,
+                         keep_keys: set[tuple[bytes, int]]) -> tuple[str, int]:
+        """Materialize one immutable raw RGB frame on tmpfs for lazy DSI2 manifests (atomic, LRU-bounded)."""
+        with self._cache_lock:
+            hit = self._rgb_cache.get(key)
+            if hit is not None and os.path.isfile(hit[0]):
+                self._rgb_cache.move_to_end(key)
+                return hit[0], hit[1]
+            if hit is not None:
+                self._rgb_cache.pop(key, None)
+                self._rgb_bytes = max(0, self._rgb_bytes - hit[2])
+                self._dsi_paths.discard(hit[0])
+
+        hash64 = _hash64_rgb(w, h, rgb)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        rgb_path = str(self.dir / f"strata-ds-rgb-{key[0].hex()}-{w}x{h}.rgb")
+        if not os.path.isfile(rgb_path):
+            tmp_path = f"{rgb_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            try:
+                with open(tmp_path, "wb", buffering=1024 * 1024) as f:
+                    f.write(rgb)
+                os.replace(tmp_path, rgb_path)
+            except Exception:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
+
+        nbytes = len(rgb)
+        evicted: list[str] = []
+        with self._cache_lock:
+            old = self._rgb_cache.pop(key, None)
+            if old is not None:
+                self._rgb_bytes = max(0, self._rgb_bytes - old[2])
+            self._rgb_cache[key] = (rgb_path, hash64, nbytes)
+            self._rgb_bytes += nbytes
+            self._dsi_paths.add(rgb_path)
+            if self._rgb_max_entries > 0 and self._rgb_max_bytes > 0:
+                for ek in list(self._rgb_cache.keys()):
+                    if len(self._rgb_cache) <= self._rgb_max_entries and self._rgb_bytes <= self._rgb_max_bytes:
+                        break
+                    if ek in keep_keys:
+                        continue
+                    ep, _, eb = self._rgb_cache.pop(ek)
+                    self._rgb_bytes = max(0, self._rgb_bytes - eb)
+                    self._dsi_paths.discard(ep)
+                    evicted.append(ep)
+        for ep in evicted:
+            try:
+                os.unlink(ep)
+            except OSError:
+                pass
+        return rgb_path, hash64
+
     def _write_dsi(self, ids: list[int], prepared: list[tuple[int, int, bytes]],
                    keys: list[tuple[bytes, int]] | None = None) -> tuple[list[int], str]:
         marks = [i for i, t in enumerate(ids) if t == self.image_token]
@@ -464,9 +546,45 @@ class DsPictures:
             last = pos + 1
         out += ids[last:]
 
+        use_dsi2 = self._use_dsi2() and keys is not None and len(keys) == len(entries)
+        manifest_entries = []
+        if use_dsi2:
+            keep_keys = set(keys)
+            for (start, w, h, rgb), k in zip(entries, keys):
+                rgb_path, hash64 = self._ensure_rgb_file(k, w, h, rgb, keep_keys)
+                pb = rgb_path.encode("utf-8")
+                if not pb or len(pb) > 4096 or 0 in pb:
+                    use_dsi2 = False
+                    break
+                manifest_entries.append((start, w, h, hash64, pb))
+
+        if use_dsi2:
+            dsi_key = ("DSI2", self.image_token, tuple(manifest_entries))
+            self.dir.mkdir(parents=True, exist_ok=True)
+            linked = self._link_cached_dsi(dsi_key)
+            if linked is not None:
+                return out, linked
+            fd, path = tempfile.mkstemp(prefix="strata-ds-pics-", suffix=".dsi", dir=str(self.dir))
+            nbytes = 8
+            try:
+                with os.fdopen(fd, "wb", buffering=65536) as f:
+                    f.write(b"DSI2" + struct.pack("<i", len(manifest_entries)))
+                    for start, w, h, hash64, pb in manifest_entries:
+                        f.write(struct.pack("<qiiQI", start, w, h, hash64, len(pb)))
+                        f.write(pb)
+                        nbytes += 28 + len(pb)
+            except Exception:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                raise
+            self._store_cached_dsi(dsi_key, path, nbytes)
+            return out, path
+
         dsi_key = None
         if keys is not None and len(keys) == len(entries):
-            dsi_key = (self.image_token, tuple((start, w, h, k) for (start, w, h, _), k in zip(entries, keys)))
+            dsi_key = ("DSI1", self.image_token, tuple((start, w, h, k) for (start, w, h, _), k in zip(entries, keys)))
             self.dir.mkdir(parents=True, exist_ok=True)
             linked = self._link_cached_dsi(dsi_key)
             if linked is not None:
