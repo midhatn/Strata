@@ -285,6 +285,9 @@ public:
                          std::vector<std::vector<float>>& conf, std::string& err);
     bool pipe_spec_submit(int slot, const int* seqs, const int* const* toks, const int* lens, int n,
                           const VerifySpec* specs, std::string& err);
+    bool pipe_spec_submit_pass0(int slot, const int* seqs, const int* const* toks, const int* lens, int n,
+                                const VerifySpec* specs, std::string& err);
+    bool pipe_spec_submit_pass1(int slot, std::string& err);
     bool pipe_spec_complete(int slot, int* accepted, int* next, std::string& err);
     /// Clear any cached drafter proposal distribution (e.g. before verifying prompt-lookup drafts at temperature > 0).
     void clear_draft_q();

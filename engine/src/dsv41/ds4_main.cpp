@@ -459,6 +459,7 @@ struct Pic {
     uint64_t hash = 0;
     size_t len = 0;   // the span (0: not known yet)
     std::vector<uint8_t> rgb;
+    std::string rgb_path;   // optional DSI2 manifest external raw RGB path (loaded lazily on SpanCache miss)
 };
 
 // GENI's file: int32 'DSI1', int32 count, then per picture int64 start, int32 width, int32 height and its
@@ -498,6 +499,34 @@ bool inject_fatal_now() {
 }
 }  // namespace
 
+bool load_pic_rgb(const Pic& p, std::vector<uint8_t>& buf, std::string& err) {
+    const size_t need = (size_t) p.width * (size_t) p.height * 3u;
+    if (!p.rgb.empty()) {
+        if (p.rgb.size() != need) {
+            err = "picture RGB buffer size mismatch";
+            return false;
+        }
+        return true;
+    }
+    if (p.rgb_path.empty()) {
+        err = "picture has no RGB payload or path";
+        return false;
+    }
+    std::FILE* f = std::fopen(p.rgb_path.c_str(), "rb");
+    if (f == nullptr) {
+        err = "cannot open picture RGB file " + p.rgb_path;
+        return false;
+    }
+    buf.resize(need);
+    const size_t got = std::fread(buf.data(), 1, need, f);
+    std::fclose(f);
+    if (got != need) {
+        err = "short read on picture RGB file " + p.rgb_path;
+        return false;
+    }
+    return true;
+}
+
 bool read_pics(const std::string& path, std::vector<Pic>& v, std::string& err) {
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) {
@@ -506,8 +535,10 @@ bool read_pics(const std::string& path, std::vector<Pic>& v, std::string& err) {
     }
     char magic[4] = {};
     int32_t n = 0;
-    bool ok = std::fread(magic, 1, 4, f) == 4 && std::memcmp(magic, "DSI1", 4) == 0 && std::fread(&n, 4, 1, f) == 1 &&
-              n >= 0 && n <= 4096;
+    const bool hdr_ok = std::fread(magic, 1, 4, f) == 4 && std::fread(&n, 4, 1, f) == 1 && n >= 0 && n <= 4096;
+    const bool is_dsi1 = hdr_ok && std::memcmp(magic, "DSI1", 4) == 0;
+    const bool is_dsi2 = hdr_ok && std::memcmp(magic, "DSI2", 4) == 0;
+    bool ok = is_dsi1 || is_dsi2;
     for (int i = 0; ok && i < n; ++i) {
         Pic p;
         int32_t wh[2] = {};
@@ -515,23 +546,53 @@ bool read_pics(const std::string& path, std::vector<Pic>& v, std::string& err) {
              (int64_t) wh[0] * wh[1] <= (64 << 20);
         if (!ok) break;
         p.width = wh[0], p.height = wh[1];
-        p.rgb.resize((size_t) p.width * p.height * 3);
-        ok = std::fread(p.rgb.data(), 1, p.rgb.size(), f) == p.rgb.size();
-        uint64_t h = 1469598103934665603ull;   // FNV-1a over the size and the pixels
-        for (int32_t x : wh)
-            for (int b = 0; b < 4; ++b) h = (h ^ (uint8_t) (x >> (8 * b))) * 1099511628211ull;
-        for (uint8_t b : p.rgb) h = (h ^ b) * 1099511628211ull;
-        p.hash = h;
+        if (is_dsi1) {
+            p.rgb.resize((size_t) p.width * p.height * 3);
+            ok = std::fread(p.rgb.data(), 1, p.rgb.size(), f) == p.rgb.size();
+            uint64_t h = 1469598103934665603ull;   // FNV-1a over the size and the pixels
+            for (int32_t x : wh)
+                for (int b = 0; b < 4; ++b) h = (h ^ (uint8_t) (x >> (8 * b))) * 1099511628211ull;
+            for (uint8_t b : p.rgb) h = (h ^ b) * 1099511628211ull;
+            p.hash = h;
+        } else {
+            uint64_t h = 0;
+            uint32_t plen = 0;
+            ok = std::fread(&h, 8, 1, f) == 1 && std::fread(&plen, 4, 1, f) == 1 && plen > 0 && plen <= 4096u;
+            if (!ok) break;
+            p.rgb_path.resize(plen);
+            ok = std::fread(&p.rgb_path[0], 1, plen, f) == plen && p.rgb_path.find('\0') == std::string::npos;
+            p.hash = h;
+        }
         v.push_back(std::move(p));
     }
     std::fclose(f);
-    if (!ok) err = path + ": not a pictures' file (DSI1)";
+    if (!ok) err = path + ": not a pictures' file (DSI1/DSI2)";
     return ok;
 }
 
-// the encoded spans, the latest few (a conversation sends its pictures with every turn)
+// Host-RAM LRU cache of encoded vision spans (STRATA_DS4_SPAN_CACHE=256, STRATA_DS4_SPAN_CACHE_MIB=4096 default).
+// Eliminates Vision Tower re-encode on multi-screenshot CUA sessions (0 extra VRAM).
 struct SpanCache {
     std::deque<std::pair<uint64_t, std::shared_ptr<const std::vector<uint16_t>>>> q;
+    size_t total_bytes = 0;
+    static size_t max_entries() {
+        static const size_t cap = [] {
+            const char* v = std::getenv("STRATA_DS4_SPAN_CACHE");
+            if (v == nullptr) v = std::getenv("DS4_SPAN_CACHE");
+            const int x = v != nullptr ? std::atoi(v) : 256;
+            return (size_t) std::max(1, x);
+        }();
+        return cap;
+    }
+    static size_t max_bytes() {
+        static const size_t cap = [] {
+            const char* v = std::getenv("STRATA_DS4_SPAN_CACHE_MIB");
+            if (v == nullptr) v = std::getenv("DS4_SPAN_CACHE_MIB");
+            const long long x = v != nullptr ? std::atoll(v) : 4096LL;
+            return x > 0 ? (size_t) x * 1048576u : 0u;
+        }();
+        return cap;
+    }
     std::shared_ptr<const std::vector<uint16_t>> get(strata::ds4::Model& m, const Pic& p, std::string& err) {
         for (size_t i = 0; i < q.size(); ++i)
             if (q[i].first == p.hash) {
@@ -540,10 +601,21 @@ struct SpanCache {
                 q.emplace_front(p.hash, r);
                 return r;
             }
+        std::vector<uint8_t> tmp;
+        if (!load_pic_rgb(p, tmp, err)) return nullptr;
+        const uint8_t* rgb_ptr = !p.rgb.empty() ? p.rgb.data() : tmp.data();
         auto rows = std::make_shared<std::vector<uint16_t>>();
-        if (!m.encode_image(p.rgb.data(), p.width, p.height, *rows, err)) return nullptr;
+        if (!m.encode_image(rgb_ptr, p.width, p.height, *rows, err)) return nullptr;
+        const size_t rb = rows->size() * sizeof(uint16_t);
         q.emplace_front(p.hash, rows);
-        if (q.size() > 8) q.pop_back();
+        total_bytes += rb;
+        const size_t e_cap = max_entries();
+        const size_t b_cap = max_bytes();
+        while (q.size() > 1 && (q.size() > e_cap || (b_cap > 0 && total_bytes > b_cap))) {
+            const size_t tail_b = q.back().second->size() * sizeof(uint16_t);
+            total_bytes = total_bytes >= tail_b ? (total_bytes - tail_b) : 0u;
+            q.pop_back();
+        }
         return rows;
     }
 };
@@ -1296,7 +1368,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 std::fprintf(stderr, "maya ds4 serve: %zu pictures, %d read (%.0f ms)\n", pics.size(), encoded,
                              now_ms() - te);
             }
-            for (Pic& q : pics) q.rgb = {};   // (only the start, hash and span stay)
+            for (Pic& q : pics) { q.rgb = {}; q.rgb_path.clear(); }   // (only the start, hash and span stay)
             m.vision_idle();   // (the tower's graphics memory back before the prompt and its experts need it)
         }
         if (!ok) {
@@ -1818,13 +1890,14 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::vector<char> tried;
         };
         std::deque<SpecPipeGroup> spipe_q;
+        std::deque<SpecPipeGroup> spipe_p0;
         bool spipe_slot_used[8] = {};
         const int spipe_min = [] {
             const char* v = std::getenv("DS4_PIPE_SPEC_MIN");
             if (v == nullptr) v = std::getenv("MAYA_DS4_PIPE_SPEC_MIN");
             return v != nullptr ? std::max(2, std::atoi(v)) : 2;
         }();
-        const auto spipe_put = [&](std::vector<Act*> grp) -> bool {
+        const auto spipe_put = [&](std::vector<Act*> grp, bool pass0 = false) -> bool {
             if (grp.empty()) return false;
             const int nsl = std::min(8, m.pipe_spec_slots());
             int sl = -1;
@@ -1909,14 +1982,35 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 vspecs[(size_t) i] = {&pg.drafts[(size_t) i], a.r.temperature, a.r.top_p, a.r.min_p,
                                       a.r.top_k, a.r.seed, a.counter, 0, 1.0f, 0.0f, 0.0f};
             }
-            if (!m.pipe_spec_submit(sl, sv.data(), tps.data(), lens.data(), nn, vspecs.data(), serr)) {
+            const bool sub_ok = pass0
+                ? m.pipe_spec_submit_pass0(sl, sv.data(), tps.data(), lens.data(), nn, vspecs.data(), serr)
+                : m.pipe_spec_submit(sl, sv.data(), tps.data(), lens.data(), nn, vspecs.data(), serr);
+            if (!sub_ok) {
                 std::fprintf(stderr, "ds4: %s\n", serr.c_str());
                 return false;
             }
             for (Act* a : pg.acts) a->inflight = true;
             spipe_slot_used[sl] = true;
-            spipe_q.push_back(std::move(pg));
+            if (pass0) spipe_p0.push_back(std::move(pg));
+            else spipe_q.push_back(std::move(pg));
             return true;
+        };
+        const auto spipe_flush_p0 = [&]() -> bool {
+            bool all_ok = true;
+            while (!spipe_p0.empty()) {
+                SpecPipeGroup pg = std::move(spipe_p0.front());
+                spipe_p0.pop_front();
+                std::string serr;
+                if (!m.pipe_spec_submit_pass1(pg.slot, serr)) {
+                    std::fprintf(stderr, "ds4: %s\n", serr.c_str());
+                    spipe_slot_used[pg.slot] = false;
+                    for (Act* a : pg.acts) { a->inflight = false; a->finish = "cancel"; a->done = true; }
+                    all_ok = false;
+                    continue;
+                }
+                spipe_q.push_back(std::move(pg));
+            }
+            return all_ok;
         };
         const auto spipe_take = [&]() {
             if (spipe_q.empty()) return;
@@ -1959,6 +2053,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     if (pipe_put(std::move(grp))) pipe_take();
                 }
             }
+            (void) spipe_flush_p0();
             while (!spipe_q.empty()) spipe_take();
         };
         // STRATA_DS4_READ_PIECES=1 (Project Maya #587, default off): the prompts being read take turns, a piece each (a chunk
@@ -1966,7 +2061,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // pieces - a long prompt no longer holds every answer, and a prompt whole in one piece goes ahead of the longer
         // reads.  A prompt read alone goes in one run until a line comes (Model::set_yield).  Off: each prompt is read
         // whole as it arrives, the others waiting.  STRATA_DS4_READ_PIECE=<chunks> a piece is that many chunks a
-        // stage (1); STRATA_DS4_READ_ROUNDS=<n> the answers write n tokens each between two pieces (1)
+        // stage (1); STRATA_DS4_READ_ROUNDS=<n> the answers write n tokens each between two pieces (1);
+        // DS4_READ_PIECE_TOK=<tokens> caps each interleaved prefill piece explicitly (Sarathi-style stall-free decode).
         const auto env_count = [](const char* name, int dflt) {
             const char* v = std::getenv(name);
             const int x = v != nullptr ? std::atoi(v) : 0;
@@ -1976,10 +2072,14 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         const double sched_age_ms = (double) env_count("DS4_SCHED_AGE_MS", 2000);
         const bool sched_ftf = env_count("DS4_FIRST_TOKEN_FIRST", 0) > 0;
         const int ftf_max_burst = env_count("DS4_FTF_MAX_BURST", 4);
-        const bool read_pieces = (env_count("STRATA_DS4_READ_PIECES", 0) > 0 || sched_srpt || sched_ftf) && m.prompt_chunk() > 0;
-        const size_t read_piece = m.prompt_chunk() > 0 ? (size_t) m.prompt_chunk() * (size_t) m.pipeline_stages() *
-                                                             (size_t) env_count("STRATA_DS4_READ_PIECE", 1)
-                                                       : (size_t) m.feed_unit();
+        const int read_piece_tok = std::max(env_count("DS4_READ_PIECE_TOK", 0), env_count("STRATA_DS4_READ_PIECE_TOK", 0));
+        const bool read_pieces = (env_count("STRATA_DS4_READ_PIECES", 0) > 0 || read_piece_tok > 0 || sched_srpt || sched_ftf) &&
+                                 m.prompt_chunk() > 0;
+        const size_t read_piece = read_piece_tok > 0
+                                      ? (size_t) read_piece_tok
+                                      : (m.prompt_chunk() > 0 ? (size_t) m.prompt_chunk() * (size_t) m.pipeline_stages() *
+                                                                    (size_t) env_count("STRATA_DS4_READ_PIECE", 1)
+                                                              : (size_t) m.feed_unit());
         const int read_rounds = env_count("STRATA_DS4_READ_ROUNDS", 1);
         // the reader's lines posted and taken: one waiting, a prompt read alone yields to it
         std::atomic<long long> lines_posted{0};
@@ -2085,14 +2185,32 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             if (v == nullptr) v = std::getenv("STRATA_DS4_PIPE_SPEC_OFF_AT");
             return v != nullptr ? std::max(0, std::atoi(v)) : 8;
         }();
-        const bool spec_yields_to_pipe = pipe_spec_off_at > 0 && (need.size() + in_air >= (size_t) pipe_spec_off_at);
+        static const int64_t pipe_spec_long_ctx = [] {
+            const char* v = std::getenv("DS4_PIPE_SPEC_LONG_CTX");
+            return v != nullptr ? std::max<int64_t>(0, std::atoll(v)) : 65536LL;
+        }();
+        static const int pipe_spec_long_off_at = [] {
+            const char* v = std::getenv("DS4_PIPE_SPEC_LONG_OFF_AT");
+            return v != nullptr ? std::max(0, std::atoi(v)) : 16;
+        }();
+        int eff_spec_off_at = pipe_spec_off_at;
+        if (eff_spec_off_at > 0 && pipe_spec_long_ctx > 0 && pipe_spec_long_off_at > eff_spec_off_at) {
+            int64_t max_pos = 0;
+            for (const Act* a : need) max_pos = std::max(max_pos, m.seq_pos(a->seq));
+            for (const SpecPipeGroup& pg : spipe_q)
+                for (const Act* a : pg.acts) max_pos = std::max(max_pos, m.seq_pos(a->seq));
+            for (const SpecPipeGroup& pg : spipe_p0)
+                for (const Act* a : pg.acts) max_pos = std::max(max_pos, m.seq_pos(a->seq));
+            if (max_pos >= pipe_spec_long_ctx) eff_spec_off_at = pipe_spec_long_off_at;
+        }
+        const bool spec_yields_to_pipe = eff_spec_off_at > 0 && (need.size() + in_air >= (size_t) eff_spec_off_at);
         bool all_pipe_ok = true;
         for (Act* a : need) {
             const bool want_s = !spec_yields_to_pipe && (a->r.spec < 0 ? spec : a->r.spec != 0) && m.draft_block() > 0;
             const bool has_pen = a->r.pen_n != 0 && (a->r.pen_repeat != 1.0f || a->r.pen_freq != 0.0f || a->r.pen_present != 0.0f);
             if (want_s || has_pen) { all_pipe_ok = false; break; }
         }
-        if (m.pipe_ready() && spipe_q.empty() && ((!pipe_q.empty() || !pipe_p0.empty() || !pipe_wait.empty()) || (all_pipe_ok && need.size() + in_air >= (size_t) pipe_min))) {
+        if (m.pipe_ready() && spipe_q.empty() && spipe_p0.empty() && ((!pipe_q.empty() || !pipe_p0.empty() || !pipe_wait.empty()) || (all_pipe_ok && need.size() + in_air >= (size_t) pipe_min))) {
             if (m.pipe_tick_due()) {
                 pipe_drain();
                 m.pipe_tick();
@@ -2143,6 +2261,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         if (!pipe_q.empty() || !pipe_p0.empty() || !pipe_wait.empty()) pipe_drain();
         size_t sin_air = 0;
         for (const SpecPipeGroup& pg : spipe_q) sin_air += pg.acts.size();
+        for (const SpecPipeGroup& pg : spipe_p0) sin_air += pg.acts.size();
         const int spipe_nsl = m.pipe_spec_ready() ? std::min(8, m.pipe_spec_slots()) : 0;
         const size_t spipe_max_grp = (size_t) std::min(8, std::max(1, m.verify_max() / std::max(1, 1 + m.draft_block())));
         bool spipe_ok = spipe_nsl >= 2 && (need.size() + sin_air >= (size_t) spipe_min) &&
@@ -2157,45 +2276,34 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 pipe_drain();
                 m.pipe_tick();
             }
-            const size_t free_slots = (size_t) std::max(0, spipe_nsl - (int) spipe_q.size());
-            if (!spipe_q.empty() && need.size() > free_slots * spipe_max_grp) pipe_drain();
-            if (spipe_q.empty()) {
-                const size_t k = std::min<size_t>((size_t) spipe_nsl, need.size());
-                size_t off = 0;
-                bool ok_all = true;
-                for (size_t gi = 0; gi < k && off < need.size() && ok_all; ++gi) {
-                    const size_t rem = need.size() - off;
-                    const size_t sz = std::min(spipe_max_grp, (rem + (k - gi) - 1) / (k - gi));
-                    std::vector<Act*> g(need.begin() + (ptrdiff_t) off, need.begin() + (ptrdiff_t) (off + sz));
-                    if (!spipe_put(std::move(g))) { ok_all = false; break; }
-                    off += sz;
-                }
-                if (ok_all && off == need.size() && !spipe_q.empty()) { spipe_take(); return; }
-                // Fallback: drain anything submitted and process remaining need[off..] cleanly below (no dropped/dup tokens).
-                pipe_drain();
-                need.erase(need.begin(), need.begin() + (ptrdiff_t) off);
-            } else {
-                size_t off = 0;
-                bool ok_all = true;
-                if (!need.empty()) {
-                    const size_t free_n = (size_t) std::max(0, spipe_nsl - (int) spipe_q.size());
-                    for (size_t gi = 0; gi < free_n && off < need.size() && ok_all; ++gi) {
-                        const size_t rem = need.size() - off;
-                        const size_t sz = std::min(spipe_max_grp, (rem + (free_n - gi) - 1) / (free_n - gi));
-                        std::vector<Act*> g(need.begin() + (ptrdiff_t) off, need.begin() + (ptrdiff_t) (off + sz));
-                        if (!spipe_put(std::move(g))) { ok_all = false; break; }
-                        off += sz;
+            const size_t in_use = spipe_q.size() + spipe_p0.size();
+            const size_t free_slots = (size_t) std::max(0, spipe_nsl - (int) in_use);
+            if (in_use > 0 && need.size() > free_slots * spipe_max_grp) pipe_drain();
+            const size_t free_n = (size_t) std::max(0, spipe_nsl - (int) (spipe_q.size() + spipe_p0.size()));
+            const size_t k = std::min<size_t>(free_n, need.size());
+            size_t off = 0;
+            bool ok_all = true;
+            for (size_t gi = 0; gi < k && off < need.size() && ok_all; ++gi) {
+                const size_t rem = need.size() - off;
+                const size_t sz = std::min(spipe_max_grp, (rem + (k - gi) - 1) / (k - gi));
+                std::vector<Act*> g(need.begin() + (ptrdiff_t) off, need.begin() + (ptrdiff_t) (off + sz));
+                if (!spipe_put(std::move(g), pipe_wf)) { ok_all = false; break; }
+                off += sz;
+            }
+            if (ok_all && off == need.size()) {
+                if (spipe_q.empty() && !spipe_p0.empty()) {
+                    if (!spipe_flush_p0()) {
+                        pipe_drain();
+                        return;
                     }
                 }
-                if (ok_all && off == need.size()) {
-                    if (!spipe_q.empty()) spipe_take();
-                    return;
-                }
-                pipe_drain();
-                need.erase(need.begin(), need.begin() + (ptrdiff_t) off);
+                if (!spipe_q.empty()) { spipe_take(); return; }
             }
+            // Fallback: drain anything submitted and process remaining need[off..] cleanly below (no dropped/dup tokens).
+            pipe_drain();
+            need.erase(need.begin(), need.begin() + (ptrdiff_t) off);
         }
-        if (!spipe_q.empty()) pipe_drain();
+        if (!spipe_q.empty() || !spipe_p0.empty()) pipe_drain();
         if (need.size() == 1) {   // alone (or the last of several still running): its rounds, as with one conversation
             Act& a = *need[0];
             bind(a.seq);
@@ -3746,9 +3854,15 @@ int main(int argc, char** argv) {
         }
         std::vector<strata::ds4::Image> imgs;
         for (const Pic& q : pics) {
+            std::vector<uint8_t> tmp;
+            if (!load_pic_rgb(q, tmp, err)) {
+                std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
+                return 1;
+            }
+            const uint8_t* rgb_ptr = !q.rgb.empty() ? q.rgb.data() : tmp.data();
             auto rows = std::make_shared<std::vector<uint16_t>>();
             const double te = now_ms();
-            if (!m.encode_image(q.rgb.data(), q.width, q.height, *rows, err)) {
+            if (!m.encode_image(rgb_ptr, q.width, q.height, *rows, err)) {
                 std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
                 return 1;
             }
