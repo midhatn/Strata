@@ -1,7 +1,7 @@
 // Strata cleanroom CPU low-bit expert dispatcher for strata-dsv41 (zero ggml-cpu dependency).
 // Delegates GGUF block types to ds4_gg_cpu.cpp (strata::quant + ds4_q10_cpu), with bit-exact
-// runtime-verified AVX-512 VNNI + BMI2 multi-token acceleration (ds4_iq_vnni.hpp) for
-// IQ1_S, IQ1_M, IQ2_XXS, and IQ2_S on Cascade Lake+ CPUs.
+// runtime-verified AVX-512 VNNI multi-token acceleration (ds4_iq_vnni.hpp) for
+// IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, and IQ2_S on Cascade Lake+ CPUs.
 #include "ds4_gguf_cpu.hpp"
 
 #define GGML_COMMON_DECL_CPP
@@ -22,6 +22,7 @@ namespace strata::ds4::gguf {
 namespace {
 
 constexpr int kTypeIQ2_XXS = 16;
+constexpr int kTypeIQ2_XS  = 17;
 constexpr int kTypeIQ1_S   = 19;
 constexpr int kTypeIQ2_S   = 22;
 constexpr int kTypeIQ1_M   = 29;
@@ -58,6 +59,7 @@ std::vector<uint8_t> make_check_weights(int type, int rows, int nb, uint32_t see
         case kTypeIQ1_S:   bsz = sizeof(block_iq1_s); break;
         case kTypeIQ1_M:   bsz = sizeof(block_iq1_m); break;
         case kTypeIQ2_XXS: bsz = sizeof(block_iq2_xxs); break;
+        case kTypeIQ2_XS:  bsz = sizeof(block_iq2_xs); break;
         case kTypeIQ2_S:   bsz = sizeof(block_iq2_s); break;
         default: return {};
     }
@@ -113,7 +115,7 @@ bool verify_exact(int type, int rows, int n, Fn&& cand_fn) {
 const FastIqCfg& fast_iq1s_cfg() {
     static const FastIqCfg cfg = [] {
         FastIqCfg c{};
-        if (env_off("DS4_FAST_IQ1S") || iq1_no_pdep() || !iq_vnni::vnni_cpu_ok()) return c;
+        if (env_off("DS4_FAST_IQ1S") || !iq_vnni::vnni_cpu_ok()) return c;
         // Prefer fma_mode=1/3 (matches strata::quant bit-for-bit on x86-64 AVX2+FMA), fallback to 0/2.
         static const int kOrder[4] = {1, 3, 0, 2};
         for (int fm : kOrder) {
@@ -122,7 +124,7 @@ const FastIqCfg& fast_iq1s_cfg() {
                 })) {
                 c.ok = true;
                 c.fma = fm;
-                if (iq_verbose()) std::fprintf(stderr, "ds4: CPU IQ1_S: AVX-512 VNNI+BMI2 active (fma=%d, bit-exact)\n", fm);
+                if (iq_verbose()) std::fprintf(stderr, "ds4: CPU IQ1_S: Cascade Lake AVX-512 VNNI active (fma=%d, bit-exact)\n", fm);
                 return c;
             }
         }
@@ -180,6 +182,25 @@ const FastIqCfg& fast_iq2s_cfg() {
     return cfg;
 }
 
+const FastIqCfg& fast_iq2xs_cfg() {
+    static const FastIqCfg cfg = [] {
+        FastIqCfg c{};
+        if (env_off("DS4_FAST_IQ2XS") || !iq_vnni::vnni_cpu_ok()) return c;
+        for (int fm = 1; fm >= 0; --fm) {
+            if (verify_exact(kTypeIQ2_XS, 64, 1024, [fm](const uint8_t* w, size_t rb, int n, const void* const* a, int nt, float* const* o, int r0, int r1) {
+                    iq_vnni::iq2xs_down(w, rb, n, a, nt, o, r0, r1, fm != 0);
+                })) {
+                c.ok = true;
+                c.fma = fm;
+                if (iq_verbose()) std::fprintf(stderr, "ds4: CPU IQ2_XS: Cascade Lake AVX-512 VNNI active (fma=%d, bit-exact)\n", fm);
+                return c;
+            }
+        }
+        return c;
+    }();
+    return cfg;
+}
+
 #endif  // STRATA_DS4_IQ_VNNI_BUILT
 
 }  // namespace
@@ -221,6 +242,10 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
             iq_vnni::iq2xxs_gate_up(gate, up, f.gu_row, f.n_embd, act, nt, ff, r0, r1, limit);
             return;
         }
+        if (f.tg == kTypeIQ2_XS && f.gu_row == (size_t) (f.n_embd / QK_K) * sizeof(block_iq2_xs) && fast_iq2xs_cfg().ok) {
+            iq_vnni::iq2xs_gate_up(gate, up, f.gu_row, f.n_embd, act, nt, ff, r0, r1, limit, fast_iq2xs_cfg().fma != 0);
+            return;
+        }
         if (f.tg == kTypeIQ2_S && f.gu_row == (size_t) (f.n_embd / QK_K) * sizeof(block_iq2_s) && fast_iq2s_cfg().ok) {
             iq_vnni::iq2s_gate_up(gate, up, f.gu_row, f.n_embd, act, nt, ff, r0, r1, limit);
             return;
@@ -245,6 +270,10 @@ void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int
             iq_vnni::iq2xxs_down(down, f.d_row, f.n_ff, hq, nt, out, r0, r1);
             return;
         }
+        if (f.td == kTypeIQ2_XS && f.d_row == (size_t) (f.n_ff / QK_K) * sizeof(block_iq2_xs) && fast_iq2xs_cfg().ok) {
+            iq_vnni::iq2xs_down(down, f.d_row, f.n_ff, hq, nt, out, r0, r1, fast_iq2xs_cfg().fma != 0);
+            return;
+        }
         if (f.td == kTypeIQ2_S && f.d_row == (size_t) (f.n_ff / QK_K) * sizeof(block_iq2_s) && fast_iq2s_cfg().ok) {
             iq_vnni::iq2s_down(down, f.d_row, f.n_ff, hq, nt, out, r0, r1);
             return;
@@ -254,12 +283,33 @@ void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int
     gg_cpu_down(f, down, hq, nt, out, r0, r1);
 }
 
+void iq_cpu_reduce_weighted(float* dst, const float* const* ys, const float* ws, int n, int dim) {
+    if (dim <= 0) return;
+    if (n <= 0) {
+        std::memset(dst, 0, (size_t) dim * sizeof(float));
+        return;
+    }
+#if STRATA_DS4_IQ_VNNI_BUILT
+    if (iq_vnni::avx512f_cpu_ok()) {
+        iq_vnni::reduce_weighted_avx512(dst, ys, ws, n, dim);
+        return;
+    }
+#endif
+    for (int e = 0; e < dim; ++e) dst[e] = ws[0] * ys[0][e];
+    for (int k = 1; k < n; ++k) {
+        const float wk = ws[k];
+        const float* yk = ys[k];
+        for (int e = 0; e < dim; ++e) dst[e] += wk * yk[e];
+    }
+}
+
 bool iq_cpu_own_rows(int type) {
 #if STRATA_DS4_IQ_VNNI_BUILT
     switch (type) {
         case kTypeIQ1_S:   return fast_iq1s_cfg().ok;
         case kTypeIQ1_M:   return fast_iq1m_cfg().ok;
         case kTypeIQ2_XXS: return fast_iq2xxs_cfg().ok;
+        case kTypeIQ2_XS:  return fast_iq2xs_cfg().ok;
         case kTypeIQ2_S:   return fast_iq2s_cfg().ok;
         default: return false;
     }
