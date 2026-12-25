@@ -17,7 +17,7 @@
 #include <type_traits>
 #include <vector>
 
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && !defined(STRATA_DS4_SYNC_S17_HOST_ONLY)
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 #if defined(__linux__)
@@ -179,7 +179,7 @@ struct ChunkXferDesc {
     int T = 0;
 };
 
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && !defined(STRATA_DS4_SYNC_S17_HOST_ONLY)
 
 // ---- Dynamic CUDA Driver API loader for Stream Memory Operations (zero -lcuda link dependency) ----
 struct MemOpsApi {
@@ -487,9 +487,49 @@ inline bool warmup_cublas_for_memops(cublasHandle_t blas, cudaStream_t s) noexce
     return s1 == CUBLAS_STATUS_SUCCESS && s2 == CUBLAS_STATUS_SUCCESS;
 }
 
-#endif   // !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+#endif   // !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && !defined(STRATA_DS4_SYNC_S17_HOST_ONLY)
 
-// ---- P2: Unified Single-Graph Cache for Colocated DSpark + lm_head + Markov + Confidence + D2H ----
+// ---- P2: Unified Single-Graph Eligibility & Cache for Colocated DSpark + lm_head + Markov + Confidence + D2H ----
+// Mirrors run_mtp_multi_graph_() invariants strictly (including min_seq_pos >= g.win so attn_multi()'s
+// baked ar.win0/ar.nwin kernel parameters are constant across all graph replays!).
+struct FusedDsparkMultiGateInput {
+    bool colocated_head = false;
+    bool mk_split = false;
+    bool has_erows = false;
+    bool mtp_graph_on = false;
+    bool head_graph_on = false;
+    bool fused_graph_on = false;
+    bool any_failed = false;
+    bool has_dump_or_prof = false;
+    bool dp_async = false;
+    bool multi_attn = false;
+    bool has_head_bufs = false;
+    bool has_workers = false;
+    bool all_layers_ok = false;
+    bool all_devs_ready = false;
+    int n_mtp = 0;
+    int max_mtp_layers = 0;
+    int dnm = 0;
+    int n = 0;
+    int max_multi_seqs = 0;
+    int nr = 0;
+    int win_cap = 0;
+    int win_len = 0;
+    int64_t min_seq_pos = 0;
+};
+
+inline bool fused_dspark_multi_eligible(const FusedDsparkMultiGateInput& in) noexcept {
+    if (!in.colocated_head || !in.mk_split || !in.has_erows || !in.mtp_graph_on || !in.head_graph_on ||
+        !in.fused_graph_on || in.any_failed || in.has_dump_or_prof || !in.dp_async || !in.multi_attn ||
+        !in.has_head_bufs || !in.all_layers_ok || !in.all_devs_ready)
+        return false;
+    if (in.n_mtp <= 0 || in.n_mtp > in.max_mtp_layers) return false;
+    if (in.dnm != 1 && !(in.dnm == 2 && in.has_workers)) return false;
+    if (in.n < 1 || in.n > in.max_multi_seqs || in.n > 8) return false;
+    if (in.nr < 1 || in.nr > in.win_cap) return false;
+    if (in.win_len < 1 || in.min_seq_pos < (int64_t) in.win_len) return false;
+    return true;
+}
 struct FusedDsparkGraphKey {
     int mode = 0;         // 0 = single-seq draft_(), 1 = multi-seq draft_multi_()
     int n = 1;            // batch size (1 for mode 0, 1..8 for mode 1)

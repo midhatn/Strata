@@ -58,8 +58,12 @@ __global__ static void graph_work_k(float* out, const float* in, int n, float bi
 
 static void test_t1_capability(int& ndev, bool& memops_ok) {
     using namespace strata::ds4::sync_s17;
-    CK(cudaGetDeviceCount(&ndev));
-    CHECK(ndev >= 1, "need >= 1 visible CUDA device");
+    const cudaError_t ge = cudaGetDeviceCount(&ndev);
+    if (ge != cudaSuccess || ndev < 1) {
+        (void) cudaGetLastError();
+        std::printf("SKIP: no visible CUDA device (%s)\n", cudaGetErrorString(ge));
+        std::exit(77);
+    }
     CHECK(!device_supports_memops(-1), "negative dev ordinal must return false");
 
     const MemOpsApi& api = MemOpsApi::get();
@@ -397,7 +401,17 @@ static void test_t2c_vmm_tp_share_guard_and_poison(int ndev) {
     if (std::getenv("DS4_DSPARK_FUSED_GRAPH") == nullptr)
         CHECK(dspark_fused_graph_enabled(), "DS4_DSPARK_FUSED_GRAPH default must be 1");
 
-    // 2. Verify peer_kv_vmm_safe() truth table (blocks PeerCE KV when kv_pool_on && kv_tp_share).
+    // 2. Verify peer_kv_vmm_safe() truth table & fused_dspark_multi_eligible() pos >= win_len guard.
+    {
+        FusedDsparkMultiGateInput fm{};
+        fm.colocated_head = fm.mk_split = fm.has_erows = fm.mtp_graph_on = fm.head_graph_on = fm.fused_graph_on = true;
+        fm.dp_async = fm.multi_attn = fm.has_head_bufs = fm.has_workers = fm.all_layers_ok = fm.all_devs_ready = true;
+        fm.n_mtp = 3; fm.max_mtp_layers = 4; fm.dnm = 2; fm.n = 4; fm.max_multi_seqs = 8;
+        fm.nr = 20; fm.win_cap = 64; fm.win_len = 128; fm.min_seq_pos = 64;
+        CHECK(!fused_dspark_multi_eligible(fm), "pos < win_len must be rejected");
+        fm.min_seq_pos = 128;
+        CHECK(fused_dspark_multi_eligible(fm), "pos >= win_len must pass");
+    }
     CHECK(peer_kv_vmm_safe(false, false), "peer_kv_vmm_safe(false, false) must be true");
     CHECK(peer_kv_vmm_safe(false, true),  "peer_kv_vmm_safe(false, true) must be true");
     CHECK(peer_kv_vmm_safe(true,  false), "peer_kv_vmm_safe(true, false) must be true");

@@ -20976,30 +20976,57 @@ struct Model::Impl {
             Dev& hd_f = devs[(size_t) head_dev];
             const std::vector<int>& hg_f = groups[(size_t) hd_f.grp].mem;
             const bool coloc_m = dspark_colocated_with_head();
-            if (coloc_m && mk_split && h_mk_erows != nullptr && mtp_graph_m_on &&
-                strata::ds4::host_s16::mtp_head_graph_enabled() &&
-                strata::ds4::sync_s17::dspark_fused_graph_enabled() &&
-                !mtp_graph_failed && !mtp_head_graph_failed && !dspark_fused_graph_failed &&
-                dump_d == nullptr && dump_l == nullptr && dump_s == nullptr && !prof_on && !prof_window &&
-                d_ints != nullptr && d_confv != nullptr &&
-                g.n_mtp > 0 && g.n_mtp <= strata::ds4::kMaxMtpGraphLayers &&
-                (dnm == 1 || (dnm == 2 && workers.size() == devs.size())) &&
-                n >= 1 && n <= strata::ds4::kMaxMultiMtpSeqs && n <= 8 && NR <= kWin) {
+            int64_t min_pos_m = (n > 0) ? sqs[(size_t) sv[0]].pos : 0;
+            for (int c = 1; c < n; ++c) min_pos_m = std::min(min_pos_m, sqs[(size_t) sv[c]].pos);
+            bool layers_ok_m = coloc_m && g.n_mtp > 0 && (int) hg_f.size() == dnm;
+            for (int i = 0; i < g.n_mtp && layers_ok_m; ++i) {
+                const Layer& l0 = L[(size_t) (g.nl + i)];
+                if (!host_free_mtp(l0) || dp.seq[g.nl + i] != 0 || l0.eg >= 0 || l0.nm != dnm) {
+                    layers_ok_m = false;
+                    break;
+                }
+                for (int m = 0; m < dnm; ++m) {
+                    if (member(l0, m).dev != hg_f[(size_t) m]) layers_ok_m = false;
+                }
+            }
+            bool devs_ok_m = layers_ok_m;
+            for (int m = 0; m < dnm && devs_ok_m; ++m) {
+                const Dev& dm = devs[(size_t) hg_f[(size_t) m]];
+                const ArGroup& ag = groups[(size_t) L[(size_t) g.nl].grp].ar;
+                if (dm.mext == nullptr || dm.mtp_meta_d == nullptr || dm.mtp_meta_h == nullptr ||
+                    dm.mtp_multi_pos_d == nullptr || dm.mtp_multi_pos_h == nullptr ||
+                    dm.mk_seq_d == nullptr || dm.mk_seq_h == nullptr)
+                    devs_ok_m = false;
+                if (dnm == 2 && (ag.p2p_mode <= 0 || ag.p2p_flags[0] == nullptr || ag.p2p_flags[1] == nullptr ||
+                                 ag.p2p_data[0] == nullptr || ag.p2p_data[1] == nullptr))
+                    devs_ok_m = false;
+            }
+            strata::ds4::sync_s17::FusedDsparkMultiGateInput fm_in{};
+            fm_in.colocated_head = coloc_m;
+            fm_in.mk_split = mk_split;
+            fm_in.has_erows = (h_mk_erows != nullptr);
+            fm_in.mtp_graph_on = mtp_graph_m_on;
+            fm_in.head_graph_on = strata::ds4::host_s16::mtp_head_graph_enabled();
+            fm_in.fused_graph_on = strata::ds4::sync_s17::dspark_fused_graph_enabled();
+            fm_in.any_failed = mtp_graph_failed || mtp_head_graph_failed || dspark_fused_graph_failed;
+            fm_in.has_dump_or_prof = (dump_d != nullptr || dump_l != nullptr || dump_s != nullptr || prof_on || prof_window);
+            fm_in.dp_async = dp.async;
+            fm_in.multi_attn = multi_attn;
+            fm_in.has_head_bufs = (d_ints != nullptr && d_confv != nullptr);
+            fm_in.has_workers = (workers.size() == devs.size());
+            fm_in.all_layers_ok = layers_ok_m;
+            fm_in.all_devs_ready = devs_ok_m;
+            fm_in.n_mtp = g.n_mtp;
+            fm_in.max_mtp_layers = strata::ds4::kMaxMtpGraphLayers;
+            fm_in.dnm = dnm;
+            fm_in.n = n;
+            fm_in.max_multi_seqs = strata::ds4::kMaxMultiMtpSeqs;
+            fm_in.nr = NR;
+            fm_in.win_cap = kWin;
+            fm_in.win_len = g.win;
+            fm_in.min_seq_pos = min_pos_m;
+            if (strata::ds4::sync_s17::fused_dspark_multi_eligible(fm_in)) {
                 bool elig_m = true;
-                for (int i = 0; i < g.n_mtp && elig_m; ++i) {
-                    const Layer& l0 = L[(size_t) (g.nl + i)];
-                    if (!host_free_mtp(l0) || dp.seq[g.nl + i] != 0) elig_m = false;
-                }
-                for (int m = 0; m < dnm && elig_m; ++m) {
-                    const Dev& dm = devs[(size_t) hg_f[(size_t) m]];
-                    const ArGroup& ag = groups[(size_t) L[(size_t) g.nl].grp].ar;
-                    if (dm.mtp_meta_d == nullptr || dm.mtp_meta_h == nullptr ||
-                        dm.mtp_multi_pos_d == nullptr || dm.mtp_multi_pos_h == nullptr ||
-                        dm.mk_seq_d == nullptr || dm.mk_seq_h == nullptr)
-                        elig_m = false;
-                    if (dnm == 2 && (ag.p2p_mode <= 0 || ag.p2p_flags[0] == nullptr || ag.p2p_flags[1] == nullptr))
-                        elig_m = false;
-                }
                 if (elig_m) {
                     bool use_win_ind = strata::ds4::host_s16::mtp_win_ind_enabled() && g.hd == 512 &&
                                        g.n_mtp <= strata::ds4::kMaxMtpGraphLayers;
@@ -21909,7 +21936,7 @@ struct Model::Impl {
 #endif
             const CachedMat* eg_w16_p = eg_w16.n_slices > 0 ? &eg_w16 : nullptr;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-            if (mi == 0 && c.nv6_pending_seq != 0u && c.nv6_ack != nullptr) {
+            if (c.nv6_pending_seq != 0u && c.nv6_ack != nullptr) {
                 if (tbo != nullptr && tbo->host_wait_only) {
                     if (!s17_host_wait(c.nv6_ack, c.nv6_pending_seq, err)) return false;
                 } else if (!strata::ds4::sync_s17::stream_wait_ge_u32(s, c.nv6_ack, c.nv6_pending_seq)) {
@@ -22247,6 +22274,17 @@ struct Model::Impl {
                     }
 #endif
                     const CachedMat* iq_w16_p = iq_w16.n_slices > 0 ? &iq_w16 : nullptr;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                    if (c.nv6_pending_seq != 0u && c.nv6_ack != nullptr) {
+                        if (tbo != nullptr && tbo->host_wait_only) {
+                            if (!s17_host_wait(c.nv6_ack, c.nv6_pending_seq, err)) return false;
+                        } else if (!strata::ds4::sync_s17::stream_wait_ge_u32(s, c.nv6_ack, c.nv6_pending_seq)) {
+                            err = "s17 indexer topk/cand nv6_ack wait failed";
+                            return false;
+                        }
+                        c.nv6_pending_seq = 0u;
+                    }
+#endif
                     for (int a0 = 0; a0 < T; a0 += ix_slab) {
                         const int na = std::min(ix_slab, T - a0);
                         const int64_t pa = p0 + a0;
@@ -22515,7 +22553,7 @@ struct Model::Impl {
         }
         if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-        if (mi == 0 && c.nv6_pending_seq != 0u && c.nv6_ack != nullptr) {
+        if (c.nv6_pending_seq != 0u && c.nv6_ack != nullptr) {
             if (tbo != nullptr && tbo->host_wait_only) {
                 if (!s17_host_wait(c.nv6_ack, c.nv6_pending_seq, err)) return false;
             } else if (!strata::ds4::sync_s17::stream_wait_ge_u32(s, c.nv6_ack, c.nv6_pending_seq)) {
