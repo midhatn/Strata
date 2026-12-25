@@ -6554,13 +6554,14 @@ __device__ __forceinline__ uint32_t ld_cs_u32(const uint32_t* p) {
 #endif
 }
 
-// Decode 1 full 32-weight Q5_K sub-block ib -> 4x uint4 (32 FP16) using 5x LDS.U.128 + exact 0x5000 (32.0 + q) trick.
+// Decode 1 full 32-weight Q5_K sub-block ib -> 4x uint4 (32 FP16) using 5x LDS.U.128 + exact 0x6400 (1024.0 + q) zero-shift PRMT trick.
 __device__ __forceinline__ void deq32_q5k_to_h2(const uint4* __restrict__ st, int ib, __half* __restrict__ dst) {
     float d_sc_f, m_val_f;
     q5k_hdr_u4(st[0], ib, d_sc_f, m_val_f);
     const __half2 d_sc = __float2half2_rn(d_sc_f);
     const __half2 neg_m = __float2half2_rn(-m_val_f);
-    const __half2 c32 = __float2half2_rn(32.0f);
+    const uint32_t c64 = 0x64006400u;
+    const __half2 h64 = *reinterpret_cast<const __half2*>(&c64);
     const uint4 qh0 = st[1], qh1 = st[2];
     const int qs_idx = 3 + 2 * (ib >> 1);
     const uint4 qs0 = st[qs_idx], qs1 = st[qs_idx + 1];
@@ -6572,14 +6573,14 @@ __device__ __forceinline__ void deq32_q5k_to_h2(const uint4* __restrict__ st, in
     auto emit2 = [&](uint32_t qw0, uint32_t hw0, uint32_t qw1, uint32_t hw1, int g) {
         const uint32_t q4_0 = ((qw0 >> sh) & 0x0f0f0f0fu) | (((hw0 >> ib) & 0x01010101u) << 4);
         const uint32_t q4_1 = ((qw1 >> sh) & 0x0f0f0f0fu) | (((hw1 >> ib) & 0x01010101u) << 4);
-        const uint32_t u0 = (__byte_perm(q4_0, 0, 0x4140) << 5) | 0x50005000u;
-        const uint32_t u1 = (__byte_perm(q4_0, 0, 0x4342) << 5) | 0x50005000u;
-        const uint32_t u2 = (__byte_perm(q4_1, 0, 0x4140) << 5) | 0x50005000u;
-        const uint32_t u3 = (__byte_perm(q4_1, 0, 0x4342) << 5) | 0x50005000u;
-        const __half2 h0 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u0), c32), d_sc, neg_m);
-        const __half2 h1 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u1), c32), d_sc, neg_m);
-        const __half2 h2 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u2), c32), d_sc, neg_m);
-        const __half2 h3 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u3), c32), d_sc, neg_m);
+        const uint32_t u0 = __byte_perm(q4_0, c64, 0x5150u);
+        const uint32_t u1 = __byte_perm(q4_0, c64, 0x5352u);
+        const uint32_t u2 = __byte_perm(q4_1, c64, 0x5150u);
+        const uint32_t u3 = __byte_perm(q4_1, c64, 0x5352u);
+        const __half2 h0 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u0), h64), d_sc, neg_m);
+        const __half2 h1 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u1), h64), d_sc, neg_m);
+        const __half2 h2 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u2), h64), d_sc, neg_m);
+        const __half2 h3 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u3), h64), d_sc, neg_m);
         *reinterpret_cast<uint4*>(dst + g * 8) = make_uint4(
             *reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
             *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
@@ -7496,7 +7497,7 @@ __device__ __forceinline__ void q5k_hdr_sc_min(const uint4& hdr, int sb, int& s,
 }
 
 template <int Warps, int TG>
-__global__ void __launch_bounds__(Warps * 32, 16 / Warps)
+__global__ void __launch_bounds__(Warps * 32, (Warps == 4 && TG == 1) ? 5 : ((Warps == 2 && TG == 1) ? 11 : (16 / Warps)))
 q5k_mma884_kernel(const uint8_t* __restrict__ w, size_t ld, const __half* __restrict__ x,
                   float* __restrict__ y, size_t ycs, const float* __restrict__ bias, float alpha,
                   int M, int N, int K) {
@@ -7514,7 +7515,8 @@ q5k_mma884_kernel(const uint8_t* __restrict__ w, size_t ld, const __half* __rest
     const int sb_off = qp >> 1;
     const int half16 = (qp & 1) * 16;
     const int qsh = sb_off * 4;
-    const __half2 c32 = __float2half2_rn(32.0f);
+    const uint32_t c64 = 0x64006400u;
+    const __half2 h64 = *reinterpret_cast<const __half2*>(&c64);
 
     Acc8 acc[TG];
 #pragma unroll
@@ -7549,10 +7551,10 @@ q5k_mma884_kernel(const uint8_t* __restrict__ w, size_t ld, const __half* __rest
 #pragma unroll
             for (int g = 0; g < 4; ++g) {
                 const uint32_t q4 = ((qw[g] >> qsh) & 0x0f0f0f0fu) | (((hw[g] >> sb) & 0x01010101u) << 4);
-                const uint32_t u0 = (__byte_perm(q4, 0, 0x4140) << 5) | 0x50005000u;
-                const uint32_t u1 = (__byte_perm(q4, 0, 0x4342) << 5) | 0x50005000u;
-                const __half2 p0 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u0), c32), hsf, hmf);
-                const __half2 p1 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u1), c32), hsf, hmf);
+                const uint32_t u0 = __byte_perm(q4, c64, 0x5150u);
+                const uint32_t u1 = __byte_perm(q4, c64, 0x5352u);
+                const __half2 p0 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u0), h64), hsf, hmf);
+                const __half2 p1 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u1), h64), hsf, hmf);
                 wreg[2 * g + 0] = *reinterpret_cast<const uint32_t*>(&p0);
                 wreg[2 * g + 1] = *reinterpret_cast<const uint32_t*>(&p1);
             }
@@ -7661,7 +7663,8 @@ q5k_mma884_multi_kernel(const q5k_wmma::MultiQ5kWmmaArgs A) {
     const int sb_off = qp >> 1;
     const int half16 = (qp & 1) * 16;
     const int qsh = sb_off * 4;
-    const __half2 c32 = __float2half2_rn(32.0f);
+    const uint32_t c64 = 0x64006400u;
+    const __half2 h64 = *reinterpret_cast<const __half2*>(&c64);
 
     Acc8 acc[TG];
 #pragma unroll
@@ -7695,10 +7698,10 @@ q5k_mma884_multi_kernel(const q5k_wmma::MultiQ5kWmmaArgs A) {
 #pragma unroll
             for (int g = 0; g < 4; ++g) {
                 const uint32_t q4 = ((qw[g] >> qsh) & 0x0f0f0f0fu) | (((hw[g] >> sb) & 0x01010101u) << 4);
-                const uint32_t u0 = (__byte_perm(q4, 0, 0x4140) << 5) | 0x50005000u;
-                const uint32_t u1 = (__byte_perm(q4, 0, 0x4342) << 5) | 0x50005000u;
-                const __half2 p0 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u0), c32), hsf, hmf);
-                const __half2 p1 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u1), c32), hsf, hmf);
+                const uint32_t u0 = __byte_perm(q4, c64, 0x5150u);
+                const uint32_t u1 = __byte_perm(q4, c64, 0x5352u);
+                const __half2 p0 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u0), h64), hsf, hmf);
+                const __half2 p1 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u1), h64), hsf, hmf);
                 wreg[2 * g + 0] = *reinterpret_cast<const uint32_t*>(&p0);
                 wreg[2 * g + 1] = *reinterpret_cast<const uint32_t*>(&p1);
             }
@@ -7775,7 +7778,8 @@ q5k_mma884_swiglu_kernel(const uint8_t* __restrict__ w1, size_t ld1,
     const int nblk = K >> 8;
     const uint8_t* wr1 = w1 + (size_t) own_row * ld1;
     const uint8_t* wr3 = w3 + (size_t) own_row * ld3;
-    const __half2 c32 = __float2half2_rn(32.0f);
+    const uint32_t c64 = 0x64006400u;
+    const __half2 h64 = *reinterpret_cast<const __half2*>(&c64);
 
     const int sb_off = qp >> 1, half16 = (qp & 1) * 16, qsh = sb_off * 4;
 
@@ -7810,10 +7814,10 @@ q5k_mma884_swiglu_kernel(const uint8_t* __restrict__ w1, size_t ld1,
 #pragma unroll
                     for (int g = 0; g < 4; ++g) {
                         const uint32_t q4 = ((qw[g] >> qsh) & 0x0f0f0f0fu) | (((hw[g] >> sb) & 0x01010101u) << 4);
-                        const uint32_t u0 = (__byte_perm(q4, 0, 0x4140) << 5) | 0x50005000u;
-                        const uint32_t u1 = (__byte_perm(q4, 0, 0x4342) << 5) | 0x50005000u;
-                        const __half2 p0 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u0), c32), hsf, hmf);
-                        const __half2 p1 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u1), c32), hsf, hmf);
+                        const uint32_t u0 = __byte_perm(q4, c64, 0x5150u);
+                        const uint32_t u1 = __byte_perm(q4, c64, 0x5352u);
+                        const __half2 p0 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u0), h64), hsf, hmf);
+                        const __half2 p1 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u1), h64), hsf, hmf);
                         wreg[2 * g + 0] = *reinterpret_cast<const uint32_t*>(&p0);
                         wreg[2 * g + 1] = *reinterpret_cast<const uint32_t*>(&p1);
                     }
@@ -7864,10 +7868,10 @@ q5k_mma884_swiglu_kernel(const uint8_t* __restrict__ w1, size_t ld1,
 #pragma unroll
                 for (int g = 0; g < 4; ++g) {
                     const uint32_t q4a = ((qw1[g] >> qsh) & 0x0f0f0f0fu) | (((hw1[g] >> sb) & 0x01010101u) << 4);
-                    const uint32_t u0a = (__byte_perm(q4a, 0, 0x4140) << 5) | 0x50005000u;
-                    const uint32_t u1a = (__byte_perm(q4a, 0, 0x4342) << 5) | 0x50005000u;
-                    const __half2 p0a = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u0a), c32), hsf1, hmf1);
-                    const __half2 p1a = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u1a), c32), hsf1, hmf1);
+                    const uint32_t u0a = __byte_perm(q4a, c64, 0x5150u);
+                    const uint32_t u1a = __byte_perm(q4a, c64, 0x5352u);
+                    const __half2 p0a = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u0a), h64), hsf1, hmf1);
+                    const __half2 p1a = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u1a), h64), hsf1, hmf1);
                     w1r[2 * g + 0] = *reinterpret_cast<const uint32_t*>(&p0a);
                     w1r[2 * g + 1] = *reinterpret_cast<const uint32_t*>(&p1a);
                 }
@@ -7893,10 +7897,10 @@ q5k_mma884_swiglu_kernel(const uint8_t* __restrict__ w1, size_t ld1,
 #pragma unroll
                 for (int g = 0; g < 4; ++g) {
                     const uint32_t q4b = ((qw3[g] >> qsh) & 0x0f0f0f0fu) | (((hw3[g] >> sb) & 0x01010101u) << 4);
-                    const uint32_t u0b = (__byte_perm(q4b, 0, 0x4140) << 5) | 0x50005000u;
-                    const uint32_t u1b = (__byte_perm(q4b, 0, 0x4342) << 5) | 0x50005000u;
-                    const __half2 p0b = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u0b), c32), hsf3, hmf3);
-                    const __half2 p1b = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u1b), c32), hsf3, hmf3);
+                    const uint32_t u0b = __byte_perm(q4b, c64, 0x5150u);
+                    const uint32_t u1b = __byte_perm(q4b, c64, 0x5352u);
+                    const __half2 p0b = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u0b), h64), hsf3, hmf3);
+                    const __half2 p1b = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u1b), h64), hsf3, hmf3);
                     w3r[2 * g + 0] = *reinterpret_cast<const uint32_t*>(&p0b);
                     w3r[2 * g + 1] = *reinterpret_cast<const uint32_t*>(&p1b);
                 }
