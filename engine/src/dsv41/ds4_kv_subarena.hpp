@@ -2,6 +2,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -277,6 +278,50 @@ inline size_t compute_vmm_pool_chunks(size_t base_chunks, size_t n_bufs, size_t 
     }
     if (explicit_floor > 0) return std::max<size_t>(base_chunks, explicit_floor);
     return base_chunks + n_bufs * (n_seqs > 0 ? (n_seqs - 1u) : 0u);
+}
+
+// Compute balanced physical VMM chunk split (out_n0 on rank 0, out_n1 on rank 1) for a TP=2
+// NVLink pair sharing one VMM pool of `total_chunks` physical chunks of size `gran`.
+// `slack0_bytes` and `slack1_bytes` are each rank's net free headroom before VMM allocation
+// (free_vram - reserve - remaining_expert_demand). Biases handles toward the rank with larger
+// slack so both ranks enter place_experts() with <= 1 chunk (<= 2 MiB) twin skew.
+inline void compute_twin_vmm_split(size_t total_chunks, size_t gran,
+                                   double slack0_bytes, double slack1_bytes,
+                                   size_t& out_n0, size_t& out_n1) {
+    if (total_chunks == 0) {
+        out_n0 = 0;
+        out_n1 = 0;
+        return;
+    }
+    double n0_f = 0.5 * (double) total_chunks;
+    if (gran > 0) n0_f += 0.5 * ((slack0_bytes - slack1_bytes) / (double) gran);
+    if (n0_f <= 0.0) {
+        out_n0 = 0;
+    } else if (n0_f >= (double) total_chunks) {
+        out_n0 = total_chunks;
+    } else {
+        out_n0 = (size_t) std::floor(n0_f + 0.5);
+    }
+    out_n1 = total_chunks - out_n0;
+}
+
+// Bresenham-interleaved owner sequence of length n0 + n1 containing exactly n0 zeros (rank 0)
+// and n1 ones (rank 1), so sequential chunk pops distribute physical pages evenly across both GPUs.
+inline std::vector<uint8_t> build_interleaved_twin_order(size_t n0, size_t n1) {
+    const size_t total = n0 + n1;
+    std::vector<uint8_t> order;
+    order.reserve(total);
+    size_t c0 = 0, c1 = 0;
+    for (size_t i = 0; i < total; ++i) {
+        if (c0 < n0 && (c1 >= n1 || c0 * n1 <= c1 * n0)) {
+            order.push_back(0u);
+            ++c0;
+        } else {
+            order.push_back(1u);
+            ++c1;
+        }
+    }
+    return order;
 }
 
 }  // namespace strata::ds4
