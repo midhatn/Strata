@@ -249,7 +249,41 @@ static void test_ep_tp_and_per_expert_rot() {
     int max_load = 0;
     for (int m = 0; m < 8; ++m) max_load = std::max(max_load, load_per_exp[m]);
     assert(max_load <= 2048);  // strictly much better than per-layer 3072!
-    std::printf("PASS [ep_tp_rot] EP2xTP2=192/pair EP4xTP2=96/pair TP8_per_exp_max=%d (vs 3072)\n", max_load);
+    // Verify partial-VRAM EP host_list + VRAM partition: every expert (VRAM or host) owned by EXACTLY ONE EP pair
+    const EpTpConfig ep2_part{2, 2};
+    std::vector<int> slot(384, -1);
+    for (int e = 0; e < 240; ++e) slot[e] = e;  // 240 VRAM, 144 host
+    std::vector<int> vram_owner_cnt(384, 0), host_owner_cnt(384, 0);
+    for (int m = 0; m < 4; ++m) {
+        int ep_pv = 0, ep_hl = 0;
+        for (int e = 0; e < 384; ++e) {
+            if (!ep2_part.owns_expert(7, e, m)) continue;
+            if (slot[e] >= 0) { ++ep_pv; if ((m % 2) == 0) ++vram_owner_cnt[e]; }
+            else { ++ep_hl; if ((m % 2) == 0) ++host_owner_cnt[e]; }
+        }
+        assert(ep_pv == 120 && ep_hl == 72);
+    }
+    for (int e = 0; e < 384; ++e) {
+        if (slot[e] >= 0) assert(vram_owner_cnt[e] == 1 && host_owner_cnt[e] == 0);
+        else assert(vram_owner_cnt[e] == 0 && host_owner_cnt[e] == 1);
+    }
+
+    // Verify YocoCone multi-stage chunk/layer flow progression (matches Run::runs & fl_runs_experts)
+    YocoCone cflow{20, 40, 128, 32768, 32768 - 2668};
+    const int per = 2048;
+    const int nk = (32768 + per - 1) / per;
+    int first_k_l30 = -1;
+    for (int k = 0; k < nk; ++k) {
+        const int T = std::min(per, 32768 - k * per);
+        if (cflow.chunk_runs(k * per, T, 30)) { first_k_l30 = k; break; }
+    }
+    // L30 keep = (40-30)*127 + 128 = 1398 -> cut = 31370 -> chunk 15 (30720..32768), r0 = 650!
+    assert(first_k_l30 == 15);
+    assert(cflow.chunk_r0(15 * per, 2048, 30) == 650);
+    assert(2048 - cflow.chunk_r0(15 * per, 2048, 30) == 1398);
+
+    std::printf("PASS [ep_tp_rot] EP2xTP2=192/pair EP4xTP2=96/pair TP8_per_exp_max=%d ep_host_part=EXACT cone_flow_L30=(k=15,r0=650)\n",
+                max_load);
 }
 
 int main() {

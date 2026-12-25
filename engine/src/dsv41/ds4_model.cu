@@ -1105,7 +1105,8 @@ struct Chunk {
     int spec_k = -1, spec_il = -1, n_spec = 0;   // the likely items queued last: (chunk, layer), how many, from where
     size_t spec_begin = 0;
     std::vector<int> fl_layers, fl_T;        // the device's trunk layers in order; the run's chunk sizes
-    int fl_yoco = -1, fl_cut_k = 0, fl_cut_r = 0;   // Run::yoco / cut_k / cut_r: what a layer's chunk streams for
+    int fl_yoco = -1, fl_cut_k = 0, fl_cut_r = 0, fl_per = 0;   // Run::yoco / cut_k / cut_r / per
+    strata::ds4::YocoCone fl_cone;
     int bc_n = 0, bc_w = 0;                  // a batch's compacted bounds: bc_n regions of bc_w, by batch count
     int *bc_pin = nullptr, *bc_dev = nullptr;
     uint64_t n_batch = 0;
@@ -1185,6 +1186,7 @@ struct Layer {
     int ep = 1;                       // DS4_EP=2|4: NV6 pairs per TP group (1 = pure TP)
     int ep_n_slots = 0, ep_n_main = 0, ep_pv_n = 0;
     std::vector<int> ep_slot;         // [n_exp]: local VRAM slot on this member (-1 if peer-owned or CPU)
+    std::vector<int> ep_host_list;    // host experts owned by this member's EP pair (0 double-counting across EP pairs)
     bool eg_sharded = false, ix_sharded = false, wqa_sharded = false, wkv_sharded = false;
     int eg_wkv_off = 0, i_wqb_off = 0, wqa_off = 0, wkv_off = 0;
     // the chunked prompt path: each expert's virtual slot (its VRAM slot, or n_slots + its place among the CPU lane's
@@ -2371,7 +2373,7 @@ struct Model::Impl {
         return false;
 #else
         static const int min_host = prefill_cpu_env_min_host();
-        if (prefill_cpu_max_stage(L0.grp) <= 0 || L0.mtp || L0.host_list.empty() ||
+        if (prefill_cpu_max_stage(L0.grp) <= 0 || L0.mtp || L0.ep > 1 || L0.host_list.empty() ||
             (int) L0.host_list.size() < min_host || pools.empty())
             return false;
         if (L0.lay.fmt != gg::kFmtMXFP4 || NH < 1 || (g.dim % NH != 0) || (g.ff % NH != 0)) return false;
@@ -7812,9 +7814,10 @@ struct Model::Impl {
                 issued.push_back({q++, 0.0});
                 continue;
             }
-            if (l0.dev == di)
-                for (int i = 0; i < bt.n; ++i) {
-                    const int e = l0.host_list[(size_t) (bt.j0 + i)];
+            if (l0.dev == di) {
+                const auto& adv_hl = (l0.ep > 1) ? member(l0, 0).ep_host_list : l0.host_list;
+                for (int i = 0; i < bt.n && (size_t) (bt.j0 + i) < adv_hl.size(); ++i) {
+                    const int e = adv_hl[(size_t) (bt.j0 + i)];
                     if (l0.lay.fmt == gg::kFmtMXFP4) {
                         if (copy_mode && l0.ram[(size_t) e] >= 0) continue;   // (in RAM: nothing to read)
                         for (int r = 0; r < 3; ++r)
@@ -7825,6 +7828,7 @@ struct Model::Impl {
                     os::advise(pk.fds[(size_t) l0.region_file[(size_t) e]], l0.region_off[(size_t) e], l0.region_bytes[(size_t) e], true);
                     nb += (double) l0.region_bytes[(size_t) e];
                 }
+            }
             issued.push_back({q++, nb});
             ahead += nb;
         }
@@ -7838,14 +7842,17 @@ struct Model::Impl {
             if (skip_unpicked && (bt.il != S.routed_layer || bt.k != S.routed_chunk)) break;
             const int half = (int) (S.cp % P);
             const Layer& l0 = L[(size_t) bt.il];
-            const auto picked = [&](int i) {
-                if (!skip_unpicked) return true;
-                const size_t v = (size_t) l0.n_slots + (size_t) bt.j0 + (size_t) i;   // (the streamed ones' virtual slots)
-                return S.routed_bounds[v + 1] > S.routed_bounds[v];
-            };
             int mi = 0;
             for (int m = 0; m < l0.nm; ++m)
                 if (member(l0, m).dev == di) mi = m;
+            const Layer& mx_ca = member(l0, mi);
+            const int ca_base_pv = (l0.ep > 1) ? mx_ca.ep_pv_n : l0.n_slots;
+            const auto& ca_hl = (l0.ep > 1) ? mx_ca.ep_host_list : l0.host_list;
+            const auto picked = [&](int i) {
+                if (!skip_unpicked) return true;
+                const size_t v = (size_t) ca_base_pv + (size_t) bt.j0 + (size_t) i;   // (the streamed ones' virtual slots)
+                return S.routed_bounds[v + 1] > S.routed_bounds[v];
+            };
             if (S.cp >= (size_t) P) CK(cudaStreamWaitEvent(c.cs, c.freed[half], 0));
             uint8_t* sb = nullptr;   // in place: the batch's regions in the part's staging slots
             if (c.stage != nullptr) {
@@ -7857,7 +7864,7 @@ struct Model::Impl {
                 const double t_st = now_ms();
                 c.readers->run(bt.n, [&](int i) {
                     if (!picked(i)) return;   // (an expert no row of the chunk routed to)
-                    const int e = l0.host_list[(size_t) (bt.j0 + i)];
+                    const int e = ca_hl[(size_t) (bt.j0 + i)];
                     if (l0.lay.fmt == gg::kFmtMXFP4 ? !read_mx(l0, e, sb + (size_t) i * c.stage_stride)
                                                     : !pk.read_at(l0.region_file[(size_t) e], l0.region_off[(size_t) e],
                                                                   l0.region_bytes[(size_t) e],
@@ -7882,7 +7889,7 @@ struct Model::Impl {
                     g_skip_count.copied.fetch_add(1, std::memory_order_relaxed);
                 }
                 uint8_t* dst = c.ring + ((size_t) half * (c.ring_n / P) + i) * c.ring_stride;
-                if (!stream_expert(l0, mi, l0.host_list[(size_t) (bt.j0 + i)], dst, c.cs, err,
+                if (!stream_expert(l0, mi, ca_hl[(size_t) (bt.j0 + i)], dst, c.cs, err,
                                    sb != nullptr ? sb + (size_t) i * c.stage_stride : nullptr))
                     return false;
                 c.stream_bytes += (double) unit(member(l0, mi));
@@ -8032,7 +8039,10 @@ struct Model::Impl {
         static const double spec_q = std::getenv("DS4_SPEC_Q") ? std::atof(std::getenv("DS4_SPEC_Q")) : 0.9;
         Layer& l = L[(size_t) il];
         const int mi = flow_mi(c, l);
-        int* vs = member(l, mi).vs_pin;
+        Layer& mx = member(l, mi);
+        int* vs = mx.vs_pin;
+        const int base_pv = (l.ep > 1) ? mx.ep_pv_n : l.pv_n;
+        const auto& hlist = (l.ep > 1) ? mx.ep_host_list : l.host_list;
         c.spec_k = k;
         c.spec_il = il;
         c.spec_begin = c.base + c.items.size();
@@ -8051,7 +8061,7 @@ struct Model::Impl {
         static const double waste = std::getenv("DS4_SPEC_WASTE") ? std::atof(std::getenv("DS4_SPEC_WASTE")) : 0.2;
         const bool early = !(prefill_cpu_layer_ok(l) && T >= prefill_cpu_min_toks()) &&
                            (c.it_spec < 2u * (uint64_t) c.ring_n || (double) c.it_spec_unused <= waste * (double) c.it_spec);
-        for (int e : l.host_list) {
+        for (int e : hlist) {
             if (!early) break;
             const double p = sum > 0 ? pr[e] / sum : 0.0;
             const double q = p >= 1.0 ? 1.0 : 1.0 - std::exp(picks * std::log1p(-p));
@@ -8064,11 +8074,11 @@ struct Model::Impl {
         std::vector<char> is((size_t) l.n_exp, 0);
         int j = 0;
         for (const auto& x : cand) {
-            vs[x.second] = l.pv_n + j++;
+            vs[x.second] = base_pv + j++;
             is[(size_t) x.second] = 1;
         }
-        for (int e : l.host_list)
-            if (!is[(size_t) e]) vs[e] = l.pv_n + j++;
+        for (int e : hlist)
+            if (!is[(size_t) e]) vs[e] = base_pv + j++;
         for (const auto& x : cand) flow_push(c, l, mi, k, x.second, vs[x.second]);
         c.n_spec = (int) cand.size();
         c.it_spec += cand.size();
@@ -8077,15 +8087,18 @@ struct Model::Impl {
     void flow_rest(Chunk& c, int k, int il, const std::vector<int>& b, int T = 0) {
         const Layer& l = L[(size_t) il];
         const int mi = flow_mi(c, l);
-        const int* vs = member(l, mi).vs_pin;
+        const Layer& mx = member(l, mi);
+        const int* vs = mx.vs_pin;
+        const int base_pv = (l.ep > 1) ? mx.ep_pv_n : l.pv_n;
+        const auto& hlist = (l.ep > 1) ? mx.ep_host_list : l.host_list;
         for (size_t i = c.spec_begin; i < c.spec_begin + (size_t) c.n_spec; ++i) {
             const int v = fit(c, i).v;
             if (b[(size_t) v + 1] == b[(size_t) v]) ++c.it_spec_unused;
         }
         const int cpu_max = (prefill_cpu_layer_ok(l) && T >= prefill_cpu_min_toks()) ? prefill_cpu_max_stage(l.grp) : 0;
-        for (int e : l.host_list) {   // (index order: their virtual slots ascending)
+        for (int e : hlist) {   // (index order: their virtual slots ascending)
             const int v = vs[e];
-            if (v < l.pv_n + c.n_spec) continue;
+            if (v < base_pv + c.n_spec) continue;
             const int cnt = b[(size_t) v + 1] - b[(size_t) v];
             if (cnt <= 0) continue;
             if (cpu_max > 0 && cnt <= cpu_max && prefill_cpu_exp_ok(l, e)) continue;   // handled overlapped on CPU
@@ -8094,9 +8107,15 @@ struct Model::Impl {
     }
     // the next (chunk, layer) of the device after (k, il) in the run's order that streams experts (false: none) - a
     // long prompt's skip leaves out its early chunks' layers from Run::yoco on (kv_only there: no experts)
+    static bool fl_runs_experts(const Chunk& c, int k, int il) {
+        if (c.fl_yoco < 0) return true;
+        if (c.fl_cone.active() && il > c.fl_yoco && k >= 0 && (size_t) k < c.fl_T.size())
+            return c.fl_cone.chunk_runs(k * c.fl_per, c.fl_T[(size_t) k], il);
+        return k >= c.fl_cut_k || il < c.fl_yoco;
+    }
     bool flow_next(const Chunk& c, int k, int il, int& k2, int& il2) const {
         while (flow_next1(c, k, il, k2, il2)) {
-            if (c.fl_yoco < 0 || k2 >= c.fl_cut_k || il2 < c.fl_yoco) return true;
+            if (fl_runs_experts(c, k2, il2)) return true;
             k = k2;
             il = il2;
         }
@@ -8105,7 +8124,10 @@ struct Model::Impl {
     // the rows chunk k runs layer il on (a long prompt's skip: the cut chunk's from cut_r on, from the yoco layer on)
     static int fl_rows(const Chunk& c, int k, int il) {
         const int T = c.fl_T[(size_t) k];
-        return c.fl_yoco >= 0 && k == c.fl_cut_k && il >= c.fl_yoco ? T - c.fl_cut_r : T;
+        if (c.fl_yoco < 0 || il < c.fl_yoco) return T;
+        if (c.fl_cone.active() && il > c.fl_yoco)
+            return T - c.fl_cone.chunk_r0(k * c.fl_per, T, il);
+        return k == c.fl_cut_k ? T - c.fl_cut_r : T;
     }
     bool flow_next1(const Chunk& c, int k, int il, int& k2, int& il2) const {
         const auto it = std::find(c.fl_layers.begin(), c.fl_layers.end(), il);
@@ -19766,7 +19788,7 @@ struct Model::Impl {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
         strata::ds4::s16::maybe_prune_prefill(c.ridx, c.rw, l.k_exp, T, s);
 #endif
-        const int n_vs = (L0.ep > 1) ? (l.ep_pv_n + (int) L0.host_list.size() + 1) : (L0.pv_n + (int) L0.host_list.size());
+        const int n_vs = (L0.ep > 1) ? (l.ep_pv_n + (int) l.ep_host_list.size() + 1) : (L0.pv_n + (int) L0.host_list.size());
         CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));   // (this member's)
         moe_sort(c.ridx, T, l.k_exp, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, s);
         CK(cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) (n_vs + 1) * 4, cudaMemcpyDeviceToHost, s));
@@ -19896,8 +19918,10 @@ struct Model::Impl {
         if (mi == 0) {   // the profile (the CPU lane's experts: by the plan's order)
             uint32_t* pr = prof.data() + (size_t) l.il * g.n_exp;
             int n_picked = 0;
+            const int prof_v_lim = (L0.ep > 1) ? (l.ep_pv_n + (int) l.ep_host_list.size()) : n_vs;
             for (int e = 0; e < l.n_exp; ++e) {
                 const int v = L0.vs_pin[e];
+                if (v >= prof_v_lim) continue;   // skip EP peer sink bucket
                 const int cnt = b[(size_t) v + 1] - b[(size_t) v];
                 pr[e] += (uint32_t) cnt;
                 if (cnt > 0) {   // (the expert cache learns from a chunked prompt as from windows: heat, and the CPU lane's hits)
@@ -20004,23 +20028,24 @@ struct Model::Impl {
             S.routed_bounds = b;
             if (!copy_ahead(d, c, S, di, err)) return false;
         }
+        const int nf_pv = (L0.ep > 1) ? l.ep_pv_n : L0.pv_n;
         int v_done = 0;
         for (int bi = 0; bi < nb; ++bi) {
             const Batch& bt = S.b[S.kp];
             const int half = (int) (S.kp % P);
             CK(cudaStreamWaitEvent(s, c.filled[half], 0));
-            const int v0 = L0.pv_n + bt.j0;
+            const int v0 = nf_pv + bt.j0;
             if (!run_set(d, c, l, c.ring + (size_t) half * (c.ring_n / P) * c.ring_stride, v0, c.ring_stride, c.bounds,
                          b.data(), v0, v0 + bt.n, T, err))
                 return false;
             CK(cudaEventRecord(c.freed[half], s));
             ++S.kp;
             if (!copy_ahead(d, c, S, di, err)) return false;
-            const int v_to = (int) ((int64_t) L0.pv_n * (bi + 1) / nb);
+            const int v_to = (int) ((int64_t) nf_pv * (bi + 1) / nb);
             if (!run_vram(d, c, L0, l, l, b.data(), v_done, v_to, T, err)) return false;
             v_done = v_to;
         }
-        if (!run_vram(d, c, L0, l, l, b.data(), v_done, L0.pv_n, T, err)) return false;
+        if (!run_vram(d, c, L0, l, l, b.data(), v_done, nf_pv, T, err)) return false;
         if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
         hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
         CK(cudaMemcpyAsync(c.pre, c.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
@@ -20039,13 +20064,18 @@ struct Model::Impl {
                 Layer& x = member(l, m);
                 if (l.ep > 1) {
                     const int ep_pv = x.ep_pv_n;
-                    const int sink_v = ep_pv + (int) l.host_list.size();
+                    const int tp_sub = l.nm / l.ep;
+                    strata::ds4::EpTpConfig epc{l.ep, tp_sub};
+                    x.ep_host_list.clear();
+                    for (int e : l.host_list)
+                        if (epc.owns_expert(l.il, e, m)) x.ep_host_list.push_back(e);
+                    const int sink_v = ep_pv + (int) x.ep_host_list.size();
                     int j = 0;
                     for (int e = 0; e < l.n_exp; ++e) {
                         const int sl = x.ep_slot[(size_t) e];
                         if (sl >= 0 && sl < ep_pv) x.vs_pin[e] = sl;
-                        else if (l.slot[(size_t) e] < 0) x.vs_pin[e] = ep_pv + j++;
-                        else x.vs_pin[e] = sink_v;  // peer-owned expert: harmless sink bucket skipped by run_vram
+                        else if (l.slot[(size_t) e] < 0 && epc.owns_expert(l.il, e, m)) x.vs_pin[e] = ep_pv + j++;
+                        else x.vs_pin[e] = sink_v;  // peer-owned (VRAM or host) expert: skipped by run_vram & flow
                     }
                     continue;
                 }
@@ -20314,6 +20344,8 @@ struct Model::Impl {
             c.fl_yoco = run.yoco;
             c.fl_cut_k = run.cut_k;
             c.fl_cut_r = run.cut_r;
+            c.fl_per = run.per;
+            c.fl_cone = run.cone;
             c.spec_k = c.spec_il = -1;
             c.wait_ms = 0;
             c.it_file = c.it_ram = c.it_spec = c.it_spec_unused = c.it_lc = 0;
@@ -20332,10 +20364,12 @@ struct Model::Impl {
             int run_n = 0;
             for (int t : run.T) run_n += t;
             c.buffered = run_n <= buf_max;
-            if (!c.fl_layers.empty()) {
-                const int k0 = (c.fl_yoco >= 0 && c.fl_layers[0] >= c.fl_yoco) ? c.fl_cut_k : 0;
-                if (k0 < (int) run.T.size()) {
-                    flow_spec(c, k0, c.fl_layers[0], fl_rows(c, k0, c.fl_layers[0]));
+            if (!c.fl_layers.empty() && !run.T.empty()) {
+                int k0 = 0, il0 = c.fl_layers[0];
+                bool have0 = fl_runs_experts(c, k0, il0);
+                if (!have0) have0 = flow_next(c, k0, il0, k0, il0);
+                if (have0 && k0 < (int) run.T.size()) {
+                    flow_spec(c, k0, il0, fl_rows(c, k0, il0));
                     if (!flow_pump(c, err)) return false;
                 }
             }
@@ -20345,11 +20379,13 @@ struct Model::Impl {
             for (int il = 0; il < g.nl; ++il) {
                 if (!run.runs(k, il) || run.kv_only(k, il)) continue;   // (a long prompt's skip: no experts there)
                 const Layer& L0 = L[(size_t) il];
-                bool here = false;
-                for (int m = 0; m < L0.nm; ++m) here = here || member(L0, m).dev == di;
-                if (!here) continue;
-                for (int j0 = 0; j0 < (int) L0.host_list.size(); j0 += B)
-                    S.b.push_back({k, il, j0, std::min(B, (int) L0.host_list.size() - j0)});
+                int mi_d = -1;
+                for (int m = 0; m < L0.nm; ++m)
+                    if (member(L0, m).dev == di) { mi_d = m; break; }
+                if (mi_d < 0) continue;
+                const auto& dev_hl = (L0.ep > 1) ? member(L0, mi_d).ep_host_list : L0.host_list;
+                for (int j0 = 0; j0 < (int) dev_hl.size(); j0 += B)
+                    S.b.push_back({k, il, j0, std::min(B, (int) dev_hl.size() - j0)});
             }
         if (skip_unpicked_rows() > 0) {   // (before the read-ahead thread starts: it reads skip_k)
             S.skip_k.assign((size_t) nk, 0);
@@ -21517,7 +21553,8 @@ struct Model::Impl {
             run.cut_k = a / per;
             run.cut_r = a - run.cut_k * per;
             run.per = per;
-            if (strata::ds4::s16::yoco_cone_setting() && yoco_mode() == 1 && (inner == nullptr || inner->empty())) {
+            if (strata::ds4::s16::yoco_cone_setting() && yoco_mode() == 1 && after == 0 &&
+                (inner == nullptr || inner->empty())) {
                 run.cone = {yl, g.nl, g.win, n, a};
             }
         }
@@ -23744,6 +23781,7 @@ struct Model::Impl {
                     run_gate(l, d.x, D, T, d.glog, s);
                     route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx,
                                   d.rw, d.plan_ptr, nullptr, 0u, s, l.gate_bias_vl, 0ull, 0, 0);
+                    if (!l.mtp) strata::ds4::s16::maybe_prune_decode(d.rw, d.plan_ptr, l.k_exp, T, 0ull, s);
                     if (cok && !fork_sh_elig) cok = emit_shared_expert(s);
                     const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
                     if (cok) {
