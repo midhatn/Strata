@@ -26,6 +26,9 @@
 #include <algorithm>
 #include <limits>
 #include <atomic>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -584,6 +587,9 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             quit_ = false;
+            quit_flag_.store(false, std::memory_order_relaxed);
+            pending_.store(0, std::memory_order_relaxed);
+            sleepers_.store(0, std::memory_order_relaxed);
             q_.clear();
         }
         paths_ = paths;
@@ -595,6 +601,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             quit_ = true;
+            quit_flag_.store(true, std::memory_order_seq_cst);
         }
         cv_.notify_all();
         for (auto& t : th_) t.join();
@@ -632,10 +639,13 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             for (int i = 0; i < n; i += step, ++jobs) q_.push_back({&b, i, std::min(n, i + step), false});
+            pending_.fetch_add((size_t) jobs, std::memory_order_seq_cst);
         }
-        if (jobs >= (int) th_.size()) cv_.notify_all();
-        else
-            for (int i = 0; i < jobs; ++i) cv_.notify_one();
+        if (sleepers_.load(std::memory_order_seq_cst) > 0) {
+            if (jobs >= (int) th_.size()) cv_.notify_all();
+            else
+                for (int i = 0; i < jobs; ++i) cv_.notify_one();
+        }
     }
     /// Lock-free direct-RAM gather across reader threads (DS4_ENGRAM_RAM=1/2: 0 syscalls, 0 FDs, 0 row-cache locks).
     void submit_ram(EgBatch& b) {
@@ -661,14 +671,48 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             for (int i = 0; i < n; i += step, ++jobs) q_.push_back({&b, i, std::min(n, i + step), true});
+            pending_.fetch_add((size_t) jobs, std::memory_order_seq_cst);
         }
-        if (jobs >= (int) th_.size()) cv_.notify_all();
-        else
-            for (int i = 0; i < jobs; ++i) cv_.notify_one();
+        if (sleepers_.load(std::memory_order_seq_cst) > 0) {
+            if (jobs >= (int) th_.size()) cv_.notify_all();
+            else
+                for (int i = 0; i < jobs; ++i) cv_.notify_one();
+        }
+    }
+    /// Hybrid spin-first window (us) for Engram reader/waiter threads before futex park (DS4_EG_SPIN_US, default 500).
+    static int eg_spin_us() {
+        static const int us = [] {
+            const char* e = std::getenv("DS4_EG_SPIN_US");
+            if (e == nullptr || *e == '\0') return 500;
+            const int v = std::atoi(e);
+            if (v < 0) return 0;
+            return v > 100000 ? 100000 : v;
+        }();
+        return us;
+    }
+    static void eg_relax() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+        _mm_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        asm volatile("yield" ::: "memory");
+#else
+        std::this_thread::yield();
+#endif
     }
     /// Until every read of b is done.
     void wait(EgBatch& b) {
         if (b.left.load(std::memory_order_acquire) == 0) return;
+        const int spin_us = eg_spin_us();
+        if (spin_us > 0) {
+            const int64_t deadline = now_ns() + (int64_t) spin_us * 1000;
+            for (;;) {
+                for (int k = 0; k < 32; ++k) {
+                    if (b.left.load(std::memory_order_acquire) == 0) return;
+                    eg_relax();
+                }
+                if (now_ns() >= deadline) break;
+            }
+        }
         std::unique_lock<std::mutex> lk(done_mu_);
         done_cv_.wait(lk, [&] { return b.left.load(std::memory_order_acquire) == 0; });
     }
@@ -683,14 +727,36 @@ private:
         std::vector<uint8_t> buf, abuf(3 * os::kDirectAlign);
         uint8_t* al = abuf.data() + (os::kDirectAlign - (uintptr_t) abuf.data() % os::kDirectAlign) % os::kDirectAlign;
 #endif
+        const int spin_us = eg_spin_us();
         for (;;) {
             Job job;
+            if (spin_us > 0 && pending_.load(std::memory_order_acquire) == 0 &&
+                !quit_flag_.load(std::memory_order_acquire)) {
+                const int64_t deadline = now_ns() + (int64_t) spin_us * 1000;
+                for (;;) {
+                    bool ready = false;
+                    for (int k = 0; k < 32; ++k) {
+                        if (pending_.load(std::memory_order_acquire) != 0 ||
+                            quit_flag_.load(std::memory_order_acquire)) {
+                            ready = true;
+                            break;
+                        }
+                        eg_relax();
+                    }
+                    if (ready || now_ns() >= deadline) break;
+                }
+            }
             {
                 std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&] { return quit_ || !q_.empty(); });
+                if (!quit_ && q_.empty()) {
+                    sleepers_.fetch_add(1, std::memory_order_seq_cst);
+                    cv_.wait(lk, [&] { return quit_ || !q_.empty(); });
+                    sleepers_.fetch_sub(1, std::memory_order_relaxed);
+                }
                 if (quit_ && q_.empty()) break;
                 job = q_.front();
                 q_.pop_front();
+                pending_.fetch_sub(1, std::memory_order_relaxed);
             }
             EgBatch& b = *job.b;
             if (job.ram) {
@@ -996,6 +1062,9 @@ public:
         bool ram = false;
     };
     std::deque<Job> q_;
+    std::atomic<size_t> pending_{0};
+    std::atomic<int> sleepers_{0};
+    std::atomic<bool> quit_flag_{false};
     bool quit_ = false;
     std::mutex done_mu_;
     std::condition_variable done_cv_;
