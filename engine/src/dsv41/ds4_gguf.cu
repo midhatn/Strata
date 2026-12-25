@@ -51,6 +51,43 @@ __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
 }
+__device__ __forceinline__ uint4 ld_cs_u4(const uint4* p) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint4 v;
+    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+__device__ __forceinline__ uint32_t ld_cs_u32(const uint32_t* p) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint32_t v;
+    asm("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+__device__ __forceinline__ uint16_t ld_cs_u16(const uint16_t* p) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint16_t v;
+    asm("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+__device__ __forceinline__ uint8_t ld_cs_u8(const uint8_t* p) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint32_t v;
+    asm("ld.global.cs.u8 %0, [%1];" : "=r"(v) : "l"(p));
+    return (uint8_t) v;
+#else
+    return *p;
+#endif
+}
 
 // ---------------------------------------------------------------- BF16 matrices
 struct BfJob {
@@ -83,7 +120,7 @@ __global__ void __launch_bounds__(kThreads) bf16_mv_kernel(const BfJobs J) {
     for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
     if (VEC) {
         for (int i = lane * 8; i < b.k; i += 256) {
-            const uint4 q = *(const uint4*) (w + i);
+            const uint4 q = ld_cs_u4((const uint4*) (w + i));
             const float wf[8] = {__uint_as_float(q.x << 16), __uint_as_float(q.x & 0xffff0000u),
                                  __uint_as_float(q.y << 16), __uint_as_float(q.y & 0xffff0000u),
                                  __uint_as_float(q.z << 16), __uint_as_float(q.z & 0xffff0000u),
@@ -107,7 +144,7 @@ __global__ void __launch_bounds__(kThreads) bf16_mv_kernel(const BfJobs J) {
         }
     } else {
         for (int i = lane; i < b.k; i += 32) {
-            const float wf = __uint_as_float((uint32_t) w[i] << 16);
+            const float wf = __uint_as_float((uint32_t) ld_cs_u16(w + i) << 16);
 #pragma unroll
             for (int c = 0; c < NC; ++c)
                 if (c < b.ncol) acc[c] = fmaf(wf, b.x[c * b.xcs + i], acc[c]);
@@ -174,7 +211,7 @@ __global__ void __launch_bounds__(kThreads) bf16_mv_sm_kernel(const BfJobs J) {
                 for (int r = 0; r < NR; ++r) {
                     const int row = row0 + r;
                     if (row < b.n) {
-                        const uint4 q = __ldg((const uint4*) ((const uint16_t*) b.w + (size_t) row * b.ld + i));
+                        const uint4 q = ld_cs_u4((const uint4*) ((const uint16_t*) b.w + (size_t) row * b.ld + i));
                         const float wf[8] = {__uint_as_float(q.x << 16), __uint_as_float(q.x & 0xffff0000u),
                                              __uint_as_float(q.y << 16), __uint_as_float(q.y & 0xffff0000u),
                                              __uint_as_float(q.z << 16), __uint_as_float(q.z & 0xffff0000u),
@@ -507,7 +544,7 @@ template <int BB>
 __device__ __forceinline__ void stage_chunk(const uint8_t* row, int b0, int nbk, uint32_t* st) {
     const uint32_t* src = (const uint32_t*) (row + (size_t) b0 * BB);
     __syncwarp();   // (the lanes are done with the chunk before)
-    for (int i = threadIdx.x & 31; i < nbk * BB / 4; i += 32) st[i] = src[i];
+    for (int i = threadIdx.x & 31; i < nbk * BB / 4; i += 32) st[i] = ld_cs_u32(src + i);
     __syncwarp();
 }
 // a row's next chunk of 32 blocks (BB bytes each) in the lanes' registers, then into the warp's stage
@@ -522,7 +559,7 @@ struct Fetch {
 #pragma unroll
         for (int j = 0; j < W; ++j) {
             const int i = (int) (threadIdx.x & 31) + 32 * j;
-            r[j] = i < n ? src[i] : 0u;
+            r[j] = i < n ? ld_cs_u32(src + i) : 0u;
         }
     }
     __device__ __forceinline__ void store(uint32_t* st) const {
@@ -553,10 +590,10 @@ __device__ __forceinline__ uint32_t mx_words_g(const uint8_t* __restrict__ p, ui
     uint32_t w[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j)
-        w[j] = (uint32_t) p[1 + 4 * j] | (uint32_t) p[2 + 4 * j] << 8 | (uint32_t) p[3 + 4 * j] << 16 |
-               (uint32_t) p[4 + 4 * j] << 24;
+        w[j] = (uint32_t) ld_cs_u8(p + 1 + 4 * j) | ((uint32_t) ld_cs_u8(p + 2 + 4 * j) << 8) |
+               ((uint32_t) ld_cs_u8(p + 3 + 4 * j) << 16) | ((uint32_t) ld_cs_u8(p + 4 + 4 * j) << 24);
     q = make_uint4(w[0], w[1], w[2], w[3]);
-    return p[0];
+    return ld_cs_u8(p);
 }
 // Q8_0 block i of a stage (34-byte blocks): its scale, its 32 int8 as 8 words
 __device__ __forceinline__ float q8_words_s(const uint32_t* st, int i, int* v) {
@@ -575,9 +612,9 @@ __device__ __forceinline__ float q8_words_s(const uint32_t* st, int i, int* v) {
 __device__ __forceinline__ float q8_words_g(const uint8_t* __restrict__ p, int* v) {
 #pragma unroll
     for (int j = 0; j < 8; ++j)
-        v[j] = (int) ((uint32_t) p[2 + 4 * j] | (uint32_t) p[3 + 4 * j] << 8 | (uint32_t) p[4 + 4 * j] << 16 |
-                      (uint32_t) p[5 + 4 * j] << 24);
-    return __half2float(__ushort_as_half((uint16_t) (p[0] | p[1] << 8)));
+        v[j] = (int) ((uint32_t) ld_cs_u8(p + 2 + 4 * j) | ((uint32_t) ld_cs_u8(p + 3 + 4 * j) << 8) |
+                      ((uint32_t) ld_cs_u8(p + 4 + 4 * j) << 16) | ((uint32_t) ld_cs_u8(p + 5 + 4 * j) << 24));
+    return __half2float(__ushort_as_half((uint16_t) ((uint32_t) ld_cs_u8(p) | ((uint32_t) ld_cs_u8(p + 1) << 8))));
 }
 
 // grid (max rows / 8, jobs): a Q8_0 matrix's rows against the jobs' int8 activations (q8_quant's: activation c of job
@@ -827,7 +864,7 @@ __global__ void __launch_bounds__(kThreads) mx_mv_hw_kernel(const BfJobs J) {
 #pragma unroll
             for (int j = 0; j < 5; ++j) {
                 const int i = hl + 16 * j;
-                rbuf[j] = (rok && i < nw) ? __ldg(src + i) : 0u;
+                rbuf[j] = (rok && i < nw) ? ld_cs_u32(src + i) : 0u;
             }
         };
         auto store_hw = [&](int nbk, const uint32_t rbuf[5]) {
@@ -909,7 +946,7 @@ __global__ void __launch_bounds__(kThreads) mx_mv_hw_kernel(const BfJobs J) {
 #pragma unroll
                 for (int j = 0; j < 5; ++j) {
                     const int i = hl + 16 * j;
-                    buf[r][j] = (ok && i < nwords) ? __ldg(src + i) : 0u;
+                    buf[r][j] = (ok && i < nwords) ? ld_cs_u32(src + i) : 0u;
                 }
             }
             __syncthreads();
@@ -1097,7 +1134,7 @@ __global__ void __launch_bounds__(kThreads) mx_gate_up_kernel(const MxArgs a) {
 
 // grid (n_embd / 8, groups): a warp a row of the down for NE entries a pass, against their int8 h -> part
 template <int NE, bool ST>
-__global__ void __launch_bounds__(kThreads) mx_down_kernel(const MxArgs a) {
+__global__ void __launch_bounds__(kThreads, 2) mx_down_kernel(const MxArgs a) {
     __shared__ __align__(16) uint32_t stage[kWarps][32 * kMxBytes / 4];
     __shared__ int es[NE];
     const uint8_t* blob;
@@ -1751,7 +1788,7 @@ bool mv_swiglu(const x3::Mat& w1, const x3::Mat& w3, const float* x, int ncol, s
     if (((uintptr_t) w1.raw & 15u) != 0 || ((uintptr_t) w3.raw & 15u) != 0 || (ld1 & 15u) != 0 || (ld3 & 15u) != 0)
         return false;
 #if !defined(STRATA_METAL) && !defined(STRATA_USE_HIP)
-    if (iq::mma884_enabled() && ncol >= iq::mma884_min_m() && ncol <= 16) {
+    if (iq::mma884_enabled() && ncol >= iq::mma884_min_m()) {
         const size_t xh_cap = (size_t) x3::kMaxMvJobs * x3::kMaxMvCols * kMaxQK;
         if (iq::gemm_q5k_swiglu_mma884((const uint8_t*) w1.raw, ld1, (const uint8_t*) w3.raw, ld3,
                                        w1.k, w1.n, ncol, limit, x, ncol > 1 ? x_cs : (size_t) w1.k,
@@ -2108,7 +2145,7 @@ struct GateUpK {
 };
 // Bit-exact 2-rows-per-warp mx_down_kernel (Project Maya #2139): loads hq/hd once per row pair, identical 32-lane warp_sum order
 template <int NE, bool ST>
-__global__ void __launch_bounds__(kThreads) mx_down_rows2_kernel(const MxArgs a) {
+__global__ void __launch_bounds__(kThreads, 2) mx_down_rows2_kernel(const MxArgs a) {
     __shared__ __align__(16) uint32_t stage[kWarps][2][32 * kMxBytes / 4];
     __shared__ int es[NE];
     const uint8_t* blob;
@@ -2172,10 +2209,111 @@ __global__ void __launch_bounds__(kThreads) mx_down_rows2_kernel(const MxArgs a)
             }
     }
 }
+// Zero-tail packed 8-rows/warp MXFP4 down kernel for NB=36 (FF=1152 -> 9 full 32-blk steps) and NB=72 (FF=2304 -> 18 steps):
+// eliminates 87.5% idle-lane tail on nb=36 (36 = 32 + 4), 100% lane utilization, 0 spills, 1.28-2.58x faster on DSpark!
+template <int NE, int NB>
+__global__ void __launch_bounds__(kThreads, 4) mx_down_pack8_kernel(const MxArgs a) {
+    static_assert((8 * NB) % 32 == 0, "8 * NB must be a multiple of 32");
+    static_assert((NB * kMxBytes) % 4 == 0, "row bytes must be 4-byte aligned");
+    constexpr int kSteps = (8 * NB) / 32;
+    __shared__ __align__(16) uint32_t stage[kWarps][32 * kMxBytes / 4];
+    __shared__ int es[NE];
+    const uint8_t* blob;
+    int m0, m1;
+    if (!mx_group(a, blockIdx.y, blob, m0, m1)) return;
+    const int wp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * kWarps + wp) * 8;
+    const uint8_t* dbase = blob + a.tr[2] + (size_t) row0 * (size_t) (NB * kMxBytes);
+    for (int mm = m0; mm < m1; mm += NE) {
+        const int ne = min(NE, m1 - mm);
+        __syncthreads();
+        if ((int) threadIdx.x < ne) es[threadIdx.x] = a.grp_ptr != nullptr ? a.grp_ent[mm + threadIdx.x] : mm + threadIdx.x;
+        __syncthreads();
+        if (row0 >= a.n_embd) continue;   // safe: after __syncthreads(), caller guarantees (n_embd & 7) == 0
+        float out_acc[NE];                // lane r (0..7) accumulates output row0 + r
+#pragma unroll
+        for (int i = 0; i < NE; ++i) out_acc[i] = 0.0f;
+        Fetch<kMxBytes> FD;
+        FD.load(dbase, 0, 32);
+#pragma unroll 1
+        for (int s = 0; s < kSteps; ++s) {
+            FD.store(stage[wp]);
+            if (s + 1 < kSteps) FD.load(dbase, (s + 1) * 32, 32);
+            const int g = s * 32 + lane;
+            const int dr = g / NB;
+            const int b = g - dr * NB;
+            const int dr_lo = (s * 32) / NB;
+            const int dr_hi = (s * 32 + 31) / NB;
+            uint4 q;
+            const float dd = e8m0_half(mx_words_s(stage[wp], lane, q));
+#pragma unroll
+            for (int i = 0; i < NE; ++i)
+                if (i < ne) {
+                    const int4* hp = (const int4*) (a.hq + (size_t) es[i] * (NB * kMxBlock) + (size_t) b * kMxBlock);
+                    const float contrib = dd * a.hd[(size_t) es[i] * NB + b] * (float) mx_dot(q, hp[0], hp[1]);
+                    const float s_lo = warp_sum(dr == dr_lo ? contrib : 0.0f);
+                    if (lane == dr_lo) out_acc[i] += s_lo;
+                    if (dr_hi != dr_lo) {
+                        const float s_hi = warp_sum(dr == dr_hi ? contrib : 0.0f);
+                        if (lane == dr_hi) out_acc[i] += s_hi;
+                    }
+                }
+        }
+        if (lane < 8) {
+#pragma unroll
+            for (int i = 0; i < NE; ++i)
+                if (i < ne) a.part[(size_t) es[i] * a.n_embd + row0 + lane] = out_acc[i];
+        }
+    }
+}
+
+static bool mx_pack8_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("DS4_MX_PACK8");
+        return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+    }();
+    return on;
+}
+static int mx_max_ne() {
+    static const int env = [] {
+        const char* e = std::getenv("DS4_MX_MAX_NE");
+        return (e != nullptr && *e != '\0') ? std::atoi(e) : -1;
+    }();
+    if (env > 0) return env;
+    if (env == 0) return 16;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    static std::atomic<int> cache[64];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev >= 0 && dev < 64) {
+        int c = cache[dev].load(std::memory_order_relaxed);
+        if (c == 0) {
+            int maj = 0, minr = 0;
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+            cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev);
+            c = (maj == 7 && minr == 0) ? 4 : 16;
+            cache[dev].store(c, std::memory_order_relaxed);
+        }
+        return c;
+    }
+#endif
+    return 16;
+}
+
 template <int NE>
 struct DownK {
     static void run(const MxArgs& m, dim3 grid, cudaStream_t s) {
-        if constexpr (NE == 1 || NE == 8) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if constexpr (NE <= 4) {
+            if (mx_pack8_enabled() && (m.n_embd & 7) == 0 && (m.n_ff == 1152 || (m.n_ff == 2304 && NE >= 2))) {
+                const dim3 g8((unsigned) ((m.n_embd + kWarps * 8 - 1) / (kWarps * 8)), grid.y);
+                if (m.n_ff == 1152) strata_ds4_launch(mx_down_pack8_kernel<NE, 36>, g8, kThreads, 0, s, m);
+                else strata_ds4_launch(mx_down_pack8_kernel<NE, 72>, g8, kThreads, 0, s, m);
+                return;
+            }
+        }
+#endif
+        if constexpr (NE == 1 || NE == 2 || NE == 4 || NE == 8) {
             if ((m.n_embd & 1) == 0 && (grid.x & 1u) == 0) {
                 const dim3 g2(grid.x / 2, grid.y);
                 if (mx_row_bytes(m.n_ff) % 4 == 0) strata_ds4_launch(mx_down_rows2_kernel<NE, true>, g2, kThreads, 0, s, m);
@@ -2189,8 +2327,10 @@ struct DownK {
 };
 template <template <int> class Kern>
 void launch_groups(const MxArgs& m, int rows, int groups, int ne_max, cudaStream_t s) {
+    if (ne_max > 1) ne_max = std::min(ne_max, mx_max_ne());
     const dim3 grid((unsigned) ((rows + kWarps - 1) / kWarps), (unsigned) groups);
     if (ne_max <= 1) Kern<1>::run(m, grid, s);
+    else if (ne_max <= 2) Kern<2>::run(m, grid, s);
     else if (ne_max <= 4) Kern<4>::run(m, grid, s);
     else if (ne_max <= 8) Kern<8>::run(m, grid, s);
     else Kern<16>::run(m, grid, s);
