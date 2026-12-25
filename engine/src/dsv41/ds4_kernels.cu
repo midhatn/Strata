@@ -224,6 +224,56 @@ __device__ __forceinline__ void st_cs_u8(void* p, uint8_t v) {
     *reinterpret_cast<uint8_t*>(p) = v;
 #endif
 }
+__device__ __forceinline__ float4 ld_ca_f4(const void* p) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    return __ldg(reinterpret_cast<const float4*>(p));
+#else
+    return *reinterpret_cast<const float4*>(p);
+#endif
+}
+__device__ __forceinline__ uint4 ld_ca_u4(const void* p) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    return __ldg(reinterpret_cast<const uint4*>(p));
+#else
+    return *reinterpret_cast<const uint4*>(p);
+#endif
+}
+__device__ __forceinline__ uint2 ld_ca_u2(const void* p) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    return __ldg(reinterpret_cast<const uint2*>(p));
+#else
+    return *reinterpret_cast<const uint2*>(p);
+#endif
+}
+__device__ __forceinline__ ushort4 ld_ca_us4(const void* p) {
+    const uint2 q = ld_ca_u2(p);
+    return make_ushort4((uint16_t) (q.x & 0xffffu), (uint16_t) (q.x >> 16),
+                        (uint16_t) (q.y & 0xffffu), (uint16_t) (q.y >> 16));
+}
+__device__ __forceinline__ void st_cs_u4(void* p, uint4 v) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+#else
+    *reinterpret_cast<uint4*>(p) = v;
+#endif
+}
+__device__ __forceinline__ void st_cs_f4(void* p, float4 v) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w));
+#else
+    *reinterpret_cast<float4*>(p) = v;
+#endif
+}
+__device__ __forceinline__ void st_cs_f2(void* p, float2 v) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.global.cs.v2.f32 [%0], {%1,%2};"
+                 :: "l"(p), "f"(v.x), "f"(v.y));
+#else
+    *reinterpret_cast<float2*>(p) = v;
+#endif
+}
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
 // Volta/Turing mma.sync.aligned.m8n8k4 FP16->FP32 accumulator (sm_70..75 native HMMA.884)
@@ -639,12 +689,13 @@ __global__ void __launch_bounds__(kThreads) finish_rows_kernel(float* x, int len
 __global__ void __launch_bounds__(kThreads) hc_mix_kernel(const float* __restrict__ h, const float* __restrict__ fn,
                                                           int hcdim, float eps, float* __restrict__ mixes) {
     const int m = blockIdx.x, t = blockIdx.y;
+    const bool reuse_w = (gridDim.y > 1u);
     const float* w = fn + (size_t) m * hcdim;
     const float* x = h + (size_t) t * hcdim;
     float acc = 0.0f, ss = 0.0f;
     for (int k = threadIdx.x * 4; k < hcdim; k += kThreads * 4) {
         const float4 hv = *(const float4*) (x + k);
-        const float4 wv = ld_cs_f4(w + k);
+        const float4 wv = reuse_w ? ld_ca_f4(w + k) : ld_cs_f4(w + k);
         acc += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
         ss += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
     }
@@ -758,7 +809,7 @@ __global__ void __launch_bounds__(kThreads) hc_mix_split_kernel(const float* __r
     float acc = 0.0f, ss = 0.0f;
     for (int k = threadIdx.x * 4; k < hcdim; k += kThreads * 4) {
         const float4 hv = *(const float4*) (x + k);
-        const float4 wv = ld_cs_f4(w + k);
+        const float4 wv = (kHc4 && gridDim.y > 1u) ? ld_ca_f4(w + k) : ld_cs_f4(w + k);
         acc += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
         ss += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
     }
@@ -793,12 +844,13 @@ template<bool kFP16>
 __global__ void __launch_bounds__(kThreads) hc_mix_16_kernel(const float* __restrict__ h, const uint16_t* __restrict__ fn,
                                                              int hcdim, float eps, float* __restrict__ mixes) {
     const int m = blockIdx.x, t = blockIdx.y;
+    const bool reuse_w = (gridDim.y > 1u);
     const uint16_t* w = fn + (size_t) m * hcdim;
     const float* x = h + (size_t) t * hcdim;
     float acc = 0.0f, ss = 0.0f;
     for (int k = threadIdx.x * 4; k < hcdim; k += kThreads * 4) {
         const float4 hv = *(const float4*) (x + k);
-        const ushort4 wv = ld_cs_us4(w + k);
+        const ushort4 wv = reuse_w ? ld_ca_us4(w + k) : ld_cs_us4(w + k);
         acc += hv.x * hc_unpack16<kFP16>(wv.x) + hv.y * hc_unpack16<kFP16>(wv.y) +
                hv.z * hc_unpack16<kFP16>(wv.z) + hv.w * hc_unpack16<kFP16>(wv.w);
         ss += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
@@ -821,7 +873,7 @@ __global__ void __launch_bounds__(kThreads) hc_mix_split_16_kernel(const float* 
     float acc = 0.0f, ss = 0.0f;
     for (int k = threadIdx.x * 4; k < hcdim; k += kThreads * 4) {
         const float4 hv = *(const float4*) (x + k);
-        const ushort4 wv = ld_cs_us4(w + k);
+        const ushort4 wv = (kHc4 && gridDim.y > 1u) ? ld_ca_us4(w + k) : ld_cs_us4(w + k);
         acc += hv.x * hc_unpack16<kFP16>(wv.x) + hv.y * hc_unpack16<kFP16>(wv.y) +
                hv.z * hc_unpack16<kFP16>(wv.z) + hv.w * hc_unpack16<kFP16>(wv.w);
         ss += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
@@ -915,9 +967,10 @@ __global__ void __launch_bounds__(kThreads) gemv_f16_kernel(const uint16_t* __re
     if (row >= n) return;
     const uint16_t* w = W + (size_t) row * k;
     const float* xv = x + (size_t) t * k;
+    const bool reuse_w = (gridDim.y > 1u);
     float acc = 0.0f;
     for (int c = lane * 8; c < k; c += 32 * 8) {
-        const uint4 q = ld_cs_u4(w + c);
+        const uint4 q = reuse_w ? ld_ca_u4(w + c) : ld_cs_u4(w + c);
         const __half2* hp = (const __half2*) &q;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -945,8 +998,9 @@ __global__ void __launch_bounds__(kThreads) gemv_f16_rows_kernel(const uint16_t*
     float acc[kRowsT];
 #pragma unroll
     for (int t = 0; t < kRowsT; ++t) acc[t] = 0.0f;
+    const bool reuse_w = (gridDim.y > 1u);
     for (int c = lane * 8; c < k; c += 32 * 8) {
-        const uint4 q = ld_cs_u4(w + c);
+        const uint4 q = reuse_w ? ld_ca_u4(w + c) : ld_cs_u4(w + c);
         const __half2* hp = (const __half2*) &q;
         float xv[kRowsT][8];
 #pragma unroll
@@ -1033,9 +1087,10 @@ __global__ void __launch_bounds__(kThreads) gemv_f32_kernel(const float* __restr
     if (row >= n) return;
     const float4* w = (const float4*) (W + (size_t) row * k);
     const float4* xv = (const float4*) (x + (size_t) t * k);
+    const bool reuse_w = (gridDim.y > 1u);
     float acc = 0.0f;
     for (int c = lane; c < k / 4; c += 32) {
-        const float4 a = ld_cs_f4(w + c), b = xv[c];
+        const float4 a = reuse_w ? ld_ca_f4(w + c) : ld_cs_f4(w + c), b = xv[c];
         acc = fmaf(a.x, b.x, acc);
         acc = fmaf(a.y, b.y, acc);
         acc = fmaf(a.z, b.z, acc);
@@ -1053,9 +1108,10 @@ __global__ void __launch_bounds__(kThreads) gemv_bf16_f32_kernel(const uint16_t*
     if (row >= n) return;
     const uint2* w = (const uint2*) (W + (size_t) row * k);
     const float4* xv = (const float4*) (x + (size_t) t * k);
+    const bool reuse_w = (gridDim.y > 1u);
     float acc = 0.0f;
     for (int c = lane; c < k / 4; c += 32) {
-        const uint2 q = ld_cs_u2(w + c);
+        const uint2 q = reuse_w ? ld_ca_u2(w + c) : ld_cs_u2(w + c);
         const float4 b = xv[c];
         acc = fmaf(__uint_as_float(q.x << 16), b.x, acc);
         acc = fmaf(__uint_as_float(q.x & 0xffff0000u), b.y, acc);
@@ -3993,7 +4049,7 @@ __global__ void __launch_bounds__(kThreads) markov_kernel(float* __restrict__ lo
     const uint16_t* hr = H + (size_t) v * R;
     float a = 0.0f;
     for (int c = lane * 8; c < R; c += 32 * 8) {
-        const uint4 q = *(const uint4*) (hr + c);
+        const uint4 q = ld_cs_u4(hr + c);
         const __half2* hp = (const __half2*) &q;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -4046,7 +4102,7 @@ __global__ void __launch_bounds__(kThreads) markov_share_kernel(float* __restric
     const uint16_t* hr = H + (size_t) v * R;
     float a = 0.0f;
     for (int c = lane * 8; c < R; c += 32 * 8) {
-        const uint4 q = *(const uint4*) (hr + c);
+        const uint4 q = ld_cs_u4(hr + c);
         const __half2* hp = (const __half2*) &q;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -4146,7 +4202,7 @@ __global__ void __launch_bounds__(kThreads) markov_share_batch_kernel(
 #pragma unroll
     for (int s = 0; s < MAX_N; ++s) a[s] = 0.0f;
     for (int c = lane * 8; c < R; c += 32 * 8) {
-        const uint4 q = *(const uint4*) (hr + c);
+        const uint4 q = ld_cs_u4(hr + c);
         const __half2* hp = (const __half2*) &q;
         float2 fv[4];
 #pragma unroll
@@ -4182,7 +4238,7 @@ __global__ void __launch_bounds__(1024) argmax_share_batch_kernel(
         const int vn4 = vn >> 2;
         const float4* r4 = (const float4*) row;
         for (int q = threadIdx.x; q < vn4; q += blockDim.x) {
-            const float4 f = r4[q];
+            const float4 f = ld_cs_f4(r4 + q);
             const int b = q << 2;
             if (f.x > bv) bv = f.x, bi = b;
             if (f.y > bv) bv = f.y, bi = b + 1;
@@ -4190,12 +4246,12 @@ __global__ void __launch_bounds__(1024) argmax_share_batch_kernel(
             if (f.w > bv) bv = f.w, bi = b + 3;
         }
         for (int i = (vn4 << 2) + (int) threadIdx.x; i < vn; i += blockDim.x) {
-            const float x = row[i];
+            const float x = ld_cs_f32(row + i);
             if (x > bv) bv = x, bi = i;
         }
     } else {
         for (int i = threadIdx.x; i < vn; i += blockDim.x) {
-            const float x = row[i];
+            const float x = ld_cs_f32(row + i);
             if (x > bv) bv = x, bi = i;
         }
     }
@@ -5040,7 +5096,8 @@ __global__ void __launch_bounds__(kThreads) moe_combine_f4_kernel(float* __restr
         a.z = __fmaf_rn(wi, yv.z, a.z);
         a.w = __fmaf_rn(wi, yv.w, a.w);
     }
-    acc4[e4] = a;
+    if (gridDim.y >= 512u) st_cs_f4(acc4 + e4, a);
+    else acc4[e4] = a;
 }
 
 // 3-pass O(T*k) blocked moe_sort for prefill (T >= 256, 1 <= n_vs <= 1024; 0-ULP bit-exact ascending token order).
@@ -5639,7 +5696,8 @@ __global__ void __launch_bounds__(kThreads) hc_post_inplace_v4_kernel(const floa
             a.z = __fmaf_rn(c, rv[j].z, a.z);
             a.w = __fmaf_rn(c, rv[j].w, a.w);
         }
-        r4[(size_t) k * dim4 + e4] = a;
+        if (gridDim.y >= 128u) st_cs_f4(r4 + (size_t) k * dim4 + e4, a);
+        else r4[(size_t) k * dim4 + e4] = a;
     }
 }
 
@@ -5782,12 +5840,13 @@ __global__ void __launch_bounds__(1024) hc_msn_kernel(const HcMsn a) {
     float acc = 0.0f, sq = 0.0f;
     if (m < a.n_mix) {
         const float* xh = f.h + t * (size_t) hcdim;
+        const bool reuse_w = (gridDim.y > 1u);
         constexpr int kStep = kThreads * 4;
         if constexpr (WKind == 0) {
             const float* w = a.fn + (size_t) m * hcdim;
             for (int k = st * 4; k < hcdim; k += kStep) {
                 const float4 hv = *(const float4*) (xh + k);
-                const float4 wv = ld_cs_f4(w + k);
+                const float4 wv = reuse_w ? ld_ca_f4(w + k) : ld_cs_f4(w + k);
                 acc += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
                 sq += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
             }
@@ -5796,7 +5855,7 @@ __global__ void __launch_bounds__(1024) hc_msn_kernel(const HcMsn a) {
             constexpr bool kIsF16 = (WKind == 2);
             for (int k = st * 4; k < hcdim; k += kStep) {
                 const float4 hv = *(const float4*) (xh + k);
-                const ushort4 wv = ld_cs_us4(w16 + k);
+                const ushort4 wv = reuse_w ? ld_ca_us4(w16 + k) : ld_cs_us4(w16 + k);
                 acc += hv.x * hc_unpack16<kIsF16>(wv.x) + hv.y * hc_unpack16<kIsF16>(wv.y) +
                        hv.z * hc_unpack16<kIsF16>(wv.z) + hv.w * hc_unpack16<kIsF16>(wv.w);
                 sq += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
@@ -6051,6 +6110,7 @@ __global__ void __launch_bounds__(256) hc_msn_wide_kernel(const HcMsn a) {
     float acc[KCOLS];
 #pragma unroll
     for (int c = 0; c < KCOLS; ++c) acc[c] = 0.0f;
+    const bool reuse_w = (gridDim.y > 1u);
     float sq = 0.0f;
     if constexpr (WKind == 0) {
         for (int k = tid * 4; k < hcdim; k += 256 * 4) {
@@ -6060,7 +6120,7 @@ __global__ void __launch_bounds__(256) hc_msn_wide_kernel(const HcMsn a) {
             for (int c = 0; c < KCOLS; ++c) {
                 const int m = m0 + c;
                 if (m < a.n_mix) {
-                    const float4 wv = ld_cs_f4(a.fn + (size_t) m * hcdim + k);
+                    const float4 wv = reuse_w ? ld_ca_f4(a.fn + (size_t) m * hcdim + k) : ld_cs_f4(a.fn + (size_t) m * hcdim + k);
                     acc[c] += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
                 }
             }
@@ -6074,7 +6134,7 @@ __global__ void __launch_bounds__(256) hc_msn_wide_kernel(const HcMsn a) {
             for (int c = 0; c < KCOLS; ++c) {
                 const int m = m0 + c;
                 if (m < a.n_mix) {
-                    const ushort4 wv = ld_cs_us4(a.fn16 + (size_t) m * hcdim + k);
+                    const ushort4 wv = reuse_w ? ld_ca_us4(a.fn16 + (size_t) m * hcdim + k) : ld_cs_us4(a.fn16 + (size_t) m * hcdim + k);
                     acc[c] += hv.x * hc_unpack16<kIsF16>(wv.x) + hv.y * hc_unpack16<kIsF16>(wv.y) +
                               hv.z * hc_unpack16<kIsF16>(wv.z) + hv.w * hc_unpack16<kIsF16>(wv.w);
                 }

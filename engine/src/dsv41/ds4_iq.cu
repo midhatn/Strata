@@ -3906,6 +3906,13 @@ __device__ __forceinline__ uint16_t bsoa_ld_u16(const uint16_t* p, bool cache_w)
     return *p;
 #endif
 }
+__device__ __forceinline__ void bsoa_st_cs_f2(void* p, float2 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.global.cs.v2.f32 [%0], {%1,%2};" :: "l"(p), "f"(v.x), "f"(v.y));
+#else
+    *reinterpret_cast<float2*>(p) = v;
+#endif
+}
 
 __device__ __forceinline__ bool bsoa_group_of(const Args& a, int grp, const uint8_t*& blob, int& m0, int& m1) {
     if (a.grp_ptr == nullptr) {
@@ -4400,12 +4407,12 @@ iq_bsoa_regdirect_kernel(const SetArgs a, const int2* __restrict__ tiles, int ch
                 if (cn0 + 5 >= N_mat) continue;
                 const float* d = acc[im][in];
                 if (rm0 < rows) {
-                    *reinterpret_cast<float2*>(a.y + (size_t) (c0 + rm0) * (size_t) a.ldo + cn0 + 0) = make_float2(d[0], d[1]);
-                    *reinterpret_cast<float2*>(a.y + (size_t) (c0 + rm0) * (size_t) a.ldo + cn0 + 4) = make_float2(d[4], d[5]);
+                    bsoa_st_cs_f2(a.y + (size_t) (c0 + rm0) * (size_t) a.ldo + cn0 + 0, make_float2(d[0], d[1]));
+                    bsoa_st_cs_f2(a.y + (size_t) (c0 + rm0) * (size_t) a.ldo + cn0 + 4, make_float2(d[4], d[5]));
                 }
                 if (rm1 < rows) {
-                    *reinterpret_cast<float2*>(a.y + (size_t) (c0 + rm1) * (size_t) a.ldo + cn0 + 0) = make_float2(d[2], d[3]);
-                    *reinterpret_cast<float2*>(a.y + (size_t) (c0 + rm1) * (size_t) a.ldo + cn0 + 4) = make_float2(d[6], d[7]);
+                    bsoa_st_cs_f2(a.y + (size_t) (c0 + rm1) * (size_t) a.ldo + cn0 + 0, make_float2(d[2], d[3]));
+                    bsoa_st_cs_f2(a.y + (size_t) (c0 + rm1) * (size_t) a.ldo + cn0 + 4, make_float2(d[6], d[7]));
                 }
             }
         }
