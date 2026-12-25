@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cfloat>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -101,6 +102,16 @@ __device__ __forceinline__ uint4 ld_cs_u4(const void* p) {
     return v;
 #else
     return *reinterpret_cast<const uint4*>(p);
+#endif
+}
+__device__ __forceinline__ float4 ld_cs_f4(const void* p) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    float4 v;
+    asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
+    return v;
+#else
+    return *reinterpret_cast<const float4*>(p);
 #endif
 }
 __device__ __forceinline__ uint2 ld_cs_u2(const void* p) {
@@ -797,6 +808,208 @@ __global__ void __launch_bounds__(kThreads) gemv_bf16_f32_kernel(const uint16_t*
     acc = warp_sum(acc);
     if (lane == 0) y[(size_t) t * ldy + row] = acc;
 }
+
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+// Zero-barrier register-blocked router GEMV (0-ULP bitwise identical to 1x1 fmaf + warp_sum order; 0 SMEM, 0 spills).
+// Each warp computes R_WARP output rows x TILE_T tokens, streaming W via ld.global.cs and caching x in L1/L2 via __ldg.
+template <int R_WARP, int TILE_T, bool IS_BF16>
+__global__ void __launch_bounds__(256) gemv_regblock_kernel(
+    const void* __restrict__ W_raw, const float* __restrict__ x,
+    int n, int k, int T, float* __restrict__ y, int ldy) {
+    const int wp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r0 = ((int) blockIdx.x * 8 + wp) * R_WARP;
+    if (r0 >= n) return;
+    const int t0 = (int) blockIdx.y * TILE_T;
+    const int nt = min(TILE_T, T - t0);
+    const int k4 = k >> 2;
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+
+    float acc[R_WARP][TILE_T];
+#pragma unroll
+    for (int r = 0; r < R_WARP; ++r)
+#pragma unroll
+        for (int t = 0; t < TILE_T; ++t) acc[r][t] = 0.0f;
+
+    if (r0 + R_WARP <= n && nt == TILE_T) {
+        for (int c = lane; c < k4; c += 32) {
+            float4 bx[TILE_T];
+#pragma unroll
+            for (int t = 0; t < TILE_T; ++t) bx[t] = __ldg(x4 + (size_t) (t0 + t) * k4 + c);
+#pragma unroll
+            for (int r = 0; r < R_WARP; ++r) {
+                if constexpr (!IS_BF16) {
+                    const float4 a = ld_cs_f4(reinterpret_cast<const float*>(W_raw) + (size_t) (r0 + r) * k + (c << 2));
+#pragma unroll
+                    for (int t = 0; t < TILE_T; ++t) {
+                        acc[r][t] = fmaf(a.x, bx[t].x, acc[r][t]);
+                        acc[r][t] = fmaf(a.y, bx[t].y, acc[r][t]);
+                        acc[r][t] = fmaf(a.z, bx[t].z, acc[r][t]);
+                        acc[r][t] = fmaf(a.w, bx[t].w, acc[r][t]);
+                    }
+                } else {
+                    const uint2 q = ld_cs_u2(reinterpret_cast<const uint16_t*>(W_raw) + (size_t) (r0 + r) * k + (c << 2));
+                    const float w0 = __uint_as_float(q.x << 16);
+                    const float w1 = __uint_as_float(q.x & 0xffff0000u);
+                    const float w2 = __uint_as_float(q.y << 16);
+                    const float w3 = __uint_as_float(q.y & 0xffff0000u);
+#pragma unroll
+                    for (int t = 0; t < TILE_T; ++t) {
+                        acc[r][t] = fmaf(w0, bx[t].x, acc[r][t]);
+                        acc[r][t] = fmaf(w1, bx[t].y, acc[r][t]);
+                        acc[r][t] = fmaf(w2, bx[t].z, acc[r][t]);
+                        acc[r][t] = fmaf(w3, bx[t].w, acc[r][t]);
+                    }
+                }
+            }
+        }
+    } else {
+        for (int c = lane; c < k4; c += 32) {
+            float4 bx[TILE_T];
+#pragma unroll
+            for (int t = 0; t < TILE_T; ++t)
+                if (t < nt) bx[t] = __ldg(x4 + (size_t) (t0 + t) * k4 + c);
+#pragma unroll
+            for (int r = 0; r < R_WARP; ++r) {
+                if (r0 + r < n) {
+                    if constexpr (!IS_BF16) {
+                        const float4 a = ld_cs_f4(reinterpret_cast<const float*>(W_raw) + (size_t) (r0 + r) * k + (c << 2));
+#pragma unroll
+                        for (int t = 0; t < TILE_T; ++t)
+                            if (t < nt) {
+                                acc[r][t] = fmaf(a.x, bx[t].x, acc[r][t]);
+                                acc[r][t] = fmaf(a.y, bx[t].y, acc[r][t]);
+                                acc[r][t] = fmaf(a.z, bx[t].z, acc[r][t]);
+                                acc[r][t] = fmaf(a.w, bx[t].w, acc[r][t]);
+                            }
+                    } else {
+                        const uint2 q = ld_cs_u2(reinterpret_cast<const uint16_t*>(W_raw) + (size_t) (r0 + r) * k + (c << 2));
+                        const float w0 = __uint_as_float(q.x << 16);
+                        const float w1 = __uint_as_float(q.x & 0xffff0000u);
+                        const float w2 = __uint_as_float(q.y << 16);
+                        const float w3 = __uint_as_float(q.y & 0xffff0000u);
+#pragma unroll
+                        for (int t = 0; t < TILE_T; ++t)
+                            if (t < nt) {
+                                acc[r][t] = fmaf(w0, bx[t].x, acc[r][t]);
+                                acc[r][t] = fmaf(w1, bx[t].y, acc[r][t]);
+                                acc[r][t] = fmaf(w2, bx[t].z, acc[r][t]);
+                                acc[r][t] = fmaf(w3, bx[t].w, acc[r][t]);
+                            }
+                    }
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < R_WARP; ++r) {
+        if (r0 + r < n) {
+#pragma unroll
+            for (int t = 0; t < TILE_T; ++t) {
+                if (t < nt) {
+                    const float v = warp_sum(acc[r][t]);
+                    if (lane == 0) y[(size_t) (t0 + t) * ldy + (r0 + r)] = v;
+                }
+            }
+        }
+    }
+}
+
+// W-first register-blocked router GEMV (loads R_WARP rows of W first, streams x one token at a time; optimal for 4x8 BF16 T>=96 and 1x4 F32 T=5..15).
+template <int R_WARP, int TILE_T, bool IS_BF16>
+__global__ void __launch_bounds__(256) gemv_wfirst_kernel(
+    const void* __restrict__ W_raw, const float* __restrict__ x,
+    int n, int k, int T, float* __restrict__ y, int ldy) {
+    const int wp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r0 = ((int) blockIdx.x * 8 + wp) * R_WARP;
+    if (r0 >= n) return;
+    const int t0 = (int) blockIdx.y * TILE_T;
+    const int nt = min(TILE_T, T - t0);
+    const int k4 = k >> 2;
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+
+    float acc[R_WARP][TILE_T];
+#pragma unroll
+    for (int r = 0; r < R_WARP; ++r)
+#pragma unroll
+        for (int t = 0; t < TILE_T; ++t) acc[r][t] = 0.0f;
+
+    if (r0 + R_WARP <= n && nt == TILE_T) {
+        for (int c = lane; c < k4; c += 32) {
+            float4 wv[R_WARP];
+#pragma unroll
+            for (int r = 0; r < R_WARP; ++r) {
+                if constexpr (!IS_BF16) {
+                    wv[r] = ld_cs_f4(reinterpret_cast<const float*>(W_raw) + (size_t) (r0 + r) * k + (c << 2));
+                } else {
+                    const uint2 q = ld_cs_u2(reinterpret_cast<const uint16_t*>(W_raw) + (size_t) (r0 + r) * k + (c << 2));
+                    wv[r].x = __uint_as_float(q.x << 16);
+                    wv[r].y = __uint_as_float(q.x & 0xffff0000u);
+                    wv[r].z = __uint_as_float(q.y << 16);
+                    wv[r].w = __uint_as_float(q.y & 0xffff0000u);
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < TILE_T; ++t) {
+                const float4 bx = __ldg(x4 + (size_t) (t0 + t) * k4 + c);
+#pragma unroll
+                for (int r = 0; r < R_WARP; ++r) {
+                    acc[r][t] = fmaf(wv[r].x, bx.x, acc[r][t]);
+                    acc[r][t] = fmaf(wv[r].y, bx.y, acc[r][t]);
+                    acc[r][t] = fmaf(wv[r].z, bx.z, acc[r][t]);
+                    acc[r][t] = fmaf(wv[r].w, bx.w, acc[r][t]);
+                }
+            }
+        }
+    } else {
+        for (int c = lane; c < k4; c += 32) {
+            float4 wv[R_WARP];
+#pragma unroll
+            for (int r = 0; r < R_WARP; ++r) {
+                if (r0 + r < n) {
+                    if constexpr (!IS_BF16) {
+                        wv[r] = ld_cs_f4(reinterpret_cast<const float*>(W_raw) + (size_t) (r0 + r) * k + (c << 2));
+                    } else {
+                        const uint2 q = ld_cs_u2(reinterpret_cast<const uint16_t*>(W_raw) + (size_t) (r0 + r) * k + (c << 2));
+                        wv[r].x = __uint_as_float(q.x << 16);
+                        wv[r].y = __uint_as_float(q.x & 0xffff0000u);
+                        wv[r].z = __uint_as_float(q.y << 16);
+                        wv[r].w = __uint_as_float(q.y & 0xffff0000u);
+                    }
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < TILE_T; ++t) {
+                if (t < nt) {
+                    const float4 bx = __ldg(x4 + (size_t) (t0 + t) * k4 + c);
+#pragma unroll
+                    for (int r = 0; r < R_WARP; ++r) {
+                        if (r0 + r < n) {
+                            acc[r][t] = fmaf(wv[r].x, bx.x, acc[r][t]);
+                            acc[r][t] = fmaf(wv[r].y, bx.y, acc[r][t]);
+                            acc[r][t] = fmaf(wv[r].z, bx.z, acc[r][t]);
+                            acc[r][t] = fmaf(wv[r].w, bx.w, acc[r][t]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < R_WARP; ++r) {
+        if (r0 + r < n) {
+#pragma unroll
+            for (int t = 0; t < TILE_T; ++t) {
+                if (t < nt) {
+                    const float v = warp_sum(acc[r][t]);
+                    if (lane == 0) y[(size_t) (t0 + t) * ldy + (r0 + r)] = v;
+                }
+            }
+        }
+    }
+}
+#endif
 
 __global__ void __launch_bounds__(kThreads) bf16_to_f32_kernel(const uint16_t* __restrict__ src, float* __restrict__ dst,
                                                                size_t n) {
@@ -4714,15 +4927,61 @@ void gemv_f16_rows(const uint16_t* W, const float* x, size_t ldx, int n, int k, 
                                                                                                y, ldy);
 }
 
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+static bool gemv_tiled_enabled() {
+    static const bool on = []() {
+        const char* e = std::getenv("DS4_GEMV_TILED");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+#endif
+
 void gemv_f32(const float* W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s) {
 #if defined(STRATA_METAL)
     if (T > 0 && ::strata::dsv41::metal_host::gemv_f32(W, x, n, k, T, y, ldy)) return;
 #endif
-    if (T > 0) strata_ds4_launch(gemv_f32_kernel, dim3(cdiv(n, kThreads / 32), T), kThreads, 0, s, W, x, n, k, y, ldy);
+    if (T <= 0 || n <= 0) return;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    if (gemv_tiled_enabled() && k >= 4 && T >= 5) {
+        if (T <= 15) {
+            strata_ds4_launch(gemv_wfirst_kernel<1, 4, false>, dim3(cdiv(n, 8), cdiv(T, 4)), 256, 0, s,
+                              W, x, n, k, T, y, ldy);
+            return;
+        }
+        if (T <= 24) {
+            strata_ds4_launch(gemv_regblock_kernel<2, 4, false>, dim3(cdiv(n, 16), cdiv(T, 4)), 256, 0, s,
+                              W, x, n, k, T, y, ldy);
+            return;
+        }
+        strata_ds4_launch(gemv_regblock_kernel<2, 8, false>, dim3(cdiv(n, 16), cdiv(T, 8)), 256, 0, s,
+                          W, x, n, k, T, y, ldy);
+        return;
+    }
+#endif
+    strata_ds4_launch(gemv_f32_kernel, dim3(cdiv(n, kThreads / 32), T), kThreads, 0, s, W, x, n, k, y, ldy);
 }
 
 void gemv_bf16_f32(const uint16_t* W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s) {
-    if (T > 0) strata_ds4_launch(gemv_bf16_f32_kernel, dim3(cdiv(n, kThreads / 32), T), kThreads, 0, s, W, x, n, k, y, ldy);
+    if (T <= 0 || n <= 0) return;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    if (gemv_tiled_enabled() && k >= 4 && T >= 16) {
+        if (T <= 24) {
+            strata_ds4_launch(gemv_regblock_kernel<2, 4, true>, dim3(cdiv(n, 16), cdiv(T, 4)), 256, 0, s,
+                              W, x, n, k, T, y, ldy);
+            return;
+        }
+        if (T >= 96 && n >= 128) {
+            strata_ds4_launch(gemv_wfirst_kernel<4, 8, true>, dim3(cdiv(n, 32), cdiv(T, 8)), 256, 0, s,
+                              W, x, n, k, T, y, ldy);
+            return;
+        }
+        strata_ds4_launch(gemv_regblock_kernel<2, 8, true>, dim3(cdiv(n, 16), cdiv(T, 8)), 256, 0, s,
+                          W, x, n, k, T, y, ldy);
+        return;
+    }
+#endif
+    strata_ds4_launch(gemv_bf16_f32_kernel, dim3(cdiv(n, kThreads / 32), T), kThreads, 0, s, W, x, n, k, y, ldy);
 }
 
 void bf16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s) {
@@ -5677,13 +5936,89 @@ __global__ void __launch_bounds__(256, 4) bmax_warp_s1_kernel(
     if (tid == 0) mt.lb = prefix_s;
 }
 
+// Warp-register + SMEM ascending bitonic sort of Top-K selected indices (k <= 2048), reusing dead hist[2048] (0 B extra SMEM).
+// All strides <= 16 run purely in warp registers via __shfl_xor_sync (0 barriers, 0 SMEM); only cross-warp strides >= 32 hit SMEM.
+__device__ __forceinline__ int warp_bitonic_merge32(int v, int lane, bool asc) {
+#pragma unroll
+    for (int st = 16; st >= 1; st >>= 1) {
+        const int other = __shfl_xor_sync(0xffffffffu, v, st);
+        const bool want_max = (((lane & st) != 0) == asc);
+        v = want_max ? max(v, other) : min(v, other);
+    }
+    return v;
+}
+
+__device__ __forceinline__ int warp_bitonic_sort32(int v, int lane, bool final_asc) {
+#pragma unroll
+    for (int sz = 2; sz <= 16; sz <<= 1) {
+        const bool sub_asc = ((lane & sz) == 0);
+#pragma unroll
+        for (int st = sz >> 1; st >= 1; st >>= 1) {
+            const int other = __shfl_xor_sync(0xffffffffu, v, st);
+            const bool want_max = (((lane & st) != 0) == sub_asc);
+            v = want_max ? max(v, other) : min(v, other);
+        }
+    }
+    return warp_bitonic_merge32(v, lane, final_asc);
+}
+
+template <int NT>
+__device__ __forceinline__ void sort_topk_smem(int* o, int k, unsigned* hist_u32, int tid) {
+    if (k <= 1 || k > 2048) return;
+    int np = 32;
+    while (np < k) np <<= 1;
+    int* sbuf = reinterpret_cast<int*>(hist_u32);
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    constexpr int kWarps = NT >> 5;
+
+    __syncthreads();
+    for (int base = wid * 32; base < np; base += kWarps * 32) {
+        const int idx = base + lane;
+        int v = (idx < k) ? o[idx] : INT_MAX;
+        v = warp_bitonic_sort32(v, lane, (np == 32) ? true : ((base & 32) == 0));
+        if (np == 32) {
+            if (idx < k) o[idx] = v;
+        } else {
+            sbuf[idx] = v;
+        }
+    }
+    if (np == 32) return;
+    __syncthreads();
+
+    for (int size = 64; size <= np; size <<= 1) {
+        for (int stride = size >> 1; stride >= 32; stride >>= 1) {
+            const int smask = stride - 1;
+            for (int idx = tid; idx < (np >> 1); idx += NT) {
+                const int pos = ((idx & ~smask) << 1) | (idx & smask);
+                const int partner = pos + stride;
+                const bool asc = ((pos & size) == 0);
+                const int a = sbuf[pos], b = sbuf[partner];
+                if ((a > b) == asc) { sbuf[pos] = b; sbuf[partner] = a; }
+            }
+            __syncthreads();
+        }
+        for (int base = wid * 32; base < np; base += kWarps * 32) {
+            const int idx = base + lane;
+            const bool asc = ((base & size) == 0);
+            const int v = warp_bitonic_merge32(sbuf[idx], lane, asc);
+            if (size == np) {
+                if (idx < k) o[idx] = v;
+            } else {
+                sbuf[idx] = v;
+            }
+        }
+        if (size < np) __syncthreads();
+    }
+}
+
 template <int LG, int M>
 __global__ void __launch_bounds__(256, 4) bmax_warp_s2_kernel(
     const float* __restrict__ vals, long long stride, Rows r,
     const int* __restrict__ cand, int cand_stride, int blk,
     int p_grid, const unsigned* __restrict__ g_bmax_all, Meta* __restrict__ meta_raw,
     uint32_t* __restrict__ cand_u_all, int* __restrict__ cand_i_all,
-    int* __restrict__ out, int out_stride) {
+    int* __restrict__ out, int out_stride, int sort_out) {
     __shared__ unsigned hist[2048];
     __shared__ unsigned wsum[8];
     __shared__ uint32_t prefix_s, mask_s;
@@ -5705,8 +6040,10 @@ __global__ void __launch_bounds__(256, 4) bmax_warp_s2_kernel(
     const int* cd = cand != nullptr ? cand + (size_t) t * cand_stride : nullptr;
 
     if (k >= n) {
-        if (cta == 0)
+        if (cta == 0) {
             for (int i = tid; i < n; i += 256) o[i] = cd != nullptr ? cd[i / blk] * blk + i % blk : i;
+            if (sort_out && cd != nullptr) sort_topk_smem<256>(o, n, hist, tid);
+        }
         return;
     }
 
@@ -5784,6 +6121,7 @@ __global__ void __launch_bounds__(256, 4) bmax_warp_s2_kernel(
             if (slot >= 0) o[slot] = cd != nullptr ? cd[idx / blk] * blk + idx % blk : idx;
             __syncthreads();
         }
+        if (sort_out) sort_topk_smem<256>(o, k, hist, tid);
         return;
     }
 
@@ -5861,6 +6199,7 @@ __global__ void __launch_bounds__(256, 4) bmax_warp_s2_kernel(
     const unsigned eq_tot = mt.eq_cnt;
     if (tid == 0) mt.done2 = 0u;
 
+    do {
     if ((int) gt_tot < k) {
         for (int i = tid; i < (int) gt_tot; i += 256) {
             const int ii = ci[i];
@@ -5872,7 +6211,7 @@ __global__ void __launch_bounds__(256, 4) bmax_warp_s2_kernel(
                 const int ii = ci[kBmaxGtCap + i];
                 o[(int) gt_tot + i] = cd != nullptr ? cd[ii / blk] * blk + ii % blk : ii;
             }
-            return;
+            break;
         }
         if ((int) eq_tot <= kBmaxEqCap) {
             for (int i = tid; i < 2048; i += 256) hist[i] = 0u;
@@ -5914,7 +6253,7 @@ __global__ void __launch_bounds__(256, 4) bmax_warp_s2_kernel(
                     o[slot] = cd != nullptr ? cd[ii / blk] * blk + ii % blk : ii;
                 }
             }
-            return;
+            break;
         }
         if (tid == 0) cnt_eq = 0u;
         __syncthreads();
@@ -5945,7 +6284,7 @@ __global__ void __launch_bounds__(256, 4) bmax_warp_s2_kernel(
             }
             __syncthreads();
         }
-        return;
+        break;
     }
 
     if (gt_tot <= (unsigned) kBmaxGtCap) {
@@ -5955,7 +6294,7 @@ __global__ void __launch_bounds__(256, 4) bmax_warp_s2_kernel(
                 const int ii = ci[i];
                 o[i] = cd != nullptr ? cd[ii / blk] * blk + ii % blk : ii;
             }
-            return;
+            break;
         }
         for (int i = tid; i < 2048; i += 256) hist[i] = 0u;
         if (tid == 0) { prefix_s = 0u; mask_s = 0u; remaining_s = k; cnt_gt = 0u; cnt_eq = 0u; }
@@ -6064,7 +6403,7 @@ __global__ void __launch_bounds__(256, 4) bmax_warp_s2_kernel(
                 }
             }
         }
-        return;
+        break;
     }
 
     for (int i = tid; i < 2048; i += 256) hist[i] = 0u;
@@ -6135,13 +6474,15 @@ __global__ void __launch_bounds__(256, 4) bmax_warp_s2_kernel(
         if (slot >= 0) o[slot] = cd != nullptr ? cd[idx / blk] * blk + idx % blk : idx;
         __syncthreads();
     }
+    } while (0);
+    if (sort_out) sort_topk_smem<256>(o, k, hist, tid);
 }
 
 template <bool K_LARGE>
 __global__ void __launch_bounds__(512, 2) topk_single_v2_kernel(
     const float* __restrict__ vals, long long stride, Rows r,
     const int* __restrict__ cand, int cand_stride, int blk,
-    int* __restrict__ out, int out_stride) {
+    int* __restrict__ out, int out_stride, int sort_out) {
     constexpr int kCap = K_LARGE ? 4096 : 2048;
     __shared__ uint32_t cand_u[kCap];
     __shared__ int cand_i[kCap];
@@ -6166,6 +6507,7 @@ __global__ void __launch_bounds__(512, 2) topk_single_v2_kernel(
 
     if (k >= n) {
         for (int i = tid; i < n; i += 512) o[i] = cd != nullptr ? cd[i / blk] * blk + i % blk : i;
+        if (sort_out && cd != nullptr) sort_topk_smem<512>(o, n, hist, tid);
         return;
     }
 
@@ -6407,6 +6749,7 @@ __global__ void __launch_bounds__(512, 2) topk_single_v2_kernel(
                 }
             }
         }
+        if (sort_out) sort_topk_smem<512>(o, k, hist, tid);
         return;
     }
 
@@ -6477,6 +6820,15 @@ __global__ void __launch_bounds__(512, 2) topk_single_v2_kernel(
         if (slot >= 0) o[slot] = cd != nullptr ? cd[idx / blk] * blk + idx % blk : idx;
         __syncthreads();
     }
+    if (sort_out) sort_topk_smem<512>(o, k, hist, tid);
+}
+
+static bool sort_enabled() {
+    static const bool on = []() {
+        const char* e = std::getenv("DS4_TOPK_SORT");
+        return e != nullptr && std::strcmp(e, "0") != 0;
+    }();
+    return on;
 }
 
 static void v2_carveout_init() {
@@ -6497,12 +6849,13 @@ static void launch_single_v2(const float* vals, long long stride, int T, const R
                              const int* cand, int cand_stride, int blk, int* out, int out_stride,
                              int k_max, cudaStream_t s) {
     v2_carveout_init();
+    const int so = sort_enabled() ? 1 : 0;
     if (k_max >= 1024)
         strata_ds4_launch(topk_single_v2_kernel<true>, (unsigned) T, 512, 0, s, vals, stride, r, cand, cand_stride, blk,
-                          out, out_stride);
+                          out, out_stride, so);
     else
         strata_ds4_launch(topk_single_v2_kernel<false>, (unsigned) T, 512, 0, s, vals, stride, r, cand, cand_stride, blk,
-                          out, out_stride);
+                          out, out_stride, so);
 }
 
 static bool launch_bmax_strip(const Scratch& sc, const float* vals, long long stride, int T, const Rows& r,
@@ -6510,12 +6863,13 @@ static bool launch_bmax_strip(const Scratch& sc, const float* vals, long long st
                               int n_max, int k_max, cudaStream_t s) {
     if (n_max < 32768 || k_max <= 0 || k_max > 2048) return false;
     const int sm = std::max(1, sm_count());
+    const int so = sort_enabled() ? 1 : 0;
     if (n_max >= 524288) {
         const int p = std::min(512, std::min(2 * sm, std::max(8, (2 * sm + T - 1) / T)));
         strata_ds4_launch(bmax_warp_s1_kernel<32, 4096>, dim3((unsigned) p, (unsigned) T), 256, 0, s,
                           vals, stride, r, p, sc.hist, sc.meta);
         strata_ds4_launch(bmax_warp_s2_kernel<32, 4096>, dim3((unsigned) p, (unsigned) T), 256, 0, s,
-                          vals, stride, r, cand, cand_stride, blk, p, sc.hist, sc.meta, sc.cand_u, sc.cand_i, out, out_stride);
+                          vals, stride, r, cand, cand_stride, blk, p, sc.hist, sc.meta, sc.cand_u, sc.cand_i, out, out_stride, so);
         return true;
     }
     if (n_max >= 262144 && k_max <= 1024) {
@@ -6523,7 +6877,7 @@ static bool launch_bmax_strip(const Scratch& sc, const float* vals, long long st
         strata_ds4_launch(bmax_warp_s1_kernel<32, 2048>, dim3((unsigned) p, (unsigned) T), 256, 0, s,
                           vals, stride, r, p, sc.hist, sc.meta);
         strata_ds4_launch(bmax_warp_s2_kernel<32, 2048>, dim3((unsigned) p, (unsigned) T), 256, 0, s,
-                          vals, stride, r, cand, cand_stride, blk, p, sc.hist, sc.meta, sc.cand_u, sc.cand_i, out, out_stride);
+                          vals, stride, r, cand, cand_stride, blk, p, sc.hist, sc.meta, sc.cand_u, sc.cand_i, out, out_stride, so);
         return true;
     }
     if (n_max >= 131072) {
@@ -6531,7 +6885,7 @@ static bool launch_bmax_strip(const Scratch& sc, const float* vals, long long st
         strata_ds4_launch(bmax_warp_s1_kernel<8, 4096>, dim3((unsigned) p, (unsigned) T), 256, 0, s,
                           vals, stride, r, p, sc.hist, sc.meta);
         strata_ds4_launch(bmax_warp_s2_kernel<8, 4096>, dim3((unsigned) p, (unsigned) T), 256, 0, s,
-                          vals, stride, r, cand, cand_stride, blk, p, sc.hist, sc.meta, sc.cand_u, sc.cand_i, out, out_stride);
+                          vals, stride, r, cand, cand_stride, blk, p, sc.hist, sc.meta, sc.cand_u, sc.cand_i, out, out_stride, so);
         return true;
     }
     if (k_max > 1024) {
@@ -6540,21 +6894,21 @@ static bool launch_bmax_strip(const Scratch& sc, const float* vals, long long st
             strata_ds4_launch(bmax_warp_s1_kernel<4, 4096>, dim3((unsigned) p, (unsigned) T), 256, 0, s,
                               vals, stride, r, p, sc.hist, sc.meta);
             strata_ds4_launch(bmax_warp_s2_kernel<4, 4096>, dim3((unsigned) p, (unsigned) T), 256, 0, s,
-                              vals, stride, r, cand, cand_stride, blk, p, sc.hist, sc.meta, sc.cand_u, sc.cand_i, out, out_stride);
+                              vals, stride, r, cand, cand_stride, blk, p, sc.hist, sc.meta, sc.cand_u, sc.cand_i, out, out_stride, so);
             return true;
         }
         const int p = std::min(32, std::max(4, (sm + T - 1) / T));
         strata_ds4_launch(bmax_warp_s1_kernel<2, 4096>, dim3((unsigned) p, (unsigned) T), 256, 0, s,
                           vals, stride, r, p, sc.hist, sc.meta);
         strata_ds4_launch(bmax_warp_s2_kernel<2, 4096>, dim3((unsigned) p, (unsigned) T), 256, 0, s,
-                          vals, stride, r, cand, cand_stride, blk, p, sc.hist, sc.meta, sc.cand_u, sc.cand_i, out, out_stride);
+                          vals, stride, r, cand, cand_stride, blk, p, sc.hist, sc.meta, sc.cand_u, sc.cand_i, out, out_stride, so);
         return true;
     }
     const int p = std::min(32, std::max(4, (64 + T - 1) / T));
     strata_ds4_launch(bmax_warp_s1_kernel<4, 2048>, dim3((unsigned) p, (unsigned) T), 256, 0, s,
                       vals, stride, r, p, sc.hist, sc.meta);
     strata_ds4_launch(bmax_warp_s2_kernel<4, 2048>, dim3((unsigned) p, (unsigned) T), 256, 0, s,
-                      vals, stride, r, cand, cand_stride, blk, p, sc.hist, sc.meta, sc.cand_u, sc.cand_i, out, out_stride);
+                      vals, stride, r, cand, cand_stride, blk, p, sc.hist, sc.meta, sc.cand_u, sc.cand_i, out, out_stride, so);
     return true;
 }
 
