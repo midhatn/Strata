@@ -262,11 +262,35 @@ void test_kv_host_cache_lifecycle() {
 
 }  // namespace
 
+void test_swa_boundaries() {
+    // Ring valid rows
+    CHECK(swa_valid_ring_rows(0, 128) == 0);
+    CHECK(swa_valid_ring_rows(50, 128) == 50);
+    CHECK(swa_valid_ring_rows(128, 128) == 128);
+    CHECK(swa_valid_ring_rows(5000, 128) == 128);
+
+    // Partial compressor group used rows (tail [rem, ratio) must be zeroed)
+    CHECK(swa_comp_used_rows(0, 4) == 0);
+    CHECK(swa_comp_used_rows(1, 4) == 1);
+    CHECK(swa_comp_used_rows(3, 4) == 3);
+    CHECK(swa_comp_used_rows(4, 4) == 0);
+    CHECK(swa_comp_used_rows(17, 4) == 1);
+    CHECK(swa_comp_used_rows(17, 1) == 0);
+
+    // Live prefix alignment with both power-of-2 and non-divisor ratios (exact LCM!)
+    CHECK(swa_live_prefix_align(50, {1, 2, 4}) == 48);
+    CHECK(swa_live_prefix_align(50, {2, 3, 4}) == 48);   // lcm(2,3,4)=12 -> 48
+    CHECK(swa_live_prefix_align(55, {2, 3, 4}) == 48);   // lcm=12 -> 48, NOT 52!
+    CHECK(swa_live_prefix_align(11, {2, 3, 4}) == 0);
+    CHECK(swa_live_prefix_align(60, {1, 1}) == 60);
+}
+
 int main() {
     test_budget_clamp();
     test_multimodal_prefix_cap();
     test_pinned_huge_buf();
     test_kv_host_cache_lifecycle();
+    test_swa_boundaries();
     std::printf("ds4_kv_host_pool_test: ALL PASS\n");
     return 0;
 }

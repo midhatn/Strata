@@ -102,6 +102,40 @@ inline bool kv_host_should_skip_store(bool explicit_store, size_t uncopied_cpu, 
     return all_tp2 || !expert_cache || kv_host_gb > 0.0;
 }
 
+// Sliding-window ring & partial-compressor-group boundary helpers (SWA correctness invariants).
+// Valid ring rows in [0, win): when pos < win, slots [pos, win) are unwritten and must be zeroed.
+inline int64_t swa_valid_ring_rows(int64_t pos, int64_t win) {
+    if (pos <= 0 || win <= 0) return 0;
+    return pos < win ? pos : win;
+}
+
+// First unwritten partial-compressor slot index in [0, ratio) at `pos`; slots [rem, ratio) must be zeroed
+// whenever `ratio > 1 && rem < ratio` (when rem == 0, the full partial buffer [0, ratio) is unwritten).
+inline int swa_comp_used_rows(int64_t pos, int ratio) {
+    if (ratio <= 1 || pos <= 0) return 0;
+    return (int) (pos % (int64_t) ratio);
+}
+
+// Align a shorter live SWA prefix hit `limit` (when src_pos <= win) down to an exact common multiple
+// of all layer compression ratios so every layer's partial compressor group starts cleanly at slot 0.
+inline int64_t swa_live_prefix_align(int64_t limit, const std::vector<int>& ratios) {
+    if (limit <= 0) return 0;
+    int64_t lcm_r = 1;
+    for (int r : ratios) {
+        if (r <= 1) continue;
+        int64_t a = lcm_r, b = r;
+        while (b != 0) {
+            const int64_t t = a % b;
+            a = b;
+            b = t;
+        }
+        const int64_t step = r / a;
+        if (lcm_r > std::numeric_limits<int64_t>::max() / step) return 0;
+        lcm_r *= step;
+    }
+    return (limit / lcm_r) * lcm_r;
+}
+
 // Exact longest prefix length c <= max_len where tokens[0..c) match AND every picture span
 // starting before c matches on (start, hash, hash_kind) and lies completely within [0, c).
 inline size_t multimodal_prefix_cap(const std::vector<int32_t>& saved_toks,

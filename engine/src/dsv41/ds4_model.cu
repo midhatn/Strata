@@ -14,6 +14,7 @@
 // and after the last layer logits = head(rmsnorm(sum_s pre[s] h[s])).
 #include "ds4_marks.hpp"
 #include "ds4_kv_subarena.hpp"
+#include "ds4_d2h_guard.cuh"
 #include "ds4_mtp_graph_policy.hpp"
 #include "ds4_ring_link.hpp"
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
@@ -2963,7 +2964,7 @@ struct Model::Impl {
         ds4_metal_flush();   // (the residual stream is read back here: commit the batched dispatches first)
         cudaDeviceSynchronize();
 #endif
-        cudaMemcpyAsync(v.data(), h, v.size() * 4, cudaMemcpyDeviceToHost, d.st);
+        strata::ds4::safe_d2h_async(v.data(), h, v.size() * 4, d.st);
         cudaStreamSynchronize(d.st);
         std::lock_guard<std::mutex> lk(dump_mu);
         const int64_t hdr[3] = {il, p0, T};
@@ -2990,7 +2991,7 @@ struct Model::Impl {
         ds4_metal_flush();
         cudaDeviceSynchronize();   // (the batched dispatches have finished before the read)
 #endif
-        cudaMemcpyAsync(v.data(), dev, nbytes, cudaMemcpyDeviceToHost, d.st);
+        strata::ds4::safe_d2h_async(v.data(), dev, nbytes, d.st);
         cudaStreamSynchronize(d.st);
         dump_sub_host(name, il, p0, T, v.data(), nbytes);
     }
@@ -6113,6 +6114,8 @@ struct Model::Impl {
                         const size_t roff = (size_t) st_first * d.tail_step;
                         const size_t rlen = (size_t) (d.tail_k - st_first) * d.tail_step;
                         cudaSetDevice(d.id);
+                        const bool tb_unpinned = (di >= tail_bak_pinned.size() || tail_bak_pinned[di] <= 0);
+                        if (tb_unpinned) (void) strata::ds4::wait_stream_outside_driver(d.st);
                         if (cudaMemcpyAsync(d.tail_bak + (roff - base_b0), d.tail + roff, rlen,
                                             cudaMemcpyDeviceToHost, d.st) == cudaSuccess) {
                             snap_devs.push_back({di, st_first});
@@ -11974,13 +11977,14 @@ struct Model::Impl {
         const std::vector<int32_t>& s_toks = is_b ? toks : sqs[(size_t) src_seq].toks;
         if (s_pos <= 0 || (int64_t) s_toks.size() != s_pos) return 0;
         const int64_t lim = std::min(limit, s_pos);
-        int64_t max_r = 1;
-        for (const Layer& l : L) if (l.ratio > max_r) max_r = l.ratio;
         int64_t best = 0;
         if (lim == s_pos) {
             best = lim;
         } else if (s_pos <= (int64_t) g.win) {
-            const int64_t cand_live = (lim / max_r) * max_r;
+            std::vector<int> rs;
+            rs.reserve(L.size());
+            for (const Layer& l : L) if (l.c_kv != nullptr && l.ratio > 1) rs.push_back(l.ratio);
+            const int64_t cand_live = strata::ds4::swa_live_prefix_align(lim, rs);
             if (cand_live > 0) best = cand_live;
         }
         auto try_ck = [&](const Check& c) {
@@ -11998,13 +12002,14 @@ struct Model::Impl {
         const SeqState& S = sqs[(size_t) src_seq];
         if (S.pos <= 0 || (int64_t) S.toks.size() != S.pos) return 0;
         const int64_t lim = std::min(limit, S.pos);
-        int64_t max_r = 1;
-        for (const Layer& l : L) if (l.ratio > max_r) max_r = l.ratio;
         int64_t live_pos = 0;
         if (lim == S.pos) {
             live_pos = lim;
         } else if (S.pos <= (int64_t) g.win) {
-            const int64_t cand_live = (lim / max_r) * max_r;
+            std::vector<int> rs;
+            rs.reserve(L.size());
+            for (const Layer& l : L) if (l.c_kv != nullptr && l.ratio > 1) rs.push_back(l.ratio);
+            const int64_t cand_live = strata::ds4::swa_live_prefix_align(lim, rs);
             if (cand_live > 0) live_pos = cand_live;
         }
         const Check* best_ck = nullptr;
@@ -12042,8 +12047,12 @@ struct Model::Impl {
                 const size_t k = (size_t) sq_base[i] + (size_t) m;
                 cudaSetDevice(d.id);
                 if (use_ck) {
-                    if (cudaMemcpyAsync(lm.win, best_ck->win[i].data(), full_wb, cudaMemcpyHostToDevice, d.st) != cudaSuccess) {
+                    if (cudaMemcpyAsync(lm.win, best_ck->win[i].data(), copy_wb, cudaMemcpyHostToDevice, d.st) != cudaSuccess) {
                         err = "seq_copy_prefix: win H2D failed";
+                        return fail_clean();
+                    }
+                    if (copy_wb < full_wb && cudaMemsetAsync(lm.win + copy_wb, 0, full_wb - copy_wb, d.st) != cudaSuccess) {
+                        err = "seq_copy_prefix: win zero failed";
                         return fail_clean();
                     }
                     if (lm.c_kv != nullptr) {
@@ -12052,6 +12061,18 @@ struct Model::Impl {
                             cudaMemcpyAsync(lm.c_score, best_ck->comp[2 * i + 1].data(), cb, cudaMemcpyHostToDevice, d.st) != cudaSuccess) {
                             err = "seq_copy_prefix: comp H2D failed";
                             return fail_clean();
+                        }
+                        if (lm.ratio > 1) {
+                            const int rem = strata::ds4::swa_comp_used_rows(n_pos, lm.ratio);
+                            if (rem < lm.ratio) {
+                                const size_t zoff = (size_t) rem * (size_t) g.hd;
+                                const size_t zbytes = (size_t) (lm.ratio - rem) * (size_t) g.hd * sizeof(float);
+                                if (cudaMemsetAsync(lm.c_kv + zoff, 0, zbytes, d.st) != cudaSuccess ||
+                                    cudaMemsetAsync(lm.c_score + zoff, 0, zbytes, d.st) != cudaSuccess) {
+                                    err = "seq_copy_prefix: comp zero-tail failed";
+                                    return fail_clean();
+                                }
+                            }
                         }
                     }
                 } else {
@@ -12072,6 +12093,18 @@ struct Model::Impl {
                                 cudaMemcpyAsync(lm.c_score, S.c_score[k], cb, cudaMemcpyDeviceToDevice, d.st) != cudaSuccess) {
                                 err = "seq_copy_prefix: comp D2D failed";
                                 return fail_clean();
+                            }
+                            if (lm.ratio > 1) {
+                                const int rem = strata::ds4::swa_comp_used_rows(n_pos, lm.ratio);
+                                if (rem < lm.ratio) {
+                                    const size_t zoff = (size_t) rem * (size_t) g.hd;
+                                    const size_t zbytes = (size_t) (lm.ratio - rem) * (size_t) g.hd * sizeof(float);
+                                    if (cudaMemsetAsync(lm.c_kv + zoff, 0, zbytes, d.st) != cudaSuccess ||
+                                        cudaMemsetAsync(lm.c_score + zoff, 0, zbytes, d.st) != cudaSuccess) {
+                                        err = "seq_copy_prefix: comp zero-tail failed";
+                                        return fail_clean();
+                                    }
+                                }
                             }
                         } else {
                             if (cudaMemsetAsync(lm.c_kv, 0, cb, d.st) != cudaSuccess ||
@@ -12588,10 +12621,15 @@ struct Model::Impl {
         c.pos = pos;
         c.win.resize(L.size());
         c.comp.resize(L.size() * 2);
+        std::vector<bool> drained(devs.size(), false);
         for (size_t i = 0; i < L.size(); ++i) {
             Layer& l = L[i];
             Dev& d = devs[(size_t) l.dev];
             cudaSetDevice(d.id);
+            if (!drained[(size_t) l.dev]) {
+                (void) strata::ds4::wait_stream_outside_driver(d.st);
+                drained[(size_t) l.dev] = true;
+            }
             c.win[i].resize((size_t) g.win * win_rb());
             cudaMemcpyAsync(c.win[i].data(), l.win, c.win[i].size(), cudaMemcpyDeviceToHost, d.st);
             if (l.c_kv) {
@@ -12606,11 +12644,14 @@ struct Model::Impl {
             cudaSetDevice(d.id);
             cudaStreamSynchronize(d.st);
         }
-        // Zero unwritten compressor partial-group slots [pos % ratio, ratio) so checkpoints never carry stale floats.
+        // Zero unwritten ring tail [pos, win) and partial-group slots [pos % ratio, ratio).
+        const size_t valid_wb = (size_t) strata::ds4::swa_valid_ring_rows(pos, g.win) * win_rb();
+        const size_t full_wb = (size_t) g.win * win_rb();
         for (size_t i = 0; i < L.size(); ++i) {
+            if (valid_wb < full_wb) std::memset(c.win[i].data() + valid_wb, 0, full_wb - valid_wb);
             const Layer& l = L[i];
             if (l.c_kv == nullptr || l.ratio <= 1) continue;
-            const int rem = (int) (pos % (int64_t) l.ratio);
+            const int rem = strata::ds4::swa_comp_used_rows(pos, l.ratio);
             if (rem < l.ratio) {
                 const size_t zoff = (size_t) rem * (size_t) g.hd;
                 const size_t zcnt = (size_t) (l.ratio - rem) * (size_t) g.hd;
@@ -12711,7 +12752,10 @@ struct Model::Impl {
                 Layer& l = member(L[i], m);
                 Dev& d = devs[(size_t) l.dev];
                 cudaSetDevice(d.id);
-                cudaMemcpyAsync(l.win, c.win[i].data(), c.win[i].size(), cudaMemcpyHostToDevice, d.st);
+                const size_t full_wb = c.win[i].size();
+                const size_t valid_wb = std::min(full_wb, (size_t) strata::ds4::swa_valid_ring_rows(c.pos, g.win) * win_rb());
+                if (valid_wb > 0) cudaMemcpyAsync(l.win, c.win[i].data(), valid_wb, cudaMemcpyHostToDevice, d.st);
+                if (valid_wb < full_wb) cudaMemsetAsync(l.win + valid_wb, 0, full_wb - valid_wb, d.st);
                 if (l.c_kv) {
                     cudaMemcpyAsync(l.c_kv, c.comp[2 * i].data(), c.comp[2 * i].size() * 4, cudaMemcpyHostToDevice, d.st);
                     cudaMemcpyAsync(l.c_score, c.comp[2 * i + 1].data(), c.comp[2 * i + 1].size() * 4,
@@ -12884,6 +12928,7 @@ struct Model::Impl {
         put(id.data(), (size_t) il);
         put(&n, 8);
         put(toks.data(), (size_t) n * 4);
+        const bool dst_pageable = strata::ds4::d2h_ptr_is_pageable(dst);
         std::vector<bool> dev_busy(devs.size(), false);
         std::vector<bool> dev_synced(devs.size(), false);
         auto sync_busy = [&]() -> bool {
@@ -12905,19 +12950,25 @@ struct Model::Impl {
         auto ensure_synced = [&](size_t di) {
             if (!dev_synced[di]) {
                 cudaSetDevice(devs[di].id);
-                (void) cudaStreamSynchronize(devs[di].st);
+                (void) strata::ds4::wait_stream_outside_driver(devs[di].st);
                 dev_synced[di] = true;
             }
         };
+        auto ensure_d2h_ready = [&](size_t di) {
+            if (dst_pageable) ensure_synced(di);
+        };
+        std::vector<size_t> lay_win_off(L.size(), 0), lay_comp_off(L.size(), 0);
         for (size_t i = 0; i < L.size(); ++i) {
             const Layer& l = L[i];
             const Dev& d = devs[(size_t) l.dev];
             const uint64_t wb = (uint64_t) g.win * win_rb();
             put(&wb, 8);
+            lay_win_off[i] = off;
             if (at_mark != nullptr) {
                 std::memcpy(p + off, at_mark->win[i].data(), (size_t) wb);
             } else {
                 cudaSetDevice(d.id);
+                ensure_d2h_ready((size_t) l.dev);
                 if (cudaMemcpyAsync(p + off, l.win, (size_t) wb, cudaMemcpyDeviceToHost, d.st) != cudaSuccess) {
                     err = l.name + "window ring: " + cudaGetErrorString(cudaGetLastError());
                     (void) sync_busy();
@@ -12930,11 +12981,13 @@ struct Model::Impl {
             put(&cn, 8);
             if (cn > 0) {
                 const size_t cb = (size_t) cn * 4;
+                lay_comp_off[i] = off;
                 if (at_mark != nullptr) {
                     std::memcpy(p + off, at_mark->comp[2 * i].data(), cb);
                     std::memcpy(p + off + cb, at_mark->comp[2 * i + 1].data(), cb);
                 } else {
                     cudaSetDevice(d.id);
+                    ensure_d2h_ready((size_t) l.dev);
                     if (cudaMemcpyAsync(p + off, l.c_kv, cb, cudaMemcpyDeviceToHost, d.st) != cudaSuccess ||
                         cudaMemcpyAsync(p + off + cb, l.c_score, cb, cudaMemcpyDeviceToHost, d.st) != cudaSuccess) {
                         err = l.name + "compressor's group: " + cudaGetErrorString(cudaGetLastError());
@@ -12973,6 +13026,7 @@ struct Model::Impl {
             if (pfx_r > 0) {
                 const size_t pcb = (size_t) pfx_r * ckv_rb(), pib = (size_t) pfx_r * ik_rb();
                 cudaSetDevice(ds.id);
+                ensure_d2h_ready((size_t) di);
                 cp_ok = pfx_ckv != nullptr && cudaMemcpyAsync(p + off, pfx_ckv, pcb, cudaMemcpyDeviceToHost, ds.st) == cudaSuccess;
                 if (cp_ok && ik != nullptr)
                     cp_ok = pfx_ik != nullptr && cudaMemcpyAsync(p + off + cb, pfx_ik, pib, cudaMemcpyDeviceToHost, ds.st) == cudaSuccess;
@@ -12988,6 +13042,7 @@ struct Model::Impl {
                     if (cp_ok && ik != nullptr) std::memcpy(p + off + cb + pib, ik, sib);
                 } else {
                     cudaSetDevice(ds.id);
+                    ensure_d2h_ready((size_t) di);
                     cp_ok = ckv != nullptr && cudaMemcpyAsync(p + off + pcb, ckv, scb, cudaMemcpyDeviceToHost, ds.st) == cudaSuccess;
                     if (cp_ok && ik != nullptr)
                         cp_ok = cudaMemcpyAsync(p + off + cb + pib, ik, sib, cudaMemcpyDeviceToHost, ds.st) == cudaSuccess;
@@ -13033,6 +13088,22 @@ struct Model::Impl {
         }
         put(&magic, 8);
         if (!sync_busy()) return 0;
+        // Ensure saved slots carry zeroed unwritten ring tail & partial-compressor tail (deterministic bytes).
+        const size_t full_wb = (size_t) g.win * win_rb();
+        const size_t valid_wb = (size_t) strata::ds4::swa_valid_ring_rows(ep, g.win) * win_rb();
+        for (size_t i = 0; i < L.size(); ++i) {
+            if (valid_wb < full_wb) std::memset(p + lay_win_off[i] + valid_wb, 0, full_wb - valid_wb);
+            const Layer& l = L[i];
+            if (l.c_kv == nullptr || l.ratio <= 1) continue;
+            const int rem = strata::ds4::swa_comp_used_rows(ep, l.ratio);
+            if (rem < l.ratio) {
+                const size_t cb = (size_t) l.ratio * (size_t) g.hd * sizeof(float);
+                const size_t zoff = (size_t) rem * (size_t) g.hd * sizeof(float);
+                const size_t zbytes = (size_t) (l.ratio - rem) * (size_t) g.hd * sizeof(float);
+                std::memset(p + lay_comp_off[i] + zoff, 0, zbytes);
+                std::memset(p + lay_comp_off[i] + cb + zoff, 0, zbytes);
+            }
+        }
         if (mark_held && at < 0) slot_held = true;
         return (uint64_t) off;
     }
@@ -13228,7 +13299,9 @@ struct Model::Impl {
                 Layer& lm = member(l, m);
                 const Dev& dm = devs[(size_t) lm.dev];
                 cudaSetDevice(dm.id);
-                if (cudaMemcpyAsync(lm.win, data + lay_win_off[i], wb, cudaMemcpyHostToDevice, dm.st) != cudaSuccess) {
+                const size_t valid_wb = std::min(wb, (size_t) strata::ds4::swa_valid_ring_rows(n_pos, g.win) * win_rb());
+                if ((valid_wb > 0 && cudaMemcpyAsync(lm.win, data + lay_win_off[i], valid_wb, cudaMemcpyHostToDevice, dm.st) != cudaSuccess) ||
+                    (valid_wb < wb && cudaMemsetAsync(lm.win + valid_wb, 0, wb - valid_wb, dm.st) != cudaSuccess)) {
                     err = l.name + "window ring: " + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
@@ -14736,7 +14809,7 @@ struct Model::Impl {
                 cudaSetDevice(devs[(size_t) x.dev].id);
                 cudaStream_t cs = copy_st[(size_t) x.dev];
                 // (sat: a slot past the main arena lies in the lent tail region, where vram_base + slot * unit points past the allocation)
-                const bool got = cudaMemcpyAsync(dst, sat(l, x, l.slot[(size_t) sw.out], unit(l)), l.blob, cudaMemcpyDeviceToHost, cs) ==
+                const bool got = strata::ds4::safe_d2h_async(dst, sat(l, x, l.slot[(size_t) sw.out], unit(l)), l.blob, cs) ==
                                      cudaSuccess &&
                                  cudaStreamSynchronize(cs) == cudaSuccess;
                 store->put_done(l.il, sw.out, got);
@@ -16948,7 +17021,7 @@ struct Model::Impl {
             gg::moe_gate_up(ma, b.x, b.h, d.st);
             gg::moe_down(ma, b.h, b.sh, b.out, d.st);
             std::vector<float> yg((size_t) E);
-            cudaMemcpyAsync(yg.data(), b.out, (size_t) E * 4, cudaMemcpyDeviceToHost, d.st);
+            strata::ds4::safe_d2h_async(yg.data(), b.out, (size_t) E * 4, d.st);
             cudaStreamSynchronize(d.st);
             double mx = 0;
             for (int i = 0; i < E; ++i) mx = std::max(mx, (double) std::fabs(yc[(size_t) i]));
@@ -18265,7 +18338,7 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4 sample: injected failure (DS4_TEST_SAMPLE_FAIL=%ld)\n", fail_at);
             return -1;
         }
-        cudaError_t e = cudaMemcpyAsync(&t, d.tok, 4, cudaMemcpyDeviceToHost, d.st);
+        cudaError_t e = strata::ds4::safe_d2h_async(&t, d.tok, 4, d.st);
         if (e == cudaSuccess) e = cudaStreamSynchronize(d.st);
         if (e == cudaSuccess) return t;
         std::fprintf(stderr, "ds4 sample: %s\n", cudaGetErrorString(e));
@@ -19028,9 +19101,8 @@ struct Model::Impl {
                 CK(cudaMalloc(&dp, (size_t) T * 256 * 4));
                 strata_ds4_launch(pred_proj_k, T, 256, 0, s, c.x, (int) D, dp);
                 std::vector<float> hp((size_t) T * 256), hl((size_t) T * l.n_exp);
-                CK(cudaMemcpyAsync(hp.data(), dp, hp.size() * 4, cudaMemcpyDeviceToHost, s));
-                CK(cudaMemcpy2DAsync(hl.data(), (size_t) l.n_exp * 4, c.glog, 1024 * 4, (size_t) l.n_exp * 4, (size_t) T,
-                                     cudaMemcpyDeviceToHost, s));
+                CK(strata::ds4::safe_d2h_async(hp.data(), dp, hp.size() * 4, s));
+                CK(strata::ds4::safe_d2h_2d_async(hl.data(), (size_t) l.n_exp * 4, c.glog, 1024 * 4, (size_t) l.n_exp * 4, (size_t) T, s));
                 CK(cudaStreamSynchronize(s));
                 CK(cudaFree(dp));
                 std::vector<uint16_t> o(hp.size() + hl.size());
@@ -19405,8 +19477,8 @@ struct Model::Impl {
                         const int nr = std::min(kWin, T - r0);
                         hc_pre_norm(c.h + (size_t) r0 * H * D, c.pre + (size_t) r0 * 8, d.norm_w, D, H, nr, g.eps, d.x, s);
                         if (!head_share(d, d.mi, d.x, nr, err)) return false;
-                        CK(cudaMemcpyAsync(chunk_logits.data() + base + (size_t) r0 * g.vocab, d.logits,
-                                           (size_t) nr * g.vocab * 4, cudaMemcpyDeviceToHost, s));
+                        CK(strata::ds4::safe_d2h_async(chunk_logits.data() + base + (size_t) r0 * g.vocab, d.logits,
+                                                       (size_t) nr * g.vocab * 4, s));
                         CK(cudaStreamSynchronize(s));
                     }
                 } else if (last_k && n_logits > 0) {   // (the last rows' logits, into the window path's buffers)
@@ -19716,8 +19788,8 @@ struct Model::Impl {
                         hc_pre_norm(c.h + (size_t) r0 * H * D, c.pre + (size_t) r0 * 8, d.norm_w, D, H, nr, g.eps, d.x, s);
                         if (!head_share(d, d.mi, d.x, nr, err)) return false;
                         if (di != head_dev) continue;
-                        CK(cudaMemcpyAsync(chunk_logits.data() + base + (size_t) r0 * g.vocab, d.logits,
-                                           (size_t) nr * g.vocab * 4, cudaMemcpyDeviceToHost, s));
+                        CK(strata::ds4::safe_d2h_async(chunk_logits.data() + base + (size_t) r0 * g.vocab, d.logits,
+                                                       (size_t) nr * g.vocab * 4, s));
                         CK(cudaStreamSynchronize(s));
                     }
                 } else if (last_k && n_logits > 0) {   // (the last rows' logits, into the window path's buffers)
@@ -20143,6 +20215,8 @@ struct Model::Impl {
                 const size_t base_b0 = d.tail_bytes - std::min(d.tail_bytes, d.tail_bak_cap);
                 const int st0 = (int) (bak_b0 / d.tail_step);
                 bool ok = true;
+                const bool tb_unpinned = (di >= tail_bak_pinned.size() || tail_bak_pinned[di] <= 0);
+                bool tb_drained = false;
                 int st = st0;
                 while (st < d.tail_k) {
                     if (d.tail_step_clean[(size_t) st]) { ++st; continue; }
@@ -20150,6 +20224,10 @@ struct Model::Impl {
                     while (st1 < d.tail_k && !d.tail_step_clean[(size_t) st1]) ++st1;
                     const size_t roff = (size_t) st * d.tail_step;
                     const size_t rlen = (size_t) (st1 - st) * d.tail_step;
+                    if (tb_unpinned && !tb_drained) {
+                        (void) strata::ds4::wait_stream_outside_driver(d.st);
+                        tb_drained = true;
+                    }
                     if (cudaMemcpyAsync(d.tail_bak + (roff - base_b0), d.tail + roff, rlen, cudaMemcpyDeviceToHost,
                                         d.st) != cudaSuccess) {
                         (void) cudaGetLastError();
@@ -20794,10 +20872,15 @@ struct Model::Impl {
         ckp.pos = at;
         ckp.win.resize(L.size());
         ckp.comp.resize(L.size() * 2);
+        std::vector<bool> drained(devs.size(), false);
         for (size_t i = 0; i < L.size(); ++i) {
             Layer& l = L[i];
             Dev& dv = devs[(size_t) l.dev];
             cudaSetDevice(dv.id);
+            if (!drained[(size_t) l.dev]) {
+                CK(strata::ds4::wait_stream_outside_driver(dv.st));
+                drained[(size_t) l.dev] = true;
+            }
             const bool kept = !l.mtp && l.snap_win[ix] != nullptr;
             ckp.win[i].resize((size_t) g.win * win_rb());
             CK(cudaMemcpyAsync(ckp.win[i].data(), kept ? l.snap_win[ix] : l.win, ckp.win[i].size(),
@@ -20814,6 +20897,22 @@ struct Model::Impl {
         for (Dev& dv : devs) {
             cudaSetDevice(dv.id);
             CK(cudaStreamSynchronize(dv.st));
+        }
+        // Zero unwritten ring tail [at, win) and partial-group slots [at % ratio, ratio) so mid-chunk
+        // marks never leak stale floats into restore() or seq_copy_prefix() clones.
+        const size_t full_wb = (size_t) g.win * win_rb();
+        const size_t valid_wb = (size_t) strata::ds4::swa_valid_ring_rows(at, g.win) * win_rb();
+        for (size_t i = 0; i < L.size(); ++i) {
+            if (valid_wb < full_wb) std::memset(ckp.win[i].data() + valid_wb, 0, full_wb - valid_wb);
+            const Layer& l = L[i];
+            if (l.c_kv == nullptr || l.ratio <= 1) continue;
+            const int rem = strata::ds4::swa_comp_used_rows(at, l.ratio);
+            if (rem < l.ratio) {
+                const size_t zoff = (size_t) rem * (size_t) g.hd;
+                const size_t zcnt = (size_t) (l.ratio - rem) * (size_t) g.hd;
+                std::fill_n(ckp.comp[2 * i].data() + zoff, zcnt, 0.0f);
+                std::fill_n(ckp.comp[2 * i + 1].data() + zoff, zcnt, 0.0f);
+            }
         }
         return true;
     }
@@ -24925,7 +25024,7 @@ struct Model::Impl {
 #if defined(STRATA_METAL)
         ds4_metal_flush();   // (a host read of a device result: commit the batched dispatches first)
 #endif
-        cudaMemcpyAsync(&t, d.tok, 4, cudaMemcpyDeviceToHost, d.st);
+        strata::ds4::safe_d2h_async(&t, d.tok, 4, d.st);
         cudaStreamSynchronize(d.st);
         return t;
     }
@@ -24942,7 +25041,7 @@ struct Model::Impl {
         ds4_metal_flush();   // (a host read of a device result: commit the batched dispatches first)
 #endif
         // (on d.st: the legacy stream is not ordered after the non-blocking d.st's head; Project Maya #619)
-        return cudaMemcpyAsync(out.data(), d.logits, out.size() * 4, cudaMemcpyDeviceToHost, d.st) == cudaSuccess &&
+        return strata::ds4::safe_d2h_async(out.data(), d.logits, out.size() * 4, d.st) == cudaSuccess &&
                cudaStreamSynchronize(d.st) == cudaSuccess;
     }
 
