@@ -338,7 +338,7 @@ class DsPictures:
     def _prepare_source_with_key(self, source, loader=None) -> tuple[tuple[int, int, bytes], tuple[bytes, int]]:
         if isinstance(source, bytes):
             return self._prepare_with_key(source)
-        is_data = isinstance(source, str) and source.startswith("data:") and self._src_max_entries > 0
+        is_data = isinstance(source, str) and source.startswith(("data:", "strata-file://")) and self._src_max_entries > 0
         skey = self._src_key(source) if is_data else None
         if skey is not None:
             with self._cache_lock:
@@ -476,7 +476,7 @@ class DsPictures:
         fd, path = tempfile.mkstemp(prefix="strata-ds-pics-", suffix=".dsi", dir=str(self.dir))
         nbytes = 8
         try:
-            with os.fdopen(fd, "wb", buffering=0) as f:
+            with os.fdopen(fd, "wb", buffering=1024 * 1024) as f:
                 f.write(b"DSI1" + struct.pack("<i", len(entries)))
                 for start, w, h, rgb in entries:
                     f.write(struct.pack("<qii", start, w, h))
