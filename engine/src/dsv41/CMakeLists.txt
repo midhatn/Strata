@@ -41,6 +41,12 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(STRATA_CPU_X86 OFF)
   endif()
   find_package(Threads REQUIRED)
+  # Warn clearly if CUDA host compiler and C++ compiler differ (prevents mixed GCC 14/15 LTO & ABI mismatches).
+  if(STRATA_ENABLE_CUDA AND UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+     AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 15 AND DEFINED CMAKE_CUDA_HOST_COMPILER
+     AND NOT CMAKE_CUDA_HOST_COMPILER STREQUAL CMAKE_CXX_COMPILER)
+    message(WARNING "strata-dsv41: CMAKE_CXX_COMPILER (${CMAKE_CXX_COMPILER}) != CMAKE_CUDA_HOST_COMPILER (${CMAKE_CUDA_HOST_COMPILER}); pass -DCMAKE_CXX_COMPILER=${CMAKE_CUDA_HOST_COMPILER} to unify toolchains.")
+  endif()
   if(STRATA_ENABLE_HIP)
     if(NOT DEFINED CMAKE_HIP_ARCHITECTURES OR CMAKE_HIP_ARCHITECTURES STREQUAL "")
       set(CMAKE_HIP_ARCHITECTURES "gfx1031;gfx1100;gfx1151;gfx1201" CACHE STRING "AMD HIP architectures (RDNA2/3/3.5/4)" FORCE)
@@ -168,6 +174,33 @@ if(STRATA_CPU_X86)
   endif()
 endif()
 
+# Wave S16 host tuning, -fno-plt, and CUDA ptxas register/spill visibility options (portable defaults).
+set(STRATA_DSV41_HOST_ARCH "" CACHE STRING "Optional x86_64 host -march/-mtune target for strata-dsv41 (e.g. cascadelake, native)")
+option(STRATA_DSV41_NO_PLT "Enable -fno-plt on Linux GCC/Clang host calls in strata-dsv41" ON)
+option(STRATA_DSV41_PTXAS_STATS "Pass -Xptxas -v,-warn-spills on CUDA builds of strata-dsv41" ON)
+
+set(_dsv41_host_opt_cxx "")
+set(_dsv41_host_opt_cuda_xcomp "")
+if(UNIX AND NOT APPLE AND STRATA_CPU_X86 AND (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang"))
+  if(STRATA_DSV41_NO_PLT)
+    list(APPEND _dsv41_host_opt_cxx "-fno-plt")
+    list(APPEND _dsv41_host_opt_cuda_xcomp "-fno-plt")
+  endif()
+  if(STRATA_DSV41_HOST_ARCH)
+    list(APPEND _dsv41_host_opt_cxx "-march=${STRATA_DSV41_HOST_ARCH}" "-mtune=${STRATA_DSV41_HOST_ARCH}" "-mprefer-vector-width=256")
+    list(APPEND _dsv41_host_opt_cuda_xcomp "-march=${STRATA_DSV41_HOST_ARCH}" "-mtune=${STRATA_DSV41_HOST_ARCH}" "-mprefer-vector-width=256")
+  endif()
+endif()
+set(_dsv41_cuda_xcomp_flag "")
+if(_dsv41_host_opt_cuda_xcomp)
+  string(JOIN "," _dsv41_xcomp_joined ${_dsv41_host_opt_cuda_xcomp})
+  set(_dsv41_cuda_xcomp_flag "-Xcompiler=${_dsv41_xcomp_joined}")
+endif()
+set(_dsv41_cuda_ptxas_flag "")
+if(STRATA_ENABLE_CUDA AND STRATA_DSV41_PTXAS_STATS)
+  set(_dsv41_cuda_ptxas_flag "-Xptxas=-v,-warn-spills")
+endif()
+
 # Host-only core library (Q1_0 + cleanroom quant CPU lane + Direct-GGUF / 3-format Engram loader).
 add_library(strata_dsv41_host STATIC
   ${_dsv41_q10_cpu_srcs}
@@ -182,6 +215,8 @@ target_include_directories(strata_dsv41_host PUBLIC
 target_link_libraries(strata_dsv41_host PUBLIC strata_quant Threads::Threads)
 if(MSVC)
   target_compile_options(strata_dsv41_host PRIVATE /utf-8)
+elseif(_dsv41_host_opt_cxx)
+  target_compile_options(strata_dsv41_host PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${_dsv41_host_opt_cxx}>)
 endif()
 
 # Host unit tests (build and run with zero GPU required).
@@ -278,6 +313,9 @@ if((STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
     target_compile_options(strata_dsv41_kernels PRIVATE
       $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
       $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/utf-8>
+      $<$<COMPILE_LANGUAGE:CXX>:${_dsv41_host_opt_cxx}>
+      $<$<COMPILE_LANGUAGE:CUDA>:${_dsv41_cuda_xcomp_flag}>
+      $<$<COMPILE_LANGUAGE:CUDA>:${_dsv41_cuda_ptxas_flag}>
     )
   endif()
 
@@ -350,6 +388,9 @@ if((STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
     target_compile_options(strata-dsv41 PRIVATE
       $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
       $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/utf-8>
+      $<$<COMPILE_LANGUAGE:CXX>:${_dsv41_host_opt_cxx}>
+      $<$<COMPILE_LANGUAGE:CUDA>:${_dsv41_cuda_xcomp_flag}>
+      $<$<COMPILE_LANGUAGE:CUDA>:${_dsv41_cuda_ptxas_flag}>
     )
   endif()
   target_link_libraries(strata-dsv41 PRIVATE
@@ -403,6 +444,31 @@ if((STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
     set_target_properties(${_dsv41_q10_gpu_test_name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
     add_test(NAME ${_dsv41_q10_gpu_test_name} COMMAND ${_dsv41_q10_gpu_test_name})
     set_tests_properties(${_dsv41_q10_gpu_test_name} PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+
+  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND EXISTS "${_dsv41_tests_dir}/ds4_s16_host_test.cu")
+    add_executable(ds4_s16_host_test
+      "${_dsv41_tests_dir}/ds4_s16_host_test.cu"
+      "${CMAKE_CURRENT_SOURCE_DIR}/ds4_kernels.cu"
+    )
+    target_include_directories(ds4_s16_host_test PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}"
+      "${_dsv41_engine_root}/include"
+    )
+    target_compile_options(ds4_s16_host_test PRIVATE
+      $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+      $<$<COMPILE_LANGUAGE:CUDA>:${_dsv41_cuda_xcomp_flag}>
+      $<$<COMPILE_LANGUAGE:CUDA>:${_dsv41_cuda_ptxas_flag}>
+    )
+    target_link_libraries(ds4_s16_host_test PRIVATE
+      strata_dsv41_host
+      strata_dsv41_kernels
+      ${_dsv41_gpu_runtime}
+      Threads::Threads
+    )
+    set_target_properties(ds4_s16_host_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    add_test(NAME ds4_s16_host_test COMMAND ds4_s16_host_test)
+    set_tests_properties(ds4_s16_host_test PROPERTIES SKIP_RETURN_CODE 77)
   endif()
 endif()
 
