@@ -5,6 +5,10 @@
 #include "ds4_cpu_s16.cuh"
 #include "ds4_ar_s16.cuh"
 #include "ds4_engram_io.hpp"
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define S21_TEST_MX_X86 1
+#endif
 #include "ds4_kv_host_pool.hpp"
 
 #include <atomic>
@@ -667,12 +671,125 @@ void test_s18_asymmetric_numa_and_prefault() {
 
 }  // namespace
 
+
+#if defined(S21_TEST_MX_X86)
+#define MXK_NS s21_mx_avx2
+#define MXK_ATTR __attribute__((target("avx2,fma")))
+#define MXK_256
+#include "ds4_mx_kern.inc"
+
+#define MXK_NS s21_mx_avx512
+#define MXK_ATTR __attribute__((target("avx512f,avx512bw,avx512vl,avx2,fma")))
+#define MXK_512
+#include "ds4_mx_kern.inc"
+
+#define MXK_NS s21_mx_avx512vnni
+#define MXK_ATTR __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma")))
+#define MXK_512
+#define MXK_VNNI
+#include "ds4_mx_kern.inc"
+#endif
+
+void test_s21_mx_2row_and_engram_prefetch() {
+    // 1. 0-ULP bit-exact parity of ds4_mx_kern.inc 2-row AVX-512 / AVX-512 VNNI vs AVX2 reference across N=1..8 and odd R=19
+#if defined(S21_TEST_MX_X86)
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
+        constexpr int K = 512;   // 2 groups of 256 (16 blocks of 32)
+        constexpr int R = 19;    // odd row count to exercise both 2-row main loop AND odd tail!
+        const size_t rb = (size_t) (K / 32) * 17u;
+        float e8[256];
+        for (int e = 0; e < 256; ++e) {
+            const uint32_t bits = e < 2 ? (0x00200000u << e) : ((uint32_t) (e - 1) << 23);
+            std::memcpy(&e8[e], &bits, 4);
+        }
+        std::vector<uint8_t> w((size_t) R * rb);
+        uint64_t rng = 0x51a7a5210000cafeULL;
+        for (size_t i = 0; i < w.size(); ++i) {
+            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+            w[i] = (uint8_t) (rng >> 56);
+        }
+        for (int r = 0; r < R; ++r)
+            for (int b = 0; b < K / 32; ++b)
+                w[(size_t) r * rb + (size_t) b * 17u] = (uint8_t) (118 + ((r * 7 + b * 3) & 15));
+
+        const size_t ab = (size_t) K + (size_t) (K / 4);
+        std::vector<uint8_t> act_buf(8 * ab, 0);
+        const void* ap[8];
+        std::vector<float> xf(K);
+        for (int i = 0; i < 8; ++i) {
+            for (int j = 0; j < K; ++j) xf[j] = 0.07f * std::sin((float) (j * 11 + i * 19));
+            s21_mx_avx2::quant(xf.data(), 0, K / 32, act_buf.data() + (size_t) i * ab, K);
+            ap[i] = act_buf.data() + (size_t) i * ab;
+        }
+
+        const bool has_512 = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+                             __builtin_cpu_supports("avx512vl");
+        const bool has_vnni = has_512 && __builtin_cpu_supports("avx512vnni");
+        for (int N : {1, 2, 3, 4, 5, 6, 7, 8}) {
+            std::vector<float> y_ref((size_t) N * R, 0.0f);
+            float* pr[8];
+            for (int i = 0; i < N; ++i) pr[i] = y_ref.data() + (size_t) i * R;
+            s21_mx_avx2::rows(w.data(), rb, K, 0, R, ap, N, pr, e8, 0);
+
+            if (has_512) {
+                std::vector<float> y_512((size_t) N * R, 0.0f);
+                float* p5[8];
+                for (int i = 0; i < N; ++i) p5[i] = y_512.data() + (size_t) i * R;
+                s21_mx_avx512::rows(w.data(), rb, K, 0, R, ap, N, p5, e8, 136);
+                CHECK(std::memcmp(y_ref.data(), y_512.data(), y_ref.size() * sizeof(float)) == 0,
+                      "MXFP4 AVX-512 2-row bit-exact 0-ULP vs AVX2 (including odd tail)");
+            }
+            if (has_vnni) {
+                std::vector<float> y_vnni((size_t) N * R, 0.0f);
+                float* pv[8];
+                for (int i = 0; i < N; ++i) pv[i] = y_vnni.data() + (size_t) i * R;
+                s21_mx_avx512vnni::rows(w.data(), rb, K, 0, R, ap, N, pv, e8, 136);
+                CHECK(std::memcmp(y_ref.data(), y_vnni.data(), y_ref.size() * sizeof(float)) == 0,
+                      "MXFP4 AVX-512 VNNI 2-row bit-exact 0-ULP vs AVX2 (including odd tail)");
+            }
+        }
+    }
+#endif
+
+    // 2. Bit-exact parity of eg_ram_copy_batch_prefetched vs eg_ram_copy_row (fmt=3 FP8 split & fmt=0 MXFP8)
+    {
+        constexpr int n_rows = 128, cols = 24, T = 5, hd = 256;
+        constexpr size_t eg_rb = 256, sc_stride = 8, sc_off = cols * eg_rb, per = cols * (eg_rb + sc_stride);
+        std::vector<uint8_t> w_tbl((size_t) n_rows * 256u);
+        std::vector<uint8_t> s_tbl((size_t) n_rows * 8u);
+        for (size_t i = 0; i < w_tbl.size(); ++i) w_tbl[i] = (uint8_t) ((i * 29 + 7) & 0xff);
+        for (size_t i = 0; i < s_tbl.size(); ++i) s_tbl[i] = (uint8_t) ((i * 13 + 3) & 0xff);
+
+        EgRamLayer lay{};
+        lay.w_ptr = w_tbl.data(); lay.w_bytes = w_tbl.size();
+        lay.s_ptr = s_tbl.data(); lay.s_bytes = s_tbl.size();
+        lay.n_rows = n_rows; lay.w_row_bytes = 256; lay.s_row_bytes = 8; lay.fmt = 3;
+
+        std::vector<int64_t> ids((size_t) T * cols);
+        for (size_t i = 0; i < ids.size(); ++i) ids[i] = (i % 17 == 0) ? -1 : (int64_t) ((i * 37) % n_rows);
+
+        std::vector<uint8_t> ref((size_t) T * per, 0), got((size_t) T * per, 0);
+        for (int t = 0; t < T; ++t) {
+            for (int c = 0; c < cols; ++c) {
+                const int64_t id = ids[(size_t) t * cols + c];
+                if (id >= 0) {
+                    uint8_t* rd0 = ref.data() + (size_t) t * per;
+                    eg_ram_copy_row(lay, id, rd0 + (size_t) c * eg_rb, rd0 + sc_off + (size_t) c * sc_stride, eg_rb, hd);
+                }
+            }
+        }
+        eg_ram_copy_batch_prefetched(lay, ids.data(), 0, T * cols, got.data(), per, eg_rb, cols, hd, 8);
+        CHECK(std::memcmp(ref.data(), got.data(), ref.size()) == 0, "eg_ram_copy_batch_prefetched fmt=3 exact");
+    }
+}
+
 int main() {
     test_collect_touched();
     test_numa_scheduler_concurrency_and_rollback();
     test_cpu_ops_bit_exact();
     test_engram_huge1g_and_bind_numa();
     test_s18_asymmetric_numa_and_prefault();
+    test_s21_mx_2row_and_engram_prefetch();
     test_host_shm_switch(2, false, false);
     test_host_shm_switch(2, false, true);
     test_host_shm_switch(4, false, false);

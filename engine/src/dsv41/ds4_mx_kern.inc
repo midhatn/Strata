@@ -176,9 +176,18 @@ MXK_ATTR inline __m512i quad_dot(__m512i a1, __m512i a2, __m512i x1, __m512i x2)
 #endif
 }
 
+MXK_ATTR inline void decode_quad(const uint8_t* pq, __m512i lut, __m512i m4, __m512i& a1, __m512i& a2) {
+    __m512i c = _mm512_castsi128_si512(_mm_loadu_si128((const __m128i*) (pq + 1)));
+    c = _mm512_inserti32x4(c, _mm_loadu_si128((const __m128i*) (pq + 18)), 1);
+    c = _mm512_inserti32x4(c, _mm_loadu_si128((const __m128i*) (pq + 35)), 2);
+    c = _mm512_inserti32x4(c, _mm_loadu_si128((const __m128i*) (pq + 52)), 3);
+    a1 = _mm512_shuffle_epi8(lut, _mm512_and_si512(c, m4));
+    a2 = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(c, 4), m4));
+}
+
 template <int N>
-MXK_ATTR inline void rows_n(const uint8_t* w, size_t rb, int k, int r0, int r1, const void* const* act, float* const* y,
-                            const float* e8, int pf) {
+MXK_ATTR inline void rows_n_1row(const uint8_t* w, size_t rb, int k, int r0, int r1, const void* const* act,
+                                 float* const* y, const float* e8, int pf) {
     const __m512i lut = _mm512_broadcast_i32x4(_mm_setr_epi8(12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0));
     const __m512i m4 = _mm512_set1_epi8(0x0f);
     // a quad's 16 lanes after adjacent-pair sums: block j's halves in lanes 4 j and 4 j + 2; the group's two quads ->
@@ -204,13 +213,8 @@ MXK_ATTR inline void rows_n(const uint8_t* w, size_t rb, int k, int r0, int r1, 
             const __m256 dw = group_dw(p, e8);
             __m512i h0[N];
             for (int qd = 0; qd < 2; ++qd) {   // the group's quads: blocks 4 qd .. 4 qd + 3
-                const uint8_t* pq = p + 4 * qd * kBlockBytes;
-                __m512i c = _mm512_castsi128_si512(_mm_loadu_si128((const __m128i*) (pq + 1)));
-                c = _mm512_inserti32x4(c, _mm_loadu_si128((const __m128i*) (pq + 18)), 1);
-                c = _mm512_inserti32x4(c, _mm_loadu_si128((const __m128i*) (pq + 35)), 2);
-                c = _mm512_inserti32x4(c, _mm_loadu_si128((const __m128i*) (pq + 52)), 3);
-                const __m512i a1 = _mm512_shuffle_epi8(lut, _mm512_and_si512(c, m4));
-                const __m512i a2 = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(c, 4), m4));
+                __m512i a1, a2;
+                decode_quad(p + 4 * qd * kBlockBytes, lut, m4, a1, a2);
                 const int o = (2 * G + qd) * 128;
                 for (int i = 0; i < N; ++i) {
                     const __m512i s = quad_dot(a1, a2, _mm512_loadu_si512((const void*) (xq[i] + o)),
@@ -229,6 +233,96 @@ MXK_ATTR inline void rows_n(const uint8_t* w, size_t rb, int k, int r0, int r1, 
             }
         }
         for (int i = 0; i < N; ++i) y[i][r - r0] = hsum256(acc[i]);
+    }
+}
+
+// 2-row tiled 512-bit kernel for N >= 3: reuses xq/xd/xc loads across 2 rows per group, packs both halves of
+// each row's 8-block reduction into a single vpermt2d (`pab`), and fuses both rows' FMA/cvt/scale into one 512-bit
+// ZMM accumulator per activation while preserving exact 0-ULP bit-identical per-row arithmetic order.
+template <int N>
+MXK_ATTR inline void rows_n(const uint8_t* w, size_t rb, int k, int r0, int r1, const void* const* act, float* const* y,
+                            const float* e8, int pf) {
+    if constexpr (N < 3) {
+        rows_n_1row<N>(w, rb, k, r0, r1, act, y, e8, pf);
+        return;
+    }
+    const __m512i lut = _mm512_broadcast_i32x4(_mm_setr_epi8(12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0));
+    const __m512i m4 = _mm512_set1_epi8(0x0f);
+    // Low 8 lanes = blocks {0,2,4,6,1,3,5,7} first halves; high 8 lanes = second halves (1 vpermt2d per row).
+    const __m512i pab = _mm512_setr_epi32(0, 8, 16, 24, 4, 12, 20, 28, 2, 10, 18, 26, 6, 14, 22, 30);
+    const int ng = k / 256;
+    const int8_t* xq[N];
+    const float* xd[N];
+    const int32_t* xc[N];
+    for (int i = 0; i < N; ++i) {
+        const uint8_t* a = (const uint8_t*) act[i];
+        xq[i] = (const int8_t*) a;
+        xd[i] = (const float*) (a + k);
+        xc[i] = (const int32_t*) (a + k + k / 8);
+    }
+    int r = r0;
+    for (; r + 2 <= r1; r += 2) {
+        const uint8_t* p0 = w + (size_t) r * rb;
+        const uint8_t* p1 = p0 + rb;
+        __m512 acc01[N];
+        for (int i = 0; i < N; ++i) acc01[i] = _mm512_setzero_ps();
+        for (int G = 0; G < ng; ++G, p0 += 8 * kBlockBytes, p1 += 8 * kBlockBytes) {
+            if (pf > 0) {
+                _mm_prefetch((const char*) p0 + pf, _MM_HINT_T0);
+                _mm_prefetch((const char*) p1 + pf, _MM_HINT_T0);
+            }
+            const __m512 dw01 = _mm512_castpd_ps(_mm512_insertf64x4(_mm512_castps_pd(_mm512_castps256_ps512(group_dw(p0, e8))), _mm256_castps_pd(group_dw(p1, e8)), 1));
+            __m512i h0_0[N], h1_0[N];
+            const int o0 = (2 * G) * 128;
+            {
+                __m512i a0, b0, a1, b1;
+                decode_quad(p0, lut, m4, a0, b0);
+                decode_quad(p1, lut, m4, a1, b1);
+                for (int i = 0; i < N; ++i) {
+                    const __m512i x0 = _mm512_loadu_si512((const void*) (xq[i] + o0));
+                    const __m512i x1 = _mm512_loadu_si512((const void*) (xq[i] + o0 + 64));
+                    const __m512i s0 = quad_dot(a0, b0, x0, x1);
+                    h0_0[i] = _mm512_add_epi32(s0, _mm512_shuffle_epi32(s0, (_MM_PERM_ENUM) 0xB1));
+                    const __m512i s1 = quad_dot(a1, b1, x0, x1);
+                    h1_0[i] = _mm512_add_epi32(s1, _mm512_shuffle_epi32(s1, (_MM_PERM_ENUM) 0xB1));
+                }
+            }
+            const int o1 = o0 + 128;
+            {
+                __m512i a0, b0, a1, b1;
+                decode_quad(p0 + 4 * kBlockBytes, lut, m4, a0, b0);
+                decode_quad(p1 + 4 * kBlockBytes, lut, m4, a1, b1);
+                for (int i = 0; i < N; ++i) {
+                    const __m512i x0 = _mm512_loadu_si512((const void*) (xq[i] + o1));
+                    const __m512i x1 = _mm512_loadu_si512((const void*) (xq[i] + o1 + 64));
+                    const __m512i s0 = quad_dot(a0, b0, x0, x1);
+                    const __m512i h0_1 = _mm512_add_epi32(s0, _mm512_shuffle_epi32(s0, (_MM_PERM_ENUM) 0xB1));
+                    const __m512i t0 = _mm512_permutex2var_epi32(h0_0[i], pab, h0_1);
+
+                    const __m512i s1 = quad_dot(a1, b1, x0, x1);
+                    const __m512i h1_1 = _mm512_add_epi32(s1, _mm512_shuffle_epi32(s1, (_MM_PERM_ENUM) 0xB1));
+                    const __m512i t1 = _mm512_permutex2var_epi32(h1_0[i], pab, h1_1);
+
+                    const __m512i lo01 = _mm512_inserti64x4(t0, _mm512_castsi512_si256(t1), 1);
+                    const __m512i hi01 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm512_extracti64x4_epi64(t0, 1)),
+                                                            _mm512_extracti64x4_epi64(t1, 1), 1);
+                    const __m256i xcv256 = _mm256_loadu_si256((const __m256i*) (xc[i] + 8 * G));
+                    const __m512i xcv = _mm512_inserti64x4(_mm512_castsi256_si512(xcv256), xcv256, 1);
+                    const __m512 xdv = _mm512_castpd_ps(_mm512_broadcast_f64x4(_mm256_castps_pd(_mm256_loadu_ps(xd[i] + 8 * G))));
+                    acc01[i] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_add_epi32(_mm512_add_epi32(lo01, hi01), xcv)),
+                                               _mm512_mul_ps(dw01, xdv), acc01[i]);
+                }
+            }
+        }
+        for (int i = 0; i < N; ++i) {
+            y[i][r - r0] = hsum256(_mm512_castps512_ps256(acc01[i]));
+            y[i][r + 1 - r0] = hsum256(_mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(acc01[i]), 1)));
+        }
+    }
+    if (r < r1) {
+        float* ytail[N];
+        for (int i = 0; i < N; ++i) ytail[i] = y[i] + (r - r0);
+        rows_n_1row<N>(w, rb, k, r, r1, act, ytail, e8, pf);
     }
 }
 #endif  // MXK_512

@@ -184,6 +184,57 @@ inline bool eg_ram_copy_row(const EgRamLayer& lay, int64_t id, uint8_t* rd, uint
     return true;
 }
 
+/// Software-prefetched direct-RAM Engram gather across flat id slice [i0, i1) (0-ULP bit-identical to eg_ram_copy_row).
+/// Issues 4-cacheline T0 lookahead prefetches (`pf_dist` rows ahead) so cold DRAM random row gathers overlap in flight.
+inline void eg_ram_copy_batch_prefetched(const EgRamLayer& lay, const int64_t* ids, int i0, int i1,
+                                         uint8_t* dst, size_t per, size_t eg_rb, int cols, int hd,
+                                         int pf_dist = 8) {
+    if (i0 >= i1 || ids == nullptr || dst == nullptr || cols <= 0) return;
+    const size_t sc_stride = (size_t) hd / 32;
+    const size_t sc_off = (size_t) cols * eg_rb;
+    const bool can_pf = pf_dist > 0 && lay.w_ptr != nullptr && lay.w_row_bytes > 0;
+    const bool can_pf_s = can_pf && lay.fmt == 3 && lay.s_ptr != nullptr && lay.s_row_bytes > 0;
+    // Prime the first min(pf_dist, i1 - i0) rows before copying row i0.
+    if (can_pf) {
+        const int prime_end = std::min(i1, i0 + pf_dist);
+        for (int p = i0; p < prime_end; ++p) {
+            const int64_t pid = ids[p];
+            if (pid >= 0 && (uint64_t) pid < lay.n_rows) {
+                const uint8_t* wp = lay.w_ptr + (uint64_t) pid * (uint64_t) lay.w_row_bytes;
+                eg_prefetch_t0(wp);
+                if (lay.w_row_bytes > 64) eg_prefetch_t0(wp + 64);
+                if (lay.w_row_bytes > 128) eg_prefetch_t0(wp + 128);
+                if (lay.w_row_bytes > 192) eg_prefetch_t0(wp + 192);
+                if (can_pf_s) eg_prefetch_t0(lay.s_ptr + (uint64_t) pid * (uint64_t) lay.s_row_bytes);
+            }
+        }
+    }
+    int t = i0 / cols;
+    int c = i0 % cols;
+    for (int idx = i0; idx < i1; ++idx) {
+        if (can_pf && idx + pf_dist < i1) {
+            const int64_t pid = ids[idx + pf_dist];
+            if (pid >= 0 && (uint64_t) pid < lay.n_rows) {
+                const uint8_t* wp = lay.w_ptr + (uint64_t) pid * (uint64_t) lay.w_row_bytes;
+                eg_prefetch_t0(wp);
+                if (lay.w_row_bytes > 64) eg_prefetch_t0(wp + 64);
+                if (lay.w_row_bytes > 128) eg_prefetch_t0(wp + 128);
+                if (lay.w_row_bytes > 192) eg_prefetch_t0(wp + 192);
+                if (can_pf_s) eg_prefetch_t0(lay.s_ptr + (uint64_t) pid * (uint64_t) lay.s_row_bytes);
+            }
+        }
+        const int64_t id = ids[idx];
+        if (id >= 0) {
+            uint8_t* rd0 = dst + (size_t) t * per;
+            eg_ram_copy_row(lay, id, rd0 + (size_t) c * eg_rb, rd0 + sc_off + (size_t) c * sc_stride, eg_rb, hd);
+        }
+        if (++c == cols) {
+            c = 0;
+            ++t;
+        }
+    }
+}
+
 /// Owns page-aligned read-only mmap ranges for Engram embedding tables (DS4_ENGRAM_RAM=1/2 + optional mlock).
 class EgRamStore {
 public:
@@ -1166,39 +1217,9 @@ public:
     std::mutex mu_;
     std::condition_variable cv_;
     static void exec_ram_slice(EgBatch& b, int i0, int i1) {
-        if (i0 >= i1) return;
-        const EgRamLayer& lay = *b.ram_layer;
-        const int cols = b.ram_cols;
-        const size_t sc_stride = (size_t) b.ram_hd / 32;
-        const size_t sc_off = (size_t) cols * b.ram_eg_rb;
-        const bool can_pf = lay.w_ptr != nullptr && lay.w_row_bytes > 0;
-        const bool can_pf_s = lay.fmt == 3 && lay.s_ptr != nullptr && lay.s_row_bytes > 0;
-        constexpr int kPrefetchDist = 16;
-        int t = i0 / cols;
-        int c = i0 % cols;
-        for (int idx = i0; idx < i1; ++idx) {
-            if (can_pf && idx + kPrefetchDist < i1) {
-                const int64_t pid = b.ram_ids[(size_t) (idx + kPrefetchDist)];
-                if (pid >= 0 && (uint64_t) pid < lay.n_rows) {
-                    const uint8_t* wp = lay.w_ptr + (uint64_t) pid * (uint64_t) lay.w_row_bytes;
-                    eg_prefetch_t0(wp);
-                    if (lay.w_row_bytes > 64) eg_prefetch_t0(wp + 64);
-                    if (lay.w_row_bytes > 128) eg_prefetch_t0(wp + 128);
-                    if (lay.w_row_bytes > 192) eg_prefetch_t0(wp + 192);
-                    if (can_pf_s) eg_prefetch_t0(lay.s_ptr + (uint64_t) pid * (uint64_t) lay.s_row_bytes);
-                }
-            }
-            const int64_t id = b.ram_ids[(size_t) idx];
-            if (id >= 0) {
-                uint8_t* rd0 = b.ram_dst + (size_t) t * b.ram_per;
-                eg_ram_copy_row(lay, id, rd0 + (size_t) c * b.ram_eg_rb, rd0 + sc_off + (size_t) c * sc_stride,
-                                b.ram_eg_rb, b.ram_hd);
-            }
-            if (++c == cols) {
-                c = 0;
-                ++t;
-            }
-        }
+        if (i0 >= i1 || b.ram_layer == nullptr) return;
+        eg_ram_copy_batch_prefetched(*b.ram_layer, b.ram_ids.data(), i0, i1, b.ram_dst, b.ram_per,
+                                     b.ram_eg_rb, b.ram_cols, b.ram_hd, 16);
     }
     struct Job {
         EgBatch* b = nullptr;
