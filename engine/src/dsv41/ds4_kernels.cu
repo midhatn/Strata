@@ -973,6 +973,58 @@ __global__ void __launch_bounds__(kThreads) gemv_f16_rows_kernel(const uint16_t*
         }
 }
 
+// Split-K narrow FP16 GEMV (1 CTA = 8 warps cooperating on 1 output row x KT tokens): fills 32..64 SMs on narrow
+// n <= 64 projections (e.g. indexer i_wproj 32x5120) instead of 4 CTAs; 0 spills, FP32 accumulation.
+template <int KT>
+__global__ void __launch_bounds__(kThreads) gemv_f16_rows_sk_kernel(
+    const uint16_t* __restrict__ W, const float* __restrict__ x, size_t ldx, int n, int k,
+    int T, float alpha, float* __restrict__ y, size_t ldy) {
+    const int row = (int) blockIdx.x;
+    if (row >= n) return;
+    const int t0 = (int) blockIdx.y * KT;
+    const int nt = min(KT, T - t0);
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31, wid = tid >> 5;
+    const uint16_t* w = W + (size_t) row * k;
+    const bool reuse_w = (gridDim.y > 1u);
+
+    float acc[KT];
+#pragma unroll
+    for (int t = 0; t < KT; ++t) acc[t] = 0.0f;
+
+    for (int c = tid * 8; c < k; c += kThreads * 8) {
+        const uint4 q = reuse_w ? __ldg(reinterpret_cast<const uint4*>(w + c)) : ld_cs_u4(w + c);
+        const __half2* hp = reinterpret_cast<const __half2*>(&q);
+        float2 f[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) f[i] = __half22float2(hp[i]);
+#pragma unroll
+        for (int t = 0; t < KT; ++t) {
+            if (t < nt) {
+                const float* xp = x + (size_t) (t0 + t) * ldx + c;
+                const float4 a = __ldg(reinterpret_cast<const float4*>(xp));
+                const float4 b = __ldg(reinterpret_cast<const float4*>(xp + 4));
+                acc[t] += f[0].x * a.x + f[0].y * a.y + f[1].x * a.z + f[1].y * a.w
+                        + f[2].x * b.x + f[2].y * b.y + f[3].x * b.z + f[3].y * b.w;
+            }
+        }
+    }
+
+    __shared__ float sm_red[KT][8];
+#pragma unroll
+    for (int t = 0; t < KT; ++t) {
+        const float ws = warp_sum(acc[t]);
+        if (lane == 0) sm_red[t][wid] = ws;
+    }
+    __syncthreads();
+    if (tid < nt) {
+        float s = 0.0f;
+#pragma unroll
+        for (int ww = 0; ww < 8; ++ww) s += sm_red[tid][ww];
+        y[(size_t) (t0 + tid) * ldy + row] = alpha * s;
+    }
+}
+
 // ---------------------------------------------------------------- gemv over F32 weights, a warp a row (the router)
 __global__ void __launch_bounds__(kThreads) gemv_f32_kernel(const float* __restrict__ W, const float* __restrict__ x,
                                                             int n, int k, float* __restrict__ y, int ldy) {
@@ -6034,17 +6086,6 @@ void moe_combine(float* acc, const float* y, const int* pos, const float* w, int
 void gemv_f16(const uint16_t* W, const float* x, int n, int k, int T, float alpha, float* y, cudaStream_t s) {
     strata_ds4_launch(gemv_f16_kernel, dim3(cdiv(n, kThreads / 32), T), kThreads, 0, s, W, x, n, k, alpha, y);
 }
-void gemv_f16_rows(const uint16_t* W, const float* x, size_t ldx, int n, int k, int T, float alpha, float* y, size_t ldy,
-                   cudaStream_t s) {
-#if defined(STRATA_METAL)
-    // gemv_f16_rows_kernel on the Metal dispatch; the launch below is the fallback
-    if (strata::dsv41::metal_host::gemv_f16_rows(W, x, ldx, n, k, T, alpha, y, ldy)) return;
-#endif
-    if (T > 0)
-        strata_ds4_launch(gemv_f16_rows_kernel, dim3(cdiv(n, kThreads / 32), cdiv(T, kRowsT)), kThreads, 0, s, W, x, ldx, n, k, T, alpha,
-                                                                                               y, ldy);
-}
-
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
 static bool gemv_tiled_enabled() {
     static const bool on = []() {
@@ -6055,15 +6096,46 @@ static bool gemv_tiled_enabled() {
 }
 #endif
 
+void gemv_f16_rows(const uint16_t* W, const float* x, size_t ldx, int n, int k, int T, float alpha, float* y, size_t ldy,
+                   cudaStream_t s) {
+#if defined(STRATA_METAL)
+    // gemv_f16_rows_kernel on the Metal dispatch; the launch below is the fallback
+    if (strata::dsv41::metal_host::gemv_f16_rows(W, x, ldx, n, k, T, alpha, y, ldy)) return;
+#endif
+    if (T <= 0 || n <= 0) return;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    if (gemv_tiled_enabled() && n <= 64 && k >= 1024 && (k & 7) == 0 && (ldx & 3) == 0 && T <= 16 &&
+        (((uintptr_t) W | (uintptr_t) x) & 15u) == 0) {
+        if (T == 1) {
+            strata_ds4_launch(gemv_f16_rows_sk_kernel<1>, dim3(n, 1), kThreads, 0, s, W, x, ldx, n, k, T, alpha, y, ldy);
+            return;
+        }
+        if (T == 2) {
+            strata_ds4_launch(gemv_f16_rows_sk_kernel<2>, dim3(n, 1), kThreads, 0, s, W, x, ldx, n, k, T, alpha, y, ldy);
+            return;
+        }
+        strata_ds4_launch(gemv_f16_rows_sk_kernel<4>, dim3(n, cdiv(T, 4)), kThreads, 0, s, W, x, ldx, n, k, T, alpha, y, ldy);
+        return;
+    }
+#endif
+    strata_ds4_launch(gemv_f16_rows_kernel, dim3(cdiv(n, kThreads / 32), cdiv(T, kRowsT)), kThreads, 0, s, W, x, ldx, n, k, T, alpha,
+                      y, ldy);
+}
+
 void gemv_f32(const float* W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s) {
 #if defined(STRATA_METAL)
     if (T > 0 && ::strata::dsv41::metal_host::gemv_f32(W, x, n, k, T, y, ldy)) return;
 #endif
     if (T <= 0 || n <= 0) return;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-    if (gemv_tiled_enabled() && k >= 4 && T >= 5) {
+    if (gemv_tiled_enabled() && k >= 4 && T >= 2) {
+        if (T <= 4) {
+            strata_ds4_launch(gemv_wfirst_kernel<1, 4, false>, dim3(cdiv(n, 8), 1), 256, 0, s,
+                              W, x, n, k, T, y, ldy);
+            return;
+        }
         if (T <= 15) {
-            strata_ds4_launch(gemv_wfirst_kernel<1, 4, false>, dim3(cdiv(n, 8), cdiv(T, 4)), 256, 0, s,
+            strata_ds4_launch(gemv_wfirst_kernel<1, 8, false>, dim3(cdiv(n, 8), cdiv(T, 8)), 256, 0, s,
                               W, x, n, k, T, y, ldy);
             return;
         }
@@ -6083,7 +6155,17 @@ void gemv_f32(const float* W, const float* x, int n, int k, int T, float* y, int
 void gemv_bf16_f32(const uint16_t* W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s) {
     if (T <= 0 || n <= 0) return;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-    if (gemv_tiled_enabled() && k >= 4 && T >= 16) {
+    if (gemv_tiled_enabled() && k >= 4 && T >= 2) {
+        if (T <= 4) {
+            strata_ds4_launch(gemv_wfirst_kernel<1, 4, true>, dim3(cdiv(n, 8), 1), 256, 0, s,
+                              W, x, n, k, T, y, ldy);
+            return;
+        }
+        if (T <= 15) {
+            strata_ds4_launch(gemv_wfirst_kernel<1, 8, true>, dim3(cdiv(n, 8), cdiv(T, 8)), 256, 0, s,
+                              W, x, n, k, T, y, ldy);
+            return;
+        }
         if (T <= 24) {
             strata_ds4_launch(gemv_regblock_kernel<2, 4, true>, dim3(cdiv(n, 16), cdiv(T, 4)), 256, 0, s,
                               W, x, n, k, T, y, ldy);
