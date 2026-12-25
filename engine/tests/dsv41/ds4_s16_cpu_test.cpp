@@ -1,0 +1,391 @@
+// Copyright (c) 2026 Strata contributors (MIT).
+// Zero-GPU unit & host-latency test for Wave S16 CPU prefill scheduler, sparse-D2H index scan,
+// and Host-SHM Dual-Xeon L3-DDIO reduction switch (ds4_cpu_s16.cuh + ds4_ar_s16.cuh).
+
+#include "ds4_cpu_s16.cuh"
+#include "ds4_ar_s16.cuh"
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <random>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace strata::ds4;
+using namespace strata::ds4::ar16;
+
+int g_fail = 0;
+#define CHECK(cond, msg)                                                                  \
+    do {                                                                                  \
+        if (!(cond)) {                                                                    \
+            std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));        \
+            ++g_fail;                                                                     \
+        }                                                                                 \
+    } while (0)
+
+void test_collect_touched() {
+    const int T = 2048, K = 6, KP = 8, NE = 384;
+    std::vector<uint8_t> is_cold(NE, 0);
+    is_cold[17] = 1;
+    is_cold[123] = 1;
+    is_cold[383] = 1;
+    std::vector<int> ridx((size_t) T * KP, 0);
+    // Realistic 7-GPU sparse hits: 14 tokens touched across 19 total picks (incl. multi-hit token & out-of-range guard)
+    const int hits[][2] = {
+        {3, 17}, {19, 123}, {19, 383}, {42, 17}, {100, 383}, {511, 123}, {511, 17}, {511, 383},
+        {900, 17}, {1024, 123}, {1500, 383}, {1999, 17}, {2047, 123}, {2047, 383}
+    };
+    int slot_used[2048] = {};
+    for (const auto& h : hits) {
+        ridx[(size_t) h[0] * KP + slot_used[h[0]]++] = h[1];
+    }
+    // Put cold expert at slot 6 (>= K=6) and out-of-range expert ids to verify bounds
+    ridx[(size_t) 77 * KP + 6] = 17;
+    ridx[(size_t) 78 * KP + 0] = -1;
+    ridx[(size_t) 78 * KP + 1] = 384;
+
+    std::vector<int> out_idx(T, -1);
+    int tot_picks = -1;
+    const int n_touched = prefill_cpu_collect_touched(ridx.data(), T, K, KP, is_cold.data(), NE,
+                                                      out_idx.data(), &tot_picks);
+    CHECK(n_touched == 10, "collect_touched unique token count == 10");
+    CHECK(tot_picks == 14, "collect_touched total picks == 14");
+    const int expect[10] = {3, 19, 42, 100, 511, 900, 1024, 1500, 1999, 2047};
+    for (int i = 0; i < 10; ++i) {
+        CHECK(out_idx[i] == expect[i], "collect_touched ascending exact token index");
+    }
+    // Null/empty safety
+    CHECK(prefill_cpu_collect_touched(nullptr, T, K, KP, is_cold.data(), NE, out_idx.data(), &tot_picks) == 0,
+          "collect_touched null guard");
+    CHECK(tot_picks == 0, "collect_touched null tot_picks == 0");
+}
+
+void test_numa_scheduler_concurrency_and_rollback() {
+    PrefillNumaScheduler sched;
+
+    // 1. Concurrent 2-socket independence: socket 0 & socket 1 MUST overlap without blocking!
+    std::atomic<int> in_cs{0};
+    std::atomic<int> max_concurrent{0};
+    std::atomic<bool> s0_entered{false}, s1_entered{false};
+    std::thread t0([&] {
+        auto l = sched.acquire(2, 0, 1, 2 /* <= thresh 4 -> stay local */, 4, true);
+        CHECK(l.local_sock == 0 && !l.dual, "socket 0 small burst stays local");
+        s0_entered.store(true, std::memory_order_release);
+        int cur = in_cs.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (cur > max_concurrent.load()) max_concurrent.store(cur);
+        for (int i = 0; i < 2000 && !s1_entered.load(std::memory_order_acquire); ++i)
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        in_cs.fetch_sub(1, std::memory_order_acq_rel);
+    });
+    std::thread t1([&] {
+        while (!s0_entered.load(std::memory_order_acquire)) std::this_thread::yield();
+        auto l = sched.acquire(2, 1, 1, 2, 4, true);
+        CHECK(l.local_sock == 1 && !l.dual, "socket 1 small burst stays local");
+        s1_entered.store(true, std::memory_order_release);
+        int cur = in_cs.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (cur > max_concurrent.load()) max_concurrent.store(cur);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        in_cs.fetch_sub(1, std::memory_order_acq_rel);
+    });
+    t0.join();
+    t1.join();
+    CHECK(max_concurrent.load() == 2, "2-socket concurrent execution achieved (CUDA0 || CUDA6)");
+
+    // 2. Opportunistic dual-socket when idle & n_cold > thresh
+    {
+        auto l = sched.acquire(2, 0, 0, 12, 4, true);
+        CHECK(l.dual && l.local_sock == 0 && l.peer_sock == 1, "opportunistic dual-socket acquired");
+    }
+
+    // 3. Rollback !split_on global mutual exclusion (tests fixed n_locked_all unlock path!)
+    in_cs.store(0);
+    max_concurrent.store(0);
+    std::vector<std::thread> ts;
+    for (int w = 0; w < 4; ++w) {
+        ts.emplace_back([&, w] {
+            for (int it = 0; it < 50; ++it) {
+                auto l = sched.acquire(2, w & 1, it % 3, 10, 4, false);
+                CHECK(l.dual && l.n_locked_all == 2, "rollback global mode locks all sockets");
+                int cur = in_cs.fetch_add(1, std::memory_order_acq_rel) + 1;
+                if (cur > max_concurrent.load()) max_concurrent.store(cur);
+                std::this_thread::yield();
+                in_cs.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        });
+    }
+    for (auto& t : ts) t.join();
+    CHECK(max_concurrent.load() == 1, "rollback !split_on enforces strict mutual exclusion");
+
+    // 4. Stress test deadlock freedom under mixed small/large bursts across both sockets
+    std::atomic<int> done_ops{0};
+    ts.clear();
+    for (int w = 0; w < 6; ++w) {
+        ts.emplace_back([&, w] {
+            for (int it = 0; it < 200; ++it) {
+                auto l = sched.acquire(2, w & 1, it % 3, (it & 1) ? 16 : 2, 4, true);
+                done_ops.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (auto& t : ts) t.join();
+    CHECK(done_ops.load() == 1200, "multi-threaded deadlock-freedom stress test completed 1200/1200");
+
+    // 5. Pool lease dispatch correctness (single & dual socket)
+    std::vector<std::unique_ptr<Pool>> pools;
+    pools.push_back(std::make_unique<Pool>(2));
+    pools.push_back(std::make_unique<Pool>(2));
+    std::vector<int> out(128, 0);
+    {
+        auto l1 = sched.acquire(2, 1, 0, 2, 4, true);
+        run_prefill_lease_flat(l1, pools, 128, [&](int i) { out[i] = i * 3 + 1; });
+        for (int i = 0; i < 128; ++i) CHECK(out[i] == i * 3 + 1, "lease_flat single-socket exact");
+    }
+    {
+        auto l2 = sched.acquire(2, 0, 0, 12, 4, true);
+        std::vector<int> p0(64, 0), p1(64, 0);
+        std::function<void(int)> fns[2] = {
+            [&](int i) { p0[i] = i + 100; },
+            [&](int i) { p1[i] = i + 200; }
+        };
+        run_prefill_lease_nodes(l2, pools, 2, 64, fns);
+        for (int i = 0; i < 64; ++i) {
+            CHECK(p0[i] == i + 100 && p1[i] == i + 200, "lease_nodes dual-socket exact");
+        }
+    }
+}
+
+void test_cpu_ops_bit_exact() {
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> dist(-12.5f, 12.5f);
+    const size_t lens[] = {1, 7, 8, 15, 16, 31, 33, 256, 2560, 4099};
+    for (size_t n : lens) {
+        std::vector<float> a(n), b(n), ref32(n), avx2_32(n), avx512_32(n);
+        std::vector<uint16_t> ha(n), hb(n), ref16(n), avx2_16(n), avx512_16(n);
+        for (size_t i = 0; i < n; ++i) {
+            a[i] = dist(rng);
+            b[i] = dist(rng);
+            if (i == 0) { a[i] = -0.0f; b[i] = 0.0f; }
+            if (i == 1 && n > 1) { a[i] = 1e-6f; b[i] = -1e-6f; }
+            ha[i] = cpu_ops::f32_to_fp16_scalar(a[i]);
+            hb[i] = cpu_ops::f32_to_fp16_scalar(b[i]);
+        }
+        cpu_ops::add_f32_scalar(a.data(), b.data(), ref32.data(), n);
+        cpu_ops::add_f32(a.data(), b.data(), avx2_32.data(), n, false);
+        cpu_ops::add_f32(a.data(), b.data(), avx512_32.data(), n, true);
+        CHECK(std::memcmp(ref32.data(), avx2_32.data(), n * sizeof(float)) == 0, "add_f32 AVX2 == scalar 0-ULP");
+        CHECK(std::memcmp(ref32.data(), avx512_32.data(), n * sizeof(float)) == 0, "add_f32 AVX512 == scalar 0-ULP");
+
+        cpu_ops::add_f16_scalar(ha.data(), hb.data(), ref16.data(), n);
+        cpu_ops::add_f16(ha.data(), hb.data(), avx2_16.data(), n, false);
+        cpu_ops::add_f16(ha.data(), hb.data(), avx512_16.data(), n, true);
+        CHECK(std::memcmp(ref16.data(), avx2_16.data(), n * sizeof(uint16_t)) == 0, "add_f16 AVX2 == scalar 0-ULP");
+        CHECK(std::memcmp(ref16.data(), avx512_16.data(), n * sizeof(uint16_t)) == 0, "add_f16 AVX512 == scalar 0-ULP");
+    }
+}
+
+void test_host_shm_switch(int n_pairs, bool use_avx512, bool fp16) {
+    const int n_socks = (n_pairs == 4) ? 2 : 1;
+    const size_t max_half_elems = 163840;   // 1.28 MB total FP32 (327680 elems -> 163840 per half)
+    const size_t slot_stride = ((max_half_elems * sizeof(float)) + 255u) & ~size_t(255);
+
+    std::vector<uint8_t> in_mem[kMaxPairs][2], mid_mem[kMaxSocks][2], out_mem[kMaxSocks][2];
+    std::vector<uint32_t> in_seq[kMaxPairs][2], out_seq[kMaxSocks][2];
+
+    HostShmSwitch::Layout lay{};
+    lay.n_pairs = n_pairs;
+    lay.n_socks = n_socks;
+    lay.slot_stride_bytes = slot_stride;
+    lay.use_avx512 = use_avx512;
+    lay.spin_us = 2000;
+
+    for (int p = 0; p < n_pairs; ++p) {
+        for (int r = 0; r < 2; ++r) {
+            in_mem[p][r].assign(kRingSlots * slot_stride, 0);
+            in_seq[p][r].assign(kRingSlots * kFlagStrideU32, 0);
+            lay.in_buf[p][r] = in_mem[p][r].data();
+            lay.in_seq[p][r] = in_seq[p][r].data();
+        }
+    }
+    for (int s = 0; s < n_socks; ++s) {
+        for (int r = 0; r < 2; ++r) {
+            if (n_pairs == 4) {
+                mid_mem[s][r].assign(kRingSlots * slot_stride, 0);
+                lay.mid_buf[s][r] = mid_mem[s][r].data();
+            }
+            out_mem[s][r].assign(kRingSlots * slot_stride, 0);
+            out_seq[s][r].assign(kRingSlots * kFlagStrideU32, 0);
+            lay.out_buf[s][r] = out_mem[s][r].data();
+            lay.out_seq[s][r] = out_seq[s][r].data();
+        }
+    }
+
+    HostShmSwitch sw;
+    CHECK(sw.start(lay), "HostShmSwitch start");
+
+    std::mt19937 rng(1337 + n_pairs + (fp16 ? 10 : 0));
+    std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+
+    // Test 24 back-to-back calls (verifies kRingSlots=4 wraparound + kJobRingSize + canonical tree parity!)
+    const size_t n_elems = 5120;   // B=1 FP32 (20 KB) / FP16 (10 KB)
+    const size_t n0 = 2560, n1 = 2560;
+    for (uint32_t seq = 1; seq <= 24; ++seq) {
+        const size_t slot = (size_t) (seq & (kRingSlots - 1));
+        const size_t b_off = slot * slot_stride;
+        const size_t f_off = slot * kFlagStrideU32;
+
+        ShmJobDesc d{};
+        d.seq = seq;
+        d.n_elems = (uint32_t) n_elems;
+        d.n0 = (uint32_t) n0;
+        d.n1 = (uint32_t) n1;
+        d.fp16 = fp16 ? 1u : 0u;
+        sw.enqueue(d);
+
+        // Fill simulated NV6-pair partial sums
+        for (int p = 0; p < n_pairs; ++p) {
+            for (int r = 0; r < 2; ++r) {
+                const size_t nh = (r == 0) ? n0 : n1;
+                if (fp16) {
+                    auto* dst = reinterpret_cast<uint16_t*>(in_mem[p][r].data() + b_off);
+                    for (size_t i = 0; i < nh; ++i) dst[i] = cpu_ops::f32_to_fp16_scalar(dist(rng));
+                } else {
+                    auto* dst = reinterpret_cast<float*>(in_mem[p][r].data() + b_off);
+                    for (size_t i = 0; i < nh; ++i) dst[i] = dist(rng);
+                }
+                reinterpret_cast<std::atomic<uint32_t>*>(in_seq[p][r].data() + f_off)
+                    ->store(seq, std::memory_order_release);
+            }
+        }
+
+        // Wait for all sockets to publish out_seq == seq
+        for (int s = 0; s < n_socks; ++s) {
+            for (int r = 0; r < 2; ++r) {
+                auto* fl = reinterpret_cast<const std::atomic<uint32_t>*>(out_seq[s][r].data() + f_off);
+                while (fl->load(std::memory_order_acquire) != seq) cpu_ops::pause_cpu();
+            }
+        }
+
+        // Verify exact canonical tree sum ((p0+p1)+(p2+p3)) AND bit-identity between Socket 0 & Socket 1!
+        for (int r = 0; r < 2; ++r) {
+            const size_t nh = (r == 0) ? n0 : n1;
+            if (fp16) {
+                std::vector<uint16_t> s01(nh), s23(nh), expect(nh);
+                cpu_ops::add_f16_scalar(reinterpret_cast<const uint16_t*>(in_mem[0][r].data() + b_off),
+                                        reinterpret_cast<const uint16_t*>(in_mem[1][r].data() + b_off), s01.data(), nh);
+                if (n_pairs == 4) {
+                    cpu_ops::add_f16_scalar(reinterpret_cast<const uint16_t*>(in_mem[2][r].data() + b_off),
+                                            reinterpret_cast<const uint16_t*>(in_mem[3][r].data() + b_off), s23.data(), nh);
+                    cpu_ops::add_f16_scalar(s01.data(), s23.data(), expect.data(), nh);
+                } else {
+                    expect = s01;
+                }
+                for (int s = 0; s < n_socks; ++s) {
+                    CHECK(std::memcmp(out_mem[s][r].data() + b_off, expect.data(), nh * sizeof(uint16_t)) == 0,
+                          "HostShmSwitch FP16 canonical 0-ULP");
+                }
+            } else {
+                std::vector<float> s01(nh), s23(nh), expect(nh);
+                cpu_ops::add_f32_scalar(reinterpret_cast<const float*>(in_mem[0][r].data() + b_off),
+                                        reinterpret_cast<const float*>(in_mem[1][r].data() + b_off), s01.data(), nh);
+                if (n_pairs == 4) {
+                    cpu_ops::add_f32_scalar(reinterpret_cast<const float*>(in_mem[2][r].data() + b_off),
+                                            reinterpret_cast<const float*>(in_mem[3][r].data() + b_off), s23.data(), nh);
+                    cpu_ops::add_f32_scalar(s01.data(), s23.data(), expect.data(), nh);
+                } else {
+                    expect = s01;
+                }
+                for (int s = 0; s < n_socks; ++s) {
+                    CHECK(std::memcmp(out_mem[s][r].data() + b_off, expect.data(), nh * sizeof(float)) == 0,
+                          "HostShmSwitch FP32 canonical 0-ULP");
+                }
+            }
+        }
+    }
+
+    // Verify 128 back-to-back async job enqueues without overwriting unread descriptors (kJobRingSize = 1024)
+    const uint32_t base_seq = 24;
+    for (uint32_t k = 1; k <= 128; ++k) {
+        ShmJobDesc d{};
+        d.seq = base_seq + k;
+        d.n_elems = 64;
+        d.n0 = 32;
+        d.n1 = 32;
+        d.fp16 = 0;
+        sw.enqueue(d);
+    }
+    for (uint32_t k = 1; k <= 128; ++k) {
+        const uint32_t seq = base_seq + k;
+        const size_t slot = (size_t) (seq & (kRingSlots - 1));
+        const size_t f_off = slot * kFlagStrideU32;
+        for (int p = 0; p < n_pairs; ++p)
+            for (int r = 0; r < 2; ++r)
+                reinterpret_cast<std::atomic<uint32_t>*>(in_seq[p][r].data() + f_off)
+                    ->store(seq, std::memory_order_release);
+        for (int s = 0; s < n_socks; ++s)
+            for (int r = 0; r < 2; ++r) {
+                auto* fl = reinterpret_cast<const std::atomic<uint32_t>*>(out_seq[s][r].data() + f_off);
+                while (fl->load(std::memory_order_acquire) != seq) cpu_ops::pause_cpu();
+            }
+    }
+
+    // Host CPU-switch micro-latency benchmark (no GPU needed)
+    if (n_pairs == 4 && !fp16) {
+        const size_t sizes[] = {2560, 15360, 81920, 327680};  // 10KB, 60KB, 320KB, 1.28MB FP32
+        uint32_t seq = base_seq + 128;
+        std::printf("  HostShmSwitch 4-pair CPU-only latency (%s):\n", use_avx512 ? "AVX-512" : "AVX2");
+        for (size_t ne : sizes) {
+            const size_t h = ne / 2;
+            const int iters = (ne <= 15360) ? 2000 : 400;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < iters; ++it) {
+                ++seq;
+                const size_t slot = (size_t) (seq & (kRingSlots - 1));
+                const size_t f_off = slot * kFlagStrideU32;
+                ShmJobDesc d{seq, (uint32_t) ne, (uint32_t) h, (uint32_t) h, 0, {}};
+                sw.enqueue(d);
+                for (int p = 0; p < n_pairs; ++p)
+                    for (int r = 0; r < 2; ++r)
+                        reinterpret_cast<std::atomic<uint32_t>*>(in_seq[p][r].data() + f_off)
+                            ->store(seq, std::memory_order_release);
+                for (int s = 0; s < n_socks; ++s)
+                    for (int r = 0; r < 2; ++r) {
+                        auto* fl = reinterpret_cast<const std::atomic<uint32_t>*>(out_seq[s][r].data() + f_off);
+                        while (fl->load(std::memory_order_acquire) != seq) cpu_ops::pause_cpu();
+                    }
+            }
+            const double us = std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - t0).count() / (double) iters;
+            std::printf("    %7zu B: %6.2f us\n", ne * sizeof(float), us);
+        }
+    }
+    sw.stop();
+}
+
+}  // namespace
+
+int main() {
+    test_collect_touched();
+    test_numa_scheduler_concurrency_and_rollback();
+    test_cpu_ops_bit_exact();
+    test_host_shm_switch(2, false, false);
+    test_host_shm_switch(2, false, true);
+    test_host_shm_switch(4, false, false);
+    test_host_shm_switch(4, false, true);
+    test_host_shm_switch(4, true, false);
+    test_host_shm_switch(4, true, true);
+
+    if (g_fail == 0) {
+        std::printf("ds4_s16_cpu_test: ALL PASS\n");
+        return 0;
+    }
+    std::fprintf(stderr, "ds4_s16_cpu_test: %d FAILURE(S)\n", g_fail);
+    return 1;
+}
