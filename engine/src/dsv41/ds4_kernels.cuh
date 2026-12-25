@@ -100,6 +100,12 @@ void hc_mix_scale(const float* h, int hcdim, int n_mix, int T, float eps, float*
 /// (DS4_HC_MIX_FUSED) fused chunk hc_mix + rms scale in one read of h (hcdim % 256 == 0, 1 <= n_mix <= 32).
 bool hc_mix_scale_chunk(const float* h, const float* fn, int hcdim, int n_mix, int T, float eps, float* mixes,
                         cudaStream_t s);
+/// (DS4_HC_CHUNK_FUSE) fused prefill hc_mix_scale + hc_split(hc=4) + hc_pre_norm (+ optional FP16 x16) in 1 pass over h.
+bool hc_chunk_scale_split_prenorm(const float* h, const float* in_pre, const float* norm_w, int dim, int T, float eps,
+                                  float* mixes, int n_mix, bool do_scale, bool do_split,
+                                  const float* scale, const float* base, int iters, float hc_eps,
+                                  float* out_pre, float* out_post, float* out_comb,
+                                  float* x, uint16_t* x16, cudaStream_t s);
 /// (DS4_HC_MSN) Fused hc_mix + hc_split + hc_pre_norm (+ optional FFN pre_copy) in one launch for T=1..kWin (0-ULP).
 struct HcFuse {
     const float* mixes = nullptr;

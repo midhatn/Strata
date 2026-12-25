@@ -8522,9 +8522,11 @@ struct Model::Impl {
         }
         return true;
     }
-    // hc_mix over a chunk: the dots by an F32 GEMM, then the rms scale
+    // hc_mix over a chunk: the dots by an F32 GEMM, then the rms scale (optionally deferred to fused pre_norm)
     bool hc_mix_chunk(Dev& d, Chunk& c, const float* h, const float* fn, int T, float* mixes, std::string& err,
-                      const uint16_t* fn_16 = nullptr, bool is_fp16 = false) {
+                      const uint16_t* fn_16 = nullptr, bool is_fp16 = false,
+                      bool defer_scale = false, bool* scale_deferred = nullptr) {
+        if (scale_deferred != nullptr) *scale_deferred = false;
         const int hcd = g.hc * g.dim, n_mix = (2 + g.hc) * g.hc;
         const float* fn_use = fn;
         if (fn_use == nullptr && fn_16 != nullptr) {
@@ -8551,7 +8553,11 @@ struct Model::Impl {
             err = "cublasSgemm (mHC mixes)";
             return false;
         }
-        hc_mix_scale(h, hcd, n_mix, T, g.eps, mixes, d.st);
+        if (defer_scale && scale_deferred != nullptr) {
+            *scale_deferred = true;
+        } else {
+            hc_mix_scale(h, hcd, n_mix, T, g.eps, mixes, d.st);
+        }
         return true;
     }
 
@@ -21978,6 +21984,11 @@ struct Model::Impl {
         if (l.kv_src && !gemm(d, c, l.c_wkv, c.x16, D, T, c.ckr, HD, 0.0f, err)) return false;
         if (l.kv_src && l.ratio > 1 && !gemm(d, c, l.c_wgate, c.x16, D, T, c.cgr, HD, 0.0f, err)) return false;
 #else
+        static const bool hc_chunk_fuse_on = [] {
+            const char* e = std::getenv("DS4_HC_CHUNK_FUSE");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        const bool hc_fuse_ok = hc_chunk_fuse_on && H == 4 && D <= 8192;
         const bool hc0_a = (nm == 2) && tp_hc0_grp(l.grp);
         const bool tbo_in_do = (tbo != nullptr && tbo->in_ha > 0 && tbo->in_ha < T && tbo->ev_in_b != nullptr &&
                                 !kv_only && l.eg < 0 && dump_s == nullptr);
@@ -21985,16 +21996,36 @@ struct Model::Impl {
             // Wave S17 P1: 2-microbatch CE-TBO — compute Half A pre-attention GEMMs while c.dma_st pulls Half B!
             const bool fused_qk = (nm == 2) && (l.wqa_sharded || l.wkv_sharded) && wqa_wkv_p2p_grp(l.grp);
             auto run_pre_slice = [&](int ro, int nr) -> bool {
-                if (!hc0_a || mi == 0) {
-                    if (!hc_mix_chunk(d, c, c.h + (size_t) ro * H * D, l.hca_fn, nr, c.mix + (size_t) ro * 32, err,
-                                      l.hca_fn_bf16, l.hca_fn_is_fp16))
-                        return false;
-                    hc_split(c.mix + (size_t) ro * 32, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps, nr,
-                             c.a_pre + (size_t) ro * 8, c.a_post + (size_t) ro * 8, c.a_comb + (size_t) ro * 64, s);
+                if (hc_fuse_ok) {
+                    if (!hc0_a || mi == 0) {
+                        bool deferred = false;
+                        if (!hc_mix_chunk(d, c, c.h + (size_t) ro * H * D, l.hca_fn, nr, c.mix + (size_t) ro * 32, err,
+                                          l.hca_fn_bf16, l.hca_fn_is_fp16, true, &deferred))
+                            return false;
+                        hc_chunk_scale_split_prenorm(c.h + (size_t) ro * H * D, c.pre + (size_t) ro * 8, l.attn_norm,
+                                                     D, nr, g.eps, c.mix + (size_t) ro * 32, (2 + H) * H, deferred,
+                                                     true, l.hca_scale, l.hca_base, g.sinkhorn, g.hc_eps,
+                                                     c.a_pre + (size_t) ro * 8, c.a_post + (size_t) ro * 8,
+                                                     c.a_comb + (size_t) ro * 64, c.x + (size_t) ro * D,
+                                                     c.x16 + (size_t) ro * D, s);
+                    } else {
+                        hc_chunk_scale_split_prenorm(c.h + (size_t) ro * H * D, c.pre + (size_t) ro * 8, l.attn_norm,
+                                                     D, nr, g.eps, nullptr, 0, false, false, nullptr, nullptr, 0, 0.0f,
+                                                     nullptr, nullptr, nullptr, c.x + (size_t) ro * D,
+                                                     c.x16 + (size_t) ro * D, s);
+                    }
+                } else {
+                    if (!hc0_a || mi == 0) {
+                        if (!hc_mix_chunk(d, c, c.h + (size_t) ro * H * D, l.hca_fn, nr, c.mix + (size_t) ro * 32, err,
+                                          l.hca_fn_bf16, l.hca_fn_is_fp16))
+                            return false;
+                        hc_split(c.mix + (size_t) ro * 32, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps, nr,
+                                 c.a_pre + (size_t) ro * 8, c.a_post + (size_t) ro * 8, c.a_comb + (size_t) ro * 64, s);
+                    }
+                    hc_pre_norm(c.h + (size_t) ro * H * D, c.pre + (size_t) ro * 8, l.attn_norm, D, H, nr, g.eps,
+                                c.x + (size_t) ro * D, s);
+                    x3::rows_f16(c.x + (size_t) ro * D, D, nullptr, nr, D, c.x16 + (size_t) ro * D, s);
                 }
-                hc_pre_norm(c.h + (size_t) ro * H * D, c.pre + (size_t) ro * 8, l.attn_norm, D, H, nr, g.eps,
-                            c.x + (size_t) ro * D, s);
-                x3::rows_f16(c.x + (size_t) ro * D, D, nullptr, nr, D, c.x16 + (size_t) ro * D, s);
                 float* qr_s = c.qr + (size_t) ro * g.q_lora;
                 float* kvr_s = c.kvr + (size_t) ro * HD;
                 const uint16_t* x16_s = c.x16 + (size_t) ro * D;
@@ -22034,7 +22065,41 @@ struct Model::Impl {
                 if (l.wkv_sharded) allreduce_chunks(c.kvr, (size_t) T * (size_t) HD, ab, mi, c.arb_seq, d.xcnt, s);
             }
         } else {
-            if (hc0_a) {
+            bool x16_done = false;
+            if (hc_fuse_ok && dump_s == nullptr) {
+                if (hc0_a) {
+                    if (!kv_only) {
+                        if (mi == 0) {
+                            bool deferred = false;
+                            if (!hc_mix_chunk(d, c, c.h, l.hca_fn, T, c.mix, err, l.hca_fn_bf16, l.hca_fn_is_fp16,
+                                              true, &deferred))
+                                return false;
+                            hc_chunk_scale_split_prenorm(c.h, c.pre, l.attn_norm, D, T, g.eps, c.mix, (2 + H) * H,
+                                                         deferred, true, l.hca_scale, l.hca_base, g.sinkhorn, g.hc_eps,
+                                                         c.a_pre, c.a_post, c.a_comb, c.x, c.x16, s);
+                            s16_hc_chunk_bcast(d, c, mi, T, false, s);
+                        } else {
+                            hc_chunk_scale_split_prenorm(c.h, c.pre, l.attn_norm, D, T, g.eps, nullptr, 0, false, false,
+                                                         nullptr, nullptr, 0, 0.0f, nullptr, nullptr, nullptr, c.x,
+                                                         c.x16, s);
+                            s16_hc_chunk_bcast(d, c, mi, T, false, s);
+                        }
+                    } else {
+                        hc_chunk_scale_split_prenorm(c.h, c.pre, l.attn_norm, D, T, g.eps, nullptr, 0, false, false,
+                                                     nullptr, nullptr, 0, 0.0f, nullptr, nullptr, nullptr, c.x,
+                                                     c.x16, s);
+                    }
+                } else {
+                    bool deferred = false;
+                    if (!hc_mix_chunk(d, c, c.h, l.hca_fn, T, c.mix, err, l.hca_fn_bf16, l.hca_fn_is_fp16,
+                                      true, &deferred))
+                        return false;
+                    hc_chunk_scale_split_prenorm(c.h, c.pre, l.attn_norm, D, T, g.eps, c.mix, (2 + H) * H, deferred,
+                                                 true, l.hca_scale, l.hca_base, g.sinkhorn, g.hc_eps, c.a_pre, c.a_post,
+                                                 c.a_comb, c.x, c.x16, s);
+                }
+                x16_done = true;
+            } else if (hc0_a) {
                 if (!kv_only) {
                     if (mi == 0) {
                         if (!hc_mix_chunk(d, c, c.h, l.hca_fn, T, c.mix, err, l.hca_fn_bf16, l.hca_fn_is_fp16)) return false;
@@ -22057,7 +22122,7 @@ struct Model::Impl {
             dump_sub(d, "a_post", l.il, p0, T, c.a_post, (size_t) T * 8 * 4);
             dump_sub(d, "a_comb", l.il, p0, T, c.a_comb, (size_t) T * 64 * 4);
             dump_sub(d, "attn_x", l.il, p0, T, c.x, (size_t) T * D * 4);
-            x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
+            if (!x16_done) x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
             prof_mark(d, 5);
             if (!kv_only) {
                 const bool fused_qk = (nm == 2) && (l.wqa_sharded || l.wkv_sharded) && wqa_wkv_p2p_grp(l.grp);
@@ -22573,8 +22638,35 @@ struct Model::Impl {
         hc_mix_split(c.h, l.hcf_fn, g.hc * g.dim, (2 + g.hc) * g.hc, T, g.eps, c.mix, l.hcf_scale, l.hcf_base, H,
                      g.sinkhorn, g.hc_eps, c.f_pre, c.f_post, c.f_comb, s);
 #else
+        bool x16_f_done = false;
         const bool hc0_f = (nm == 2) && tp_hc0_grp(l.grp);
-        if (hc0_f) {
+        if (hc_fuse_ok) {
+            if (hc0_f) {
+                if (mi == 0) {
+                    bool deferred = false;
+                    if (!hc_mix_chunk(d, c, c.h, l.hcf_fn, T, c.mix, err, l.hcf_fn_bf16, l.hcf_fn_is_fp16,
+                                      true, &deferred))
+                        return false;
+                    hc_chunk_scale_split_prenorm(c.h, c.a_pre, l.ffn_norm, D, T, g.eps, c.mix, (2 + H) * H, deferred,
+                                                 true, l.hcf_scale, l.hcf_base, g.sinkhorn, g.hc_eps, c.f_pre, c.f_post,
+                                                 c.f_comb, c.x, c.x16, s);
+                    s16_hc_chunk_bcast(d, c, mi, T, true, s);
+                } else {
+                    hc_chunk_scale_split_prenorm(c.h, c.a_pre, l.ffn_norm, D, T, g.eps, nullptr, 0, false, false,
+                                                 nullptr, nullptr, 0, 0.0f, nullptr, nullptr, nullptr, c.x, c.x16, s);
+                    s16_hc_chunk_bcast(d, c, mi, T, true, s);
+                }
+            } else {
+                bool deferred = false;
+                if (!hc_mix_chunk(d, c, c.h, l.hcf_fn, T, c.mix, err, l.hcf_fn_bf16, l.hcf_fn_is_fp16,
+                                  true, &deferred))
+                    return false;
+                hc_chunk_scale_split_prenorm(c.h, c.a_pre, l.ffn_norm, D, T, g.eps, c.mix, (2 + H) * H, deferred,
+                                             true, l.hcf_scale, l.hcf_base, g.sinkhorn, g.hc_eps, c.f_pre, c.f_post,
+                                             c.f_comb, c.x, c.x16, s);
+            }
+            x16_f_done = true;
+        } else if (hc0_f) {
             if (mi == 0) {
                 if (!hc_mix_chunk(d, c, c.h, l.hcf_fn, T, c.mix, err, l.hcf_fn_bf16, l.hcf_fn_is_fp16)) return false;
                 hc_split(c.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, T, c.f_pre, c.f_post, c.f_comb, s);
@@ -22588,7 +22680,11 @@ struct Model::Impl {
             hc_pre_norm(c.h, c.a_pre, l.ffn_norm, D, H, T, g.eps, c.x, s);
         }
 #endif
+#if defined(STRATA_METAL)
         x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
+#else
+        if (!x16_f_done) x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
+#endif
         const bool gate0_p = (nm == 2) && tp_gate0_grp(l.grp);
         if (!gate0_p || mi == 0) {
             static const bool router_cublas = std::getenv("DS4_ROUTER_CUBLAS") == nullptr || std::atoi(std::getenv("DS4_ROUTER_CUBLAS")) != 0;

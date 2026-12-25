@@ -4769,6 +4769,85 @@ __global__ void __launch_bounds__(kThreads) hc_mix_scale_kernel(const float* __r
     if (threadIdx.x < n_mix) mixes[(size_t) t * 32 + threadIdx.x] *= inv;
 }
 
+// Fused prefill hc_mix_scale + hc_split(hc=4) + hc_pre_norm (+ optional FP16 rows_f16) in 1 pass over h (0-ULP).
+// Supports dim <= 8192, hc == 4; reads h once (ld.global.cs), computes both rms(h) and pre_norm(h), and optionally writes x16.
+__global__ void __launch_bounds__(1024) hc_chunk_scale_split_prenorm_kernel(
+    const float* __restrict__ h, const float* __restrict__ in_pre, const float* __restrict__ norm_w,
+    int dim, float eps,
+    float* __restrict__ mixes, int n_mix, bool do_scale, bool do_split,
+    const float* __restrict__ scale, const float* __restrict__ base, int iters, float hc_eps,
+    float* __restrict__ out_pre, float* __restrict__ out_post, float* __restrict__ out_comb,
+    float* __restrict__ x, uint16_t* __restrict__ x16) {
+    const int t = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31, wid = tid >> 5;
+    const float* ht = h + (size_t) t * 4 * (size_t) dim;
+    const float* mpre = in_pre + (size_t) t * 8;
+    float* xt = x + (size_t) t * (size_t) dim;
+    uint16_t* x16t = x16 != nullptr ? (x16 + (size_t) t * (size_t) dim) : nullptr;
+
+    const float m0 = mpre[0], m1 = mpre[1], m2 = mpre[2], m3 = mpre[3];
+    float r[8];
+    float ss_x = 0.0f;
+    float sq_h = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int e = tid + j * 1024;
+        if (e < dim) {
+            const float h0 = ld_cs_f32(ht + e);
+            const float h1 = ld_cs_f32(ht + (size_t) dim + e);
+            const float h2 = ld_cs_f32(ht + (size_t) 2 * dim + e);
+            const float h3 = ld_cs_f32(ht + (size_t) 3 * dim + e);
+            if (do_scale) sq_h += h0 * h0 + h1 * h1 + h2 * h2 + h3 * h3;
+            const float a = m0 * h0 + m1 * h1 + m2 * h2 + m3 * h3;
+            r[j] = a;
+            ss_x += a * a;
+        }
+    }
+
+    __shared__ float sh_ss[32];
+    __shared__ float sh_sq[32];
+    __shared__ float smx[32];
+    ss_x = warp_sum(ss_x);
+    if (lane == 0) sh_ss[wid] = ss_x;
+    if (do_scale) {
+        sq_h = warp_sum(sq_h);
+        if (lane == 0) sh_sq[wid] = sq_h;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        const float tot_ss = warp_sum(sh_ss[lane]);
+        if (lane == 0) sh_ss[0] = rsqrtf(fast_div_pos(tot_ss, (float) dim) + eps);
+        if (do_scale || do_split) {
+            float mv = (lane < n_mix) ? mixes[(size_t) t * 32 + lane] : 0.0f;
+            if (do_scale) {
+                const float tot_sq = warp_sum(sh_sq[lane]);
+                const float inv_h = rsqrtf(fast_div_pos(tot_sq, (float) (4 * dim)) + eps);
+                mv *= inv_h;
+                if (lane < n_mix) mixes[(size_t) t * 32 + lane] = mv;
+            }
+            if (do_split) {
+                smx[lane] = mv;
+                __syncwarp();
+                hc_split_body<true>(smx, t, lane, scale, base, 4, iters, hc_eps, out_pre, out_post, out_comb);
+            }
+        }
+    }
+    __syncthreads();
+
+    const float inv_x = sh_ss[0];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int e = tid + j * 1024;
+        if (e < dim) {
+            const float val = norm_w != nullptr ? (r[j] * inv_x * norm_w[e]) : r[j];
+            xt[e] = val;
+            if (x16t != nullptr) x16t[e] = __half_as_ushort(__float2half_rn(val));
+        }
+    }
+}
+
 __global__ void engram_dequant_tok_kernel(const uint8_t* __restrict__ src, size_t per, int cols, int hd,
                                           float* __restrict__ out, int fmt, size_t rs) {
     const int r = blockIdx.x, t = r / cols, c = r - t * cols;
@@ -5861,6 +5940,17 @@ bool hc_mix_scale_chunk(const float* h, const float* fn, int hcdim, int n_mix, i
     strata_ds4_launch(hc_mix_scale_chunk_kernel, cdiv(T, 8), kThreads, 0, s, h, fn, hcdim, n_mix, T, eps, mixes);
     return true;
 }
+bool hc_chunk_scale_split_prenorm(const float* h, const float* in_pre, const float* norm_w, int dim, int T, float eps,
+                                  float* mixes, int n_mix, bool do_scale, bool do_split,
+                                  const float* scale, const float* base, int iters, float hc_eps,
+                                  float* out_pre, float* out_post, float* out_comb,
+                                  float* x, uint16_t* x16, cudaStream_t s) {
+    if (T <= 0 || dim <= 0 || dim > 8192) return false;
+    strata_ds4_launch(hc_chunk_scale_split_prenorm_kernel, T, 1024, 0, s,
+                      h, in_pre, norm_w, dim, eps, mixes, n_mix, do_scale, do_split,
+                      scale, base, iters, hc_eps, out_pre, out_post, out_comb, x, x16);
+    return true;
+}
 
 // Wave S11: Wide-column hc_msn (6 cols/CTA, 256t: reads h ONCE per 6 cols => 6x less h traffic, 1.98x faster at T=32, 0 spills)
 template <int WKind, int KCOLS>
@@ -5998,13 +6088,23 @@ void hc_msn(const HcMsn& a, cudaStream_t s, int T) {
         const char* e = std::getenv("DS4_HC_MSN_WIDE");
         return e == nullptr || std::atoi(e) != 0;
     }();
-    if (wide_on && T >= 16 && a.n_mix == 24 && a.f.hc == 4 && (a.f.dim & 3) == 0) {
-        const dim3 wgrid(5u, (unsigned) T);
-        if (a.fn16 != nullptr) {
-            if (a.fn_is_fp16) strata_ds4_launch(hc_msn_wide_kernel<2, 6>, wgrid, 256, 0, s, a);
-            else strata_ds4_launch(hc_msn_wide_kernel<1, 6>, wgrid, 256, 0, s, a);
+    if (wide_on && T >= 6 && a.n_mix == 24 && a.f.hc == 4 && (a.f.dim & 3) == 0) {
+        if (T >= 16) {
+            const dim3 wgrid(5u, (unsigned) T);
+            if (a.fn16 != nullptr) {
+                if (a.fn_is_fp16) strata_ds4_launch(hc_msn_wide_kernel<2, 6>, wgrid, 256, 0, s, a);
+                else strata_ds4_launch(hc_msn_wide_kernel<1, 6>, wgrid, 256, 0, s, a);
+            } else {
+                strata_ds4_launch(hc_msn_wide_kernel<0, 6>, wgrid, 256, 0, s, a);
+            }
         } else {
-            strata_ds4_launch(hc_msn_wide_kernel<0, 6>, wgrid, 256, 0, s, a);
+            const dim3 wgrid(7u, (unsigned) T);
+            if (a.fn16 != nullptr) {
+                if (a.fn_is_fp16) strata_ds4_launch(hc_msn_wide_kernel<2, 4>, wgrid, 256, 0, s, a);
+                else strata_ds4_launch(hc_msn_wide_kernel<1, 4>, wgrid, 256, 0, s, a);
+            } else {
+                strata_ds4_launch(hc_msn_wide_kernel<0, 4>, wgrid, 256, 0, s, a);
+            }
         }
         return;
     }
