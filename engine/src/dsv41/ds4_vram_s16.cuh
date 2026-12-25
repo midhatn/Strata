@@ -265,7 +265,7 @@ __global__ void s16_p2p_bcast2_push_k(const uint32_t* __restrict__ src0, const u
 }
 
 __global__ void s16_p2p_wait_and_plan_k(const unsigned* self_done,
-                                        const int* __restrict__ ridx,
+                                        const int* ridx,
                                         const unsigned long long* __restrict__ vram_tab,
                                         unsigned long long* __restrict__ plan_ptr,
                                         size_t n_elems, int n_exp,
@@ -278,7 +278,8 @@ __global__ void s16_p2p_wait_and_plan_k(const unsigned* self_done,
     __syncthreads();
     if (ridx != nullptr && vram_tab != nullptr && plan_ptr != nullptr) {
         for (size_t i = threadIdx.x; i < n_elems; i += blockDim.x) {
-            const int e = ridx[i];
+            int e = -1;
+            asm volatile("ld.global.s32 %0, [%1];" : "=r"(e) : "l"(ridx + i) : "memory");
             plan_ptr[i] = (e >= 0 && e < n_exp) ? vram_tab[e] : 0ull;
         }
     }

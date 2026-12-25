@@ -11966,7 +11966,7 @@ struct Model::Impl {
         std::vector<uint8_t> synced(devs.size(), 0);
         const int64_t pfx_pos = q.pfx_pos;
         auto trim_or_demote = [&](size_t di, KvVmmBuf& b, uint8_t*& qptr, uint8_t*& sptr) {
-            if (b.va == 0 || b.in_slab) return;
+            if (b.va == 0 || b.in_slab || b.host_spill != nullptr) return;
             const size_t gran = kv_vmm_devs[di].gran;
             if (new_pos <= 0 && b.slab_ptr != nullptr) {
                 if (b.sub_page >= 0) {
@@ -13693,6 +13693,15 @@ struct Model::Impl {
                         }
                     }
                 }
+            }
+        for (size_t gi = 0; gi < groups.size(); ++gi)
+            if (win_tp_shared_grp((int) gi)) {
+                Dev& d0 = devs[(size_t) groups[gi].mem[0]];
+                Dev& d1 = devs[(size_t) groups[gi].mem[1]];
+                cudaSetDevice(d0.id);
+                cudaEventRecord(d0.ev_out, d0.st);
+                cudaSetDevice(d1.id);
+                cudaStreamWaitEvent(d1.st, d0.ev_out, 0);
             }
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
