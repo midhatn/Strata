@@ -1792,7 +1792,7 @@ __global__ void __launch_bounds__(kThreads) light_kernel(const SetArgs a, const 
 // The release's form, for the experts of more rows (5 .. 16: compute bound, registers tuned): grid (n_ff / 8 or n_embd / 8, n_exp), a light expert's rows, a warp a row of the weights (gate and up, or down), every
 // row of the expert a pass -> h16 (the F16 swiglu) or y
 template <int T, int NE, bool GATE_UP>
-__global__ void __launch_bounds__(kThreads) light_kernel_rows(const SetArgs a, const int8_t* __restrict__ xq,
+__global__ void __launch_bounds__(kThreads, 2) light_kernel_rows(const SetArgs a, const int8_t* __restrict__ xq,
                                                           const float* __restrict__ xd) {
     constexpr bool kUseFastQ10 = (T == kQ1_0);
     __shared__ __align__(16) uint32_t tab[kUseFastQ10 ? kTabWords<T, true> : (Ty<T>::TAB > 0 ? Ty<T>::TAB : 1)];
