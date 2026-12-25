@@ -19477,7 +19477,12 @@ struct Model::Impl {
                                           int seed_tok, int* tok_out, float* cf_out, bool& did_fused) -> bool {
             did_fused = false;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-            if (!colocated_head || !mk || !mtp_graph_on || !strata::ds4::host_s16::mtp_head_graph_enabled() ||
+            static const int pctree_mode_s17 = [] {
+                const char* e = std::getenv("DS4_PCTREE");
+                return (e != nullptr && *e != '\0') ? std::atoi(e) : 0;
+            }();
+            if (pctree_mode_s17 > 0 || !colocated_head || !mk || !mtp_graph_on ||
+                !strata::ds4::host_s16::mtp_head_graph_enabled() ||
                 !strata::ds4::sync_s17::dspark_fused_graph_enabled() || mtp_graph_failed || mtp_head_graph_failed ||
                 dspark_fused_graph_failed || dump_d != nullptr || dump_l != nullptr || dump_s != nullptr ||
                 prof_on || prof_window || d_ints == nullptr || d_confv == nullptr ||
@@ -21725,6 +21730,15 @@ struct Model::Impl {
             }
 #endif
             const CachedMat* eg_w16_p = eg_w16.n_slices > 0 ? &eg_w16 : nullptr;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            if (mi == 0 && c.nv6_pending_seq != 0u && c.nv6_ack != nullptr) {
+                if (!strata::ds4::sync_s17::stream_wait_ge_u32(s, c.nv6_ack, c.nv6_pending_seq)) {
+                    err = "s17 engram nv6_ack wait failed";
+                    return false;
+                }
+                c.nv6_pending_seq = 0u;
+            }
+#endif
             for (int s0 = 0; s0 < T; s0 += 256) {
                 const int ns = std::min(256, T - s0);
                 engram_dequant_tok(c.eg_rows + (size_t) s0 * per, per, cols, ns, ehd, c.eg_x, s, (int) eg_fmt[(size_t) l.eg], eg_rb);
@@ -22317,6 +22331,15 @@ struct Model::Impl {
                 return false;
         }
         if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if (mi == 0 && c.nv6_pending_seq != 0u && c.nv6_ack != nullptr) {
+            if (!strata::ds4::sync_s17::stream_wait_ge_u32(s, c.nv6_ack, c.nv6_pending_seq)) {
+                err = "s17 attn hc_post nv6_ack wait failed";
+                return false;
+            }
+            c.nv6_pending_seq = 0u;
+        }
+#endif
         dump_sub(d, "h_in", l.il, p0, T, c.h, (size_t) T * H * D * 4);
         hc_post_inplace(c.acc, c.h, c.a_post, c.a_comb, D, H, T, s);
         if (dump_l != nullptr && mi == 0) dump_layer(d, c.h, 1000 + l.il, p0, T);   // (after the attention, as the window path)
@@ -23078,6 +23101,28 @@ struct Model::Impl {
         Dev& d = devs[(size_t) di];
         Chunk& c = *chunks[(size_t) di];
         cudaSetDevice(d.id);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        struct S17ChunkRunGuard {
+            Dev& dv;
+            Chunk& ch;
+            void clear_flags() noexcept {
+                ch.dma_put_pending = false;
+                ch.dma_yoco_pending = false;
+                ch.peer_pending_ack = nullptr;
+                ch.peer_pending_nnext = 0;
+                ch.peer_pending_win = 0;
+                ch.nv6_pending_seq = 0;
+            }
+            S17ChunkRunGuard(Dev& d_, Chunk& c_) noexcept : dv(d_), ch(c_) { clear_flags(); }
+            ~S17ChunkRunGuard() noexcept {
+                if (ch.dma_st != nullptr) {
+                    (void) cudaSetDevice(dv.id);
+                    (void) cudaStreamSynchronize(ch.dma_st);
+                }
+                clear_flags();
+            }
+        } s17_run_guard{d, c};
+#endif
         cudaStream_t s = d.st;
         const int D = g.dim, H = g.hc, nk = (int) run.T.size();
         Streamer S;
@@ -23281,7 +23326,7 @@ struct Model::Impl {
                     yoco_defer_list.push_back((int) si);
                 }
         }
-        auto drain_yoco_sr = [&](int sidx, int limit_k, bool blocking) -> bool {
+        auto drain_yoco_sr = [&](int sidx, int limit_k, bool blocking, bool pass_warmed) -> bool {
             Src& sr = srcs[(size_t) sidx];
             const bool use_peer_kv = peer_kv_active(sr);
             const int src_di = L[(size_t) sr.layer].dev;
@@ -23310,7 +23355,7 @@ struct Model::Impl {
                         x.bytes[x.n++] = (size_t) ng * ik_rb();
                     }
                     if (x.n > 0) {
-                        if (blocking && c.memops_warmed_keys.empty()) host_wait_at_least(sr.c_flag[0], dwin);
+                        if (blocking && !pass_warmed) host_wait_at_least(sr.c_flag[0], dwin);
                         cudaStream_t y_s = (strata::ds4::sync_s17::prefill_ce_kv_enabled() && c.dma_st != nullptr) ? c.dma_st : s;
                         if (!strata::ds4::sync_s17::xfer_get_peer_ce_memops(x, d.id, src_id, sr.c_flag[0], dwin, nullptr, y_s)) {
                             err = "s17 yoco peer_kv get failed";
@@ -23337,7 +23382,7 @@ struct Model::Impl {
                         x.dst[x.n] = sr.ik[(size_t) di] + (size_t) (g_first - pfx_r) * ik_rb();
                         x.bytes[x.n++] = (size_t) ng * ik_rb();
                     }
-                    if (blocking && x.n > 0 && c.memops_warmed_keys.empty()) host_wait_at_least(sr.flag(dslot), dwin);
+                    if (blocking && x.n > 0 && !pass_warmed) host_wait_at_least(sr.flag(dslot), dwin);
                     cudaStream_t y_s = (strata::ds4::sync_s17::prefill_ce_kv_enabled() && c.dma_st != nullptr) ? c.dma_st : s;
                     if (!strata::ds4::sync_s17::xfer_get_ce_memops(
                             x, x.n > 0 ? sr.flag(dslot) : nullptr, dwin,
@@ -23385,7 +23430,7 @@ struct Model::Impl {
                     }
             }
             if (!chunk_go(k)) {
-                for (int sidx : yoco_defer_list) (void) drain_yoco_sr(sidx, k, true);
+                for (int sidx : yoco_defer_list) (void) drain_yoco_sr(sidx, k, true, false);
                 return halt_end(di, err);   // (a Stop: the chunks every device reaches are done)
             }
             const int64_t p0 = run.p0[(size_t) k];
@@ -23483,7 +23528,8 @@ struct Model::Impl {
                             const bool tbo_in_ok = strata::ds4::sync_s17::prefill_tbo_enabled() && c.dma_st != nullptr &&
                                                    n_sl >= 2 && T >= 256 && run.r0(k, il) == 0 && !run.kv_only(k, il) &&
                                                    L0.eg < 0 && !tap_here && dump_s == nullptr && dump_l == nullptr;
-                            const uint32_t nv6_sq = use_nv6 ? ++c.nv6_seq : 0u;
+                            const uint32_t nv6_sq_a = use_nv6 ? ++c.nv6_seq : 0u;
+                            const uint32_t nv6_sq_b = (use_nv6 && tbo_in_ok) ? ++c.nv6_seq : nv6_sq_a;
                             cudaStream_t rx_s = (tbo_in_ok || (c.dma_st != nullptr && strata::ds4::sync_s17::prefill_ce_kv_enabled()))
                                                     ? c.dma_st : s;
                             if (rx_s != s) {
@@ -23519,42 +23565,42 @@ struct Model::Impl {
                             if (!s17_pass_warmed) {
                                 // First occurrence of (pass, T): ensure upstream flag is already raised before queuing
                                 // cuStreamWaitValue32 so lazy cuBLAS shape module loading on this GPU never blocks!
-                                if (use_nv6 && mi == 1) host_wait_at_least(c0.nv6_flag, nv6_sq);
+                                if (use_nv6 && mi == 1) host_wait_at_least(c0.nv6_flag, nv6_sq_b);
                                 else host_wait_at_least(a.hand_flag[(size_t) hidx], wp.win);
                             }
-                            auto do_rx_range = [&](int sb, int se, bool write_ack) -> bool {
+                            auto do_rx_range = [&](int sb, int se, bool write_ack, uint32_t nv6_sq_cur) -> bool {
                                 if (use_nv6 && mi == 1) {
                                     return strata::ds4::sync_s17::chunk_xfer_peer_slices_memops(
-                                        dst_d, d.id, src_d0, d0_id, c0.nv6_flag, nv6_sq, n_sl, sb, se,
-                                        write_ack ? c0.nv6_ack : nullptr, nv6_sq, rx_s);
+                                        dst_d, d.id, src_d0, d0_id, c0.nv6_flag, nv6_sq_cur, n_sl, sb, se,
+                                        write_ack ? c0.nv6_ack : nullptr, nv6_sq_cur, rx_s);
                                 }
                                 unsigned* ack_p = write_ack ? (a.hand_ack + ((size_t) hidx * 8 + mi) * 32) : nullptr;
                                 unsigned* nv6_f = (use_nv6 && mi == 0) ? c.nv6_flag : nullptr;
                                 if (use_peer) {
                                     return strata::ds4::sync_s17::chunk_xfer_peer_slices_memops(
                                         dst_d, d.id, src_a, src_id, a.hand_flag[(size_t) hidx], wp.win, n_sl, sb, se,
-                                        ack_p, wp.win, rx_s, nv6_f, nv6_sq);
+                                        ack_p, wp.win, rx_s, nv6_f, nv6_sq_cur);
                                 }
                                 return strata::ds4::sync_s17::chunk_xfer_get_slices_memops(
-                                    dst_d, a.hand_flag[(size_t) hidx], wp.win, n_sl, sb, se, ack_p, rx_s, nv6_f, nv6_sq);
+                                    dst_d, a.hand_flag[(size_t) hidx], wp.win, n_sl, sb, se, ack_p, rx_s, nv6_f, nv6_sq_cur);
                             };
                             if (tbo_in_ok) {
                                 const int half_sl = n_sl / 2;
-                                if (!do_rx_range(0, half_sl, false)) { err = "s17 stage-entry half A rx failed"; return false; }
+                                if (!do_rx_range(0, half_sl, false, nv6_sq_a)) { err = "s17 stage-entry half A rx failed"; return false; }
                                 CK(cudaEventRecord(c.ev_tbo_a, rx_s));
-                                if (!do_rx_range(half_sl, n_sl, true)) { err = "s17 stage-entry half B rx failed"; return false; }
+                                if (!do_rx_range(half_sl, n_sl, true, nv6_sq_b)) { err = "s17 stage-entry half B rx failed"; return false; }
                                 CK(cudaEventRecord(c.ev_tbo_b, rx_s));
                                 tbo_plan.in_ha = strata::ds4::sync_s17::tbo_half_a(T);
                                 tbo_plan.ev_in_b = c.ev_tbo_b;
                                 stage_entry_dma_pending_b = true;
                             } else {
-                                if (!do_rx_range(0, n_sl, true)) { err = "s17 stage-entry rx failed"; return false; }
+                                if (!do_rx_range(0, n_sl, true, nv6_sq_b)) { err = "s17 stage-entry rx failed"; return false; }
                                 if (rx_s != s) {
                                     CK(cudaEventRecord(c.ev_tbo_b, rx_s));
                                     stage_entry_dma_pending_b = true;
                                 }
                             }
-                            if (use_nv6 && mi == 0) c.nv6_pending_seq = nv6_sq;
+                            if (use_nv6 && mi == 0) c.nv6_pending_seq = nv6_sq_b;
                         } else
 #endif
                         {
@@ -23570,7 +23616,7 @@ struct Model::Impl {
                     Src& sr = srcs[(size_t) sidx];
                     if (L[(size_t) sr.layer].grp == L0.grp) continue;
                     if (!kv_vmm_slave((size_t) di)) {
-                        if (yoco_defer[(size_t) sidx] && !drain_yoco_sr(sidx, k, true)) return false;
+                        if (yoco_defer[(size_t) sidx] && !drain_yoco_sr(sidx, k, true, s17_pass_warmed)) return false;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
                         if (c.dma_yoco_pending) {
                             CK(cudaStreamWaitEvent(s, c.ev_kv_in, 0));
@@ -23752,8 +23798,8 @@ struct Model::Impl {
             if (run.yoco >= 0 && !run.runs(k, g.nl - 1)) {
                 for (int sidx : yoco_defer_list) {
                     const int must_k = k + 1 - (Src::kSrChunkSlots - 2);
-                    if (must_k > 0 && !drain_yoco_sr(sidx, must_k, true)) return false;
-                    if (!drain_yoco_sr(sidx, k + 1, false)) return false;
+                    if (must_k > 0 && !drain_yoco_sr(sidx, must_k, true, false)) return false;
+                    if (!drain_yoco_sr(sidx, k + 1, false, true)) return false;
                 }
             }
             if (di == head_dev && (size_t) k < chunk_done.size()) {
@@ -23779,7 +23825,7 @@ struct Model::Impl {
                 }
             }
         }
-        for (int sidx : yoco_defer_list) if (!drain_yoco_sr(sidx, nk, true)) return false;
+        for (int sidx : yoco_defer_list) if (!drain_yoco_sr(sidx, nk, true, false)) return false;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
         if (c.peer_pending_ack != nullptr) {
             if (!strata::ds4::sync_s17::stream_wait_flags_ge_u32(

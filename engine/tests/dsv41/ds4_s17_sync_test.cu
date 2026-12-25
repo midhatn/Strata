@@ -268,6 +268,116 @@ static void test_t2_stress_and_bench(int ndev) {
     CK(cudaFreeHost(flag)); CK(cudaFreeHost(ack)); CK(cudaFreeHost(h_stage)); CK(cudaFreeHost(b_host));
 }
 
+
+// [T2b] Cross-GPU multi-chunk cuMemMap VMM cudaMemcpyPeerAsync test (single-device cuMemSetAccess,
+// matching DS4_KV_POOL=1 layout where sr.ckv/sr.ik are multi-chunk VMM allocations without cross-pair access).
+static void test_t2b_vmm_peer_ce(int ndev) {
+    using namespace strata::ds4::sync_s17;
+#if defined(__linux__)
+    void* h = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) h = dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
+    CHECK(h != nullptr, "libcuda.so.1 dlopen failed in T2b");
+    using CuResult = int;
+    using CuDevPtr = unsigned long long;
+    using CuHandle = unsigned long long;
+    struct CuMemLoc { int type; int id; };
+    struct CuMemAllocProp {
+        int type;
+        int requestedHandleTypes;
+        CuMemLoc location;
+        void* win32HandleMetaData;
+        struct { unsigned char compressionType; unsigned char gpuDirectRDMACapable; unsigned short usage; unsigned char reserved[4]; } allocFlags;
+    };
+    struct CuMemAccessDesc { CuMemLoc location; int flags; };
+
+    auto load = [h](auto& fn, const char* sym) -> bool {
+        fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(dlsym(h, sym));
+        return fn != nullptr;
+    };
+    CuResult (*cu_gran)(size_t*, const CuMemAllocProp*, int) = nullptr;
+    CuResult (*cu_create)(CuHandle*, size_t, const CuMemAllocProp*, unsigned long long) = nullptr;
+    CuResult (*cu_reserve)(CuDevPtr*, size_t, size_t, CuDevPtr, unsigned long long) = nullptr;
+    CuResult (*cu_map)(CuDevPtr, size_t, size_t, CuHandle, unsigned long long) = nullptr;
+    CuResult (*cu_set_acc)(CuDevPtr, size_t, const CuMemAccessDesc*, size_t) = nullptr;
+    CuResult (*cu_unmap)(CuDevPtr, size_t) = nullptr;
+    CuResult (*cu_rel)(CuHandle) = nullptr;
+    CuResult (*cu_free)(CuDevPtr, size_t) = nullptr;
+    CHECK(load(cu_gran, "cuMemGetAllocationGranularity") && load(cu_create, "cuMemCreate") &&
+          load(cu_reserve, "cuMemAddressReserve") && load(cu_map, "cuMemMap") &&
+          load(cu_set_acc, "cuMemSetAccess") && load(cu_unmap, "cuMemUnmap") &&
+          load(cu_rel, "cuMemRelease") && load(cu_free, "cuMemAddressFree"),
+          "VMM driver symbols missing");
+
+    const int dev0 = 0;
+    const int dev1 = (ndev >= 2) ? 1 : 0;
+    CK(cudaSetDevice(dev0)); CK(cudaFree(0));
+    CK(cudaSetDevice(dev1)); CK(cudaFree(0));
+
+    CuMemAllocProp prop0{};
+    prop0.type = 1;            // CU_MEM_ALLOCATION_TYPE_PINNED
+    prop0.location = {1, dev0}; // CU_MEM_LOCATION_TYPE_DEVICE
+    size_t gran = 0;
+    CHECK(cu_gran(&gran, &prop0, 0) == 0 && gran >= (1u << 20), "cuMemGetAllocationGranularity failed");
+    const size_t total_sz = 2u * gran;   // 2 physical chunks (4 MiB) to test cross-chunk boundary copy!
+
+    auto make_vmm_2chunk = [&](int dev_id, CuDevPtr& va, CuHandle hs[2]) {
+        CuMemAllocProp pr{};
+        pr.type = 1;
+        pr.location = {1, dev_id};
+        CHECK(cu_reserve(&va, total_sz, gran, 0, 0) == 0, "cuMemAddressReserve failed");
+        for (int c = 0; c < 2; ++c) {
+            CHECK(cu_create(&hs[c], gran, &pr, 0) == 0, "cuMemCreate failed");
+            CHECK(cu_map(va + (CuDevPtr) c * gran, gran, 0, hs[c], 0) == 0, "cuMemMap failed");
+        }
+        // Strictly single-device cuMemSetAccess (exact DS4_KV_POOL=1 cross-pair pattern!)
+        CuMemAccessDesc ad{{1, dev_id}, 3};   // CU_MEM_ACCESS_FLAGS_PROT_READWRITE = 3
+        CHECK(cu_set_acc(va, total_sz, &ad, 1) == 0, "cuMemSetAccess failed");
+    };
+
+    CuDevPtr va0 = 0, va1 = 0;
+    CuHandle h0[2] = {0, 0}, h1[2] = {0, 0};
+    make_vmm_2chunk(dev0, va0, h0);
+    make_vmm_2chunk(dev1, va1, h1);
+
+    // Copy 2 MiB slice spanning ACROSS the physical chunk boundary [gran/2, gran/2 + gran)!
+    const size_t off = gran / 2;
+    const size_t copy_sz = gran;
+    std::vector<uint8_t> h_in(copy_sz), h_out(copy_sz, 0);
+    for (size_t i = 0; i < copy_sz; ++i) h_in[i] = (uint8_t) ((i * 97u + 41u) & 0xffu);
+
+    cudaStream_t s0 = nullptr, s1 = nullptr;
+    CK(cudaSetDevice(dev0)); CK(cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking));
+    CK(cudaSetDevice(dev1)); CK(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking));
+    unsigned* flag = nullptr;
+    CK(cudaHostAlloc(&flag, 32 * sizeof(unsigned), cudaHostAllocMapped | cudaHostAllocPortable));
+    std::memset(flag, 0, 32 * sizeof(unsigned));
+
+    CK(cudaSetDevice(dev0));
+    CK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(va0) + off, h_in.data(), copy_sz, cudaMemcpyHostToDevice, s0));
+    CHECK(stream_write_u32(s0, flag, 1u), "T2b stream_write_u32 failed");
+
+    struct VmmXfer { const void* src[1]; void* dst[1]; size_t bytes[1]; int n; };
+    VmmXfer vx{{reinterpret_cast<const uint8_t*>(va0) + off}, {reinterpret_cast<uint8_t*>(va1) + off}, {copy_sz}, 1};
+    CK(cudaSetDevice(dev1));
+    CHECK(xfer_get_peer_ce_memops(vx, dev1, dev0, flag, 1u, nullptr, s1), "T2b VMM PeerCE failed");
+    CK(cudaStreamSynchronize(s1));
+    CK(cudaSetDevice(dev0)); CK(cudaStreamSynchronize(s0));
+    CK(cudaSetDevice(dev1));
+    CK(cudaMemcpy(h_out.data(), reinterpret_cast<const uint8_t*>(va1) + off, copy_sz, cudaMemcpyDeviceToHost));
+    CHECK(std::memcmp(h_in.data(), h_out.data(), copy_sz) == 0, "T2b multi-chunk VMM PeerCE parity mismatch!");
+    std::printf("[T2b] Multi-chunk VMM cuMemMap PeerCE PASS (dev%d->dev%d, single-dev cuMemSetAccess, cross-chunk %zu MiB, 0-ULP)\n",
+                dev0, dev1, copy_sz >> 20);
+
+    CK(cudaSetDevice(dev0)); CK(cudaStreamDestroy(s0));
+    CK(cudaSetDevice(dev1)); CK(cudaStreamDestroy(s1));
+    CK(cudaFreeHost(flag));
+    for (int c = 0; c < 2; ++c) { (void) cu_unmap(va0 + (CuDevPtr) c * gran, gran); (void) cu_rel(h0[c]); }
+    (void) cu_free(va0, total_sz);
+    for (int c = 0; c < 2; ++c) { (void) cu_unmap(va1 + (CuDevPtr) c * gran, gran); (void) cu_rel(h1[c]); }
+    (void) cu_free(va1, total_sz);
+#endif
+}
+
 static void test_t3_cublas_zero_deadlock(int ndev) {
     using namespace strata::ds4::sync_s17;
     const int dev0 = 0;
@@ -519,6 +629,7 @@ int main() {
     bool memops_ok = false;
     test_t1_capability(ndev, memops_ok);
     test_t2_stress_and_bench(ndev);
+    test_t2b_vmm_peer_ce(ndev);
     test_t3_cublas_zero_deadlock(ndev);
     test_t4_chunk_xfer_sliced_parity(ndev);
     test_t5_fused_dspark_graph();
