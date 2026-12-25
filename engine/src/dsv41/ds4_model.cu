@@ -16,6 +16,7 @@
 #include "ds4_kv_subarena.hpp"
 #include "ds4_mtp_graph_policy.hpp"
 #include "ds4_markov_q8_share.cuh"
+#include "ds4_nvlink_fused.cuh"
 #include "ds4_ring_link.hpp"
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_model.hpp"
@@ -819,6 +820,15 @@ struct Dev {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     strata::ds4::MtpGraphCache<cudaGraphExec_t> mtp_graphs;
     strata::ds4::MultiMtpGraphCache<cudaGraphExec_t> mtp_multi_graphs;
+    // DS4_FFN_GRAPH=1 piecewise per-layer FFN CUDA graph cache & metadata (0 B VRAM when disabled)
+    unsigned* ffn_meta_d = nullptr;         // device [2]: { 0, base_ar_seq }
+    unsigned* ffn_meta_h = nullptr;         // pinned ring [256] (128 x {0, base_ar_seq})
+    int ffn_meta_slot = 0;
+    strata::ds4::nvl::FfnGraphCache<cudaGraphExec_t> ffn_graphs;
+    // DS4_FORK_SHARED=1 opt-in child stream for WFI-free 0xC3C0 Fork-Join shared_expert || routed_experts
+    cudaStream_t sh_st = nullptr;
+    cudaEvent_t ev_sh_go = nullptr;
+    cudaEvent_t ev_sh_done = nullptr;
 #endif
     unsigned* xcnt = nullptr;
     unsigned* hccnt = nullptr;   // [kWin] hc_mix_split's per-token block counters (zeroed at allocation, left zero)
@@ -1476,7 +1486,8 @@ struct Model::Impl {
     float q_temp_scale = std::getenv("DS4_DSPARK_QTEMP") ? (float) std::atof(std::getenv("DS4_DSPARK_QTEMP")) : 1.0f;
     int max_drafts = std::getenv("DS4_DSPARK_MAX") ? std::atoi(std::getenv("DS4_DSPARK_MAX")) : 0;
     int mtp_chain_prefix = 0;         // DS4_DSPARK_CHAIN=1: causal prefix [0..T-1] during block-2 pass
-    bool mtp_graph_failed = false;    // sticky fallback if CUDA graph capture/instantiation fails
+    bool mtp_graph_failed = false;
+    std::atomic<bool> ffn_graph_failed{false};    // sticky fallback if CUDA graph capture/instantiation fails
     bool host_free_mtp(const Layer& l) const {
         return l.mtp && l.n_exp > 0 && l.n_vram >= l.n_exp && l.eg < 0;
     }
@@ -3022,6 +3033,10 @@ struct Model::Impl {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
             d.mtp_graphs.clear([](cudaGraphExec_t exec) { cudaGraphExecDestroy(exec); });
             d.mtp_multi_graphs.clear([](cudaGraphExec_t exec) { cudaGraphExecDestroy(exec); });
+            d.ffn_graphs.clear([](cudaGraphExec_t exec) { cudaGraphExecDestroy(exec); });
+            if (d.ev_sh_go) cudaEventDestroy(d.ev_sh_go);
+            if (d.ev_sh_done) cudaEventDestroy(d.ev_sh_done);
+            if (d.sh_st) cudaStreamDestroy(d.sh_st);
 #endif
             for (void* p : d.allocs) cudaFree(p);
             if (d.st) cudaStreamDestroy(d.st);
@@ -5022,6 +5037,30 @@ struct Model::Impl {
             if (g.n_mtp > 0 && (!dalloc(d, d.mtp_meta_d, 2, err) || !halloc(d.mtp_meta_h, 32, err) ||
                                 !dalloc(d, d.mtp_multi_pos_d, (size_t) kWin, err) ||
                                 !halloc(d.mtp_multi_pos_h, (size_t) 16 * kWin, err))) return false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            if (ffn_graph_setting()) {
+                std::string fg_err;
+                if (!dalloc(d, d.ffn_meta_d, 2, fg_err) || !halloc(d.ffn_meta_h, 256, fg_err)) {
+                    (void) cudaGetLastError();
+                    d.ffn_meta_d = nullptr;
+                    d.ffn_meta_h = nullptr;
+                }
+            }
+            if (fork_shared_setting()) {
+                cudaSetDevice(d.id);
+                if (cudaStreamCreateWithFlags(&d.sh_st, cudaStreamNonBlocking) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&d.ev_sh_go, cudaEventDisableTiming) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&d.ev_sh_done, cudaEventDisableTiming) == cudaSuccess &&
+                    (pk.gguf ? gg::prepare(d.sh_st) : x3::prepare(d.sh_st))) {
+                    // Ready for opt-in WFI-free 0xC3C0 fork-join shared_expert || routed_experts
+                } else {
+                    (void) cudaGetLastError();
+                    if (d.ev_sh_go) { cudaEventDestroy(d.ev_sh_go); d.ev_sh_go = nullptr; }
+                    if (d.ev_sh_done) { cudaEventDestroy(d.ev_sh_done); d.ev_sh_done = nullptr; }
+                    if (d.sh_st) { cudaStreamDestroy(d.sh_st); d.sh_st = nullptr; }
+                }
+            }
+#endif
             CK(cudaEventCreateWithFlags(&d.ev_out, cudaEventDisableTiming));
             cudaSetDevice(d.id);
             CK(cudaMemcpy(d.freqs_win, freqs_win.data(), freqs_win.size() * 4, cudaMemcpyHostToDevice));
@@ -5856,9 +5895,38 @@ struct Model::Impl {
     // it cannot hide inside the load; after it, a person typing gives it the seconds it needs.  A chunked pass that starts first
     // waits for it (warm_mu) - never later than that pass would have been without it - and a warm-up that finds the flow already
     // used does nothing.  DS4_WARM=0 turns it off.
+    static bool ar_pull_setting() {
+        static const bool on = [] {
+            const char* e = std::getenv("DS4_AR_PULL");
+            return e == nullptr || std::atoi(e) != 0;   // default ON on CUDA: 1-shot direct NVLink pull + hc_post (0-ULP)
+        }();
+        return on;
+    }
+    static bool ffn_graph_setting() {
+        static const bool on = [] {
+            const char* e = std::getenv("DS4_FFN_GRAPH");
+            return e != nullptr && std::atoi(e) != 0;   // opt-in piecewise per-layer FFN CUDA Graphs (0.00 MiB VRAM)
+        }();
+        return on;
+    }
+    static bool fork_shared_setting() {
+        static const bool on = [] {
+            const char* e = std::getenv("DS4_FORK_SHARED");
+            return e != nullptr && std::atoi(e) != 0;   // opt-in child-stream Fork-Join shared_expert || routed_experts
+        }();
+        return on;
+    }
     std::mutex warm_mu;
     std::atomic<bool> flow_used{false};
+    std::atomic<bool> warm_done{true};
     std::thread warm_bg;
+    void wait_warm() {
+        // Prevent warm_bg/warm_flow() from calling cudaMalloc/cublasSgemm/cudaStreamSynchronize/cudaFree on live
+        // devs[di].st concurrently with DS4_AR_P2P / xfer_get spin-wait kernels (steady-state cost: 1 acquire load).
+        if (!warm_done.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(warm_mu);
+        }
+    }
     void start_warm() {
 #if defined(STRATA_METAL)
         // Not on Metal: warm_flow() calls cublasSgemm / cublasGemmEx on tiny scratch inputs, and the Metal compatibility layer
@@ -5867,7 +5935,12 @@ struct Model::Impl {
         return;
 #endif
         if (chunk <= 0 ||(std::getenv("DS4_WARM") && std::atoi(std::getenv("DS4_WARM")) == 0)) return;
+        warm_done.store(false, std::memory_order_release);
         warm_bg = std::thread([this] {
+            struct MarkDone {
+                std::atomic<bool>& flag;
+                ~MarkDone() { flag.store(true, std::memory_order_release); }
+            } mark{warm_done};
             std::lock_guard<std::mutex> lk(warm_mu);
             if (flow_used.load() || quit.load()) return;
             const double tw = now_ms();
@@ -16537,6 +16610,7 @@ struct Model::Impl {
         return ok;
     }
     bool draft_(int y, std::vector<int>& out, std::vector<float>& conf, std::string& err) {
+        wait_warm();
         out.clear();
         conf.clear();
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank;
@@ -17388,6 +17462,7 @@ struct Model::Impl {
 
     bool draft_multi_(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
                       std::vector<std::vector<float>>& conf, std::string& err) {
+        wait_warm();
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank, NR = n * T;
         WinPlan dp;   // (the rows: conversation sv[c]'s block at rows c * T .., its positions pos ..)
         dp.nrow = NR;
@@ -20312,6 +20387,7 @@ struct Model::Impl {
     }
 
     bool forward(const int* tk, int T, int logits_rows, std::string& err, int seed_rows = -1) {
+        wait_warm();
 #if defined(STRATA_METAL)
         struct BusyAll {   // DS4_BUSY_ALL: the GPU is held busy for the whole step (the host gaps between its bursts too)
             bool on;
@@ -21650,7 +21726,15 @@ struct Model::Impl {
             const unsigned off_ar = d.mtp_ar_ptr != nullptr ? ++d.mtp_ar_off : 0u;
             if (ar_post_on && dump_s == nullptr) {
                 const HcPost ahp{d.h, d.a_post, d.a_comb, D, H, d.h2};
-                attn_post_done = allreduce_post(d.ao, T * D, ag, mi, sq_ar, d.xcnt, s, ahp, d.mtp_ar_ptr, off_ar);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                if (ar_pull_setting() && nm == 2) {
+                    const float* peer_ao = devs[(size_t) member(L0, 1 - mi).dev].ao;
+                    attn_post_done = strata::ds4::nvl::allreduce_pull_post(
+                        d.ao, peer_ao, T * D, ag, mi, sq_ar, s, ahp, d.mtp_ar_ptr, off_ar);
+                }
+#endif
+                if (!attn_post_done)
+                    attn_post_done = allreduce_post(d.ao, T * D, ag, mi, sq_ar, d.xcnt, s, ahp, d.mtp_ar_ptr, off_ar);
             }
             if (!attn_post_done)
                 allreduce(d.ao, T * D, ag, mi, sq_ar, d.xcnt, s, d.mtp_ar_ptr, off_ar);
@@ -21661,6 +21745,216 @@ struct Model::Impl {
         dump_sub(d, "h_attn", l.il, p0, T, d.h, (size_t) T * H * D * 4);
         prof_mark(d, 1);
         // the MoE
+        auto emit_shared_expert = [&](cudaStream_t sh_s) -> bool {
+            const int SFF = l.s1.n;
+            if (!gg::mv_swiglu(l.s1, l.s3, d.x, T, (size_t) D, g.lim, d.sh, (size_t) SFF, sh_s)) {
+                x3::MvJob j2[2] = {job(l.s1, d.x, d.sg, T, D, SFF), job(l.s3, d.x, d.su, T, D, SFF)};
+                if (!mv_any(j2, 2, sh_s)) { err = "exl3 mv failed"; return false; }
+                swiglu(d.sg, d.su, T * SFF, g.lim, d.sh, sh_s);
+            }
+            x3::MvJob j1 = job(l.s2, d.sh, d.sh_out, T, SFF, D);
+            if (!mv_any(&j1, 1, sh_s)) { err = "exl3 mv failed"; return false; }
+            return true;
+        };
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        const bool fork_sh_elig = fork_shared_setting() && wp.async && T >= 1 && T <= 8 &&
+                                  d.sh_st != nullptr && d.ev_sh_go != nullptr && d.ev_sh_done != nullptr &&
+                                  dump_s == nullptr && !prof_on && !prof_window && !ds4_dbg("DS4_TLOG2");
+        const bool ffn_gr_elig = ffn_graph_setting() && !ffn_graph_failed.load(std::memory_order_relaxed) &&
+                                 wp.async && !l.mtp && !d.mtp_graph_capturing && wp.seq[l.il] == 0 &&
+                                 wp.vl == 0ull && zc_stage_buf == nullptr && !ln_win &&
+                                 dump_s == nullptr && dump_l == nullptr && !prof_on && !prof_window &&
+                                 !ds4_dbg("DS4_DBG_MOE") && !ds4_dbg("DS4_TLOG2") &&
+                                 T >= 1 && T <= kWin && d.ffn_meta_d != nullptr && d.ffn_meta_h != nullptr &&
+                                 (nm == 1 || (nm == 2 && ag.p2p_mode > 0 && ag.p2p_flags[0] != nullptr &&
+                                              ag.p2p_flags[1] != nullptr));
+        if (ffn_gr_elig) {
+            const strata::ds4::nvl::FfnGraphKey fkey{l.il, T, d.h, d.h2, fork_sh_elig};
+            unsigned cap_ar = 0u;
+            cudaGraphExec_t fexec = d.ffn_graphs.lookup(fkey, &cap_ar);
+            bool fgr_ready = (fexec != nullptr);
+            unsigned base_ar = d.ar_seq;
+            if (!fgr_ready) {
+                static const size_t ffn_cap = [] {
+                    const char* e = std::getenv("DS4_FFN_GRAPH_CAP");
+                    const int v = e != nullptr ? std::atoi(e) : 128;
+                    return strata::ds4::nvl::FfnGraphCache<cudaGraphExec_t>::clamp_cap(v > 0 ? (size_t) v : 128u);
+                }();
+                d.ffn_graphs.evict_for(fkey, [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); }, ffn_cap);
+                float *h_sv = d.h, *h2_sv = d.h2;
+                const unsigned ar_sv = d.ar_seq;
+                const unsigned* prev_ar_ptr = d.mtp_ar_ptr;
+                const unsigned prev_ar_off = d.mtp_ar_off;
+                cudaGraph_t gr = nullptr;
+                const cudaError_t be = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
+                if (be == cudaSuccess) {
+                    d.mtp_graph_capturing = true;
+                    d.mtp_ar_ptr = (nm > 1) ? (d.ffn_meta_d + 1) : nullptr;
+                    d.mtp_ar_off = 0u;
+                    bool cok = true;
+                    bool fc_pre = false;
+                    if (hc_msn_on && H == 4) {
+                        HcMsn hm{};
+                        hm.fn = l.hcf_fn_bf16 == nullptr ? l.hcf_fn : nullptr;
+                        hm.fn16 = l.hcf_fn_bf16;
+                        hm.fn_is_fp16 = l.hcf_fn_is_fp16 ? 1 : 0;
+                        hm.n_mix = (2 + H) * H;
+                        hm.mix_eps = g.eps;
+                        hm.cnt = d.hccnt;
+                        hm.f = {d.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb,
+                                d.pre, d.h, d.a_pre, l.ffn_norm, D, g.eps, d.x};
+                        hc_msn(hm, s, T);
+                        fc_pre = true;
+                    } else {
+                        if (l.hcf_fn_bf16 != nullptr) {
+                            if (l.hcf_fn_is_fp16)
+                                hc_mix_split_fp16(d.h, l.hcf_fn_bf16, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt,
+                                                  l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, d.f_pre, d.f_post,
+                                                  d.f_comb, s);
+                            else
+                                hc_mix_split_bf16(d.h, l.hcf_fn_bf16, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt,
+                                                  l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, d.f_pre, d.f_post,
+                                                  d.f_comb, s);
+                        } else {
+                            hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hcf_scale,
+                                         l.hcf_base, H, g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, s);
+                        }
+                        hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
+                    }
+                    bool forked_live = false;
+                    if (fork_sh_elig) {
+                        if (cudaEventRecord(d.ev_sh_go, s) == cudaSuccess &&
+                            cudaStreamWaitEvent(d.sh_st, d.ev_sh_go, 0) == cudaSuccess) {
+                            forked_live = true;
+                            cok = emit_shared_expert(d.sh_st);
+                            if (cudaEventRecord(d.ev_sh_done, d.sh_st) != cudaSuccess) cok = false;
+                        } else {
+                            cok = false;
+                        }
+                    }
+                    run_gate(l, d.x, D, T, d.glog, s);
+                    route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx,
+                                  d.rw, d.plan_ptr, nullptr, 0u, s, l.gate_bias_vl, 0ull, 0, 0);
+                    if (cok && !fork_sh_elig) cok = emit_shared_expert(s);
+                    const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
+                    if (cok) {
+                        if (T == 1 && moe_token_path) {
+                            x3::MoeArgs ma;
+                            ma.plan_ptr = d.plan_ptr; ma.plan_w = d.rw;
+                            ma.cpu_part = nullptr; ma.cpu_flag = nullptr;
+                            ma.lay = lay; ma.k = l.k_exp; ma.n_embd = D; ma.n_ff = FF; ma.limit = g.lim;
+                            const bool mx = lay.fmt == gg::kFmtMXFP4;
+                            if (mx) gg::moe_gate_up(ma, d.x, d.xg, s);
+                            else x3::moe_gate_up(ma, d.x, d.xg, s);
+                            if (forked_live) {
+                                if (cudaStreamWaitEvent(s, d.ev_sh_done, 0) != cudaSuccess) cok = false;
+                                forked_live = false;
+                            }
+                            if (cok) {
+                                if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
+                                else x3::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
+                            }
+                        } else {
+                            gf::MoeWin mw;
+                            mw.plan_ptr = d.plan_ptr; mw.T = T; mw.k = l.k_exp;
+                            mw.grp_ptr = d.grp_ptr; mw.grp_start = d.grp_start;
+                            mw.grp_ent = d.grp_ent; mw.n_groups = d.n_groups;
+                            gf::moe_win_group(mw, s);
+                            if (forked_live) {
+                                if (cudaStreamWaitEvent(s, d.ev_sh_done, 0) != cudaSuccess) cok = false;
+                                forked_live = false;
+                            }
+                            if (cok) {
+                                x3::WinArgs wa{};
+                                wa.grp_ptr = d.grp_ptr; wa.grp_start = d.grp_start; wa.grp_ent = d.grp_ent;
+                                wa.n_groups = d.n_groups; wa.plan_ptr = d.plan_ptr; wa.plan_w = d.rw;
+                                wa.x = d.x; wa.x_stride = (size_t) D; wa.h = d.xg; wa.part = d.ed;
+                                wa.sh_out = d.sh_out; wa.out = d.moe_out; wa.out_stride = (size_t) D;
+                                wa.lay = lay; wa.T = T; wa.k = l.k_exp; wa.n_embd = D; wa.n_ff = FF; wa.limit = g.lim;
+                                if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s) : x3::win_experts(wa, s)))
+                                    cok = false;
+                            }
+                        }
+                    }
+                    if (forked_live) {
+                        (void) cudaStreamWaitEvent(s, d.ev_sh_done, 0);
+                        forked_live = false;
+                    }
+                    if (cok) {
+                        const HcPost fhp{d.h, d.f_post, d.f_comb, D, H, d.h2};
+                        bool mpd = false;
+                        if (nm > 1) {
+                            const unsigned sq_ar = ++d.ar_seq;
+                            const unsigned off_ar = d.mtp_ar_ptr != nullptr ? ++d.mtp_ar_off : 0u;
+                            if (ar_post_on) {
+                                if (ar_pull_setting() && nm == 2) {
+                                    const float* peer_mo = devs[(size_t) member(L0, 1 - mi).dev].moe_out;
+                                    mpd = strata::ds4::nvl::allreduce_pull_post(
+                                        d.moe_out, peer_mo, T * D, ag, mi, sq_ar, s, fhp, d.mtp_ar_ptr, off_ar);
+                                }
+                                if (!mpd)
+                                    mpd = allreduce_post(d.moe_out, T * D, ag, mi, sq_ar, d.xcnt, s, fhp, d.mtp_ar_ptr,
+                                                         off_ar);
+                            }
+                            if (!mpd) allreduce(d.moe_out, T * D, ag, mi, sq_ar, d.xcnt, s, d.mtp_ar_ptr, off_ar);
+                        }
+                        if (!mpd) hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
+                        if (!fc_pre && cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s) != cudaSuccess)
+                            cok = false;
+                    }
+                    cap_ar = d.mtp_ar_off;
+                    d.mtp_ar_ptr = prev_ar_ptr;
+                    d.mtp_ar_off = prev_ar_off;
+                    d.mtp_graph_capturing = false;
+                    const cudaError_t ee = cudaStreamEndCapture(s, &gr);
+                    if (cok && ee == cudaSuccess && gr != nullptr) {
+                        const cudaError_t ie = cudaGraphInstantiate(&fexec, gr, nullptr, nullptr, 0);
+                        cudaGraphDestroy(gr);
+                        if (ie == cudaSuccess && fexec != nullptr) {
+                            d.ffn_graphs.store(fkey, fexec, [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); },
+                                               cap_ar, ffn_cap);
+                            fgr_ready = true;
+                        } else {
+                            if (fexec != nullptr) cudaGraphExecDestroy(fexec);
+                            fexec = nullptr;
+                            (void) cudaGetLastError();
+                        }
+                    } else {
+                        if (gr != nullptr) cudaGraphDestroy(gr);
+                        (void) cudaGetLastError();
+                    }
+                } else {
+                    (void) cudaGetLastError();
+                }
+                d.h = h_sv;
+                d.h2 = h2_sv;
+                d.ar_seq = ar_sv;
+                if (!fgr_ready) {
+                    ffn_graph_failed.store(true, std::memory_order_relaxed);
+                    err.clear();
+                }
+            }
+            if (fgr_ready && fexec != nullptr) {
+                base_ar = d.ar_seq;
+                bool launch_ok = true;
+                if (nm > 1) {
+                    unsigned* mh = d.ffn_meta_h + (size_t) ((d.ffn_meta_slot++ & 127) * 2);
+                    mh[0] = 0u;
+                    mh[1] = base_ar;
+                    if (cudaMemcpyAsync(d.ffn_meta_d, mh, 8, cudaMemcpyHostToDevice, s) != cudaSuccess)
+                        launch_ok = false;
+                }
+                if (launch_ok && cudaGraphLaunch(fexec, s) == cudaSuccess) {
+                    d.ar_seq = base_ar + cap_ar;
+                    if (mi == 0) st.experts += (int64_t) T * l.k_exp;
+                    std::swap(d.h, d.h2);
+                    return true;
+                }
+                (void) cudaGetLastError();
+                ffn_graph_failed.store(true, std::memory_order_relaxed);
+            }
+        }
+#endif
         bool ffn_pre_copied = false;
 #if defined(STRATA_METAL)
         hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hcf_scale, l.hcf_base, H,
@@ -21698,6 +21992,23 @@ struct Model::Impl {
         dump_sub(d, "f_comb", l.il, p0, T, d.f_comb, (size_t) T * 64 * 4);
         dump_sub(d, "ffn_x", l.il, p0, T, d.x, (size_t) T * D * 4);
         if (wp.async) {
+            bool sh_forked = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            if (fork_sh_elig && !d.mtp_graph_capturing) {
+                if (cudaEventRecord(d.ev_sh_go, s) == cudaSuccess &&
+                    cudaStreamWaitEvent(d.sh_st, d.ev_sh_go, 0) == cudaSuccess) {
+                    if (!emit_shared_expert(d.sh_st)) {
+                        (void) cudaEventRecord(d.ev_sh_done, d.sh_st);
+                        (void) cudaStreamWaitEvent(s, d.ev_sh_done, 0);
+                        return false;
+                    }
+                    CK(cudaEventRecord(d.ev_sh_done, d.sh_st));
+                    sh_forked = true;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+#endif
             // the routing goes to the service thread through the mailbox (a group's lead publishes it, the members
             // make the same plan) while the device runs the shared expert and the VRAM experts (from the plan the
             // router made), and waits for the answer only before the experts' sum
@@ -21720,12 +22031,9 @@ struct Model::Impl {
             route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
                           d.plan_ptr, use_host ? reqs + slot : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0ull : wp.vl, na[0],
                           na[1]);
-            const int SFF = l.s1.n;
-            if (!gg::mv_swiglu(l.s1, l.s3, d.x, T, (size_t) D, g.lim, d.sh, (size_t) SFF, s)) {
-                if (!mv(d, {job(l.s1, d.x, d.sg, T, D, SFF), job(l.s3, d.x, d.su, T, D, SFF)}, err)) return false;
-                swiglu(d.sg, d.su, T * SFF, g.lim, d.sh, s);
+            if (!sh_forked) {
+                if (!emit_shared_expert(s)) return false;
             }
-            if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, SFF, D)}, err)) return false;
             prof_mark(d, 2);
             static const bool moe_late_part_on = [] {
                 const char* e = std::getenv("DS4_MOE_LATE_PART");
@@ -21782,6 +22090,12 @@ struct Model::Impl {
                     gg::moe_gate_up(m2, d.x, d.xg, s);
                 }
                 if (use_host && !late) wait_seq(&resps[slot].seq, sq, s);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                if (sh_forked) {
+                    CK(cudaStreamWaitEvent(s, d.ev_sh_done, 0));
+                    sh_forked = false;
+                }
+#endif
                 const double m2 = tlog2 ? now_ms() : 0.0;
                 prof_mark(d, 4);
                 if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
@@ -21805,6 +22119,12 @@ struct Model::Impl {
                 mw.grp_ent = d.grp_ent;
                 mw.n_groups = d.n_groups;
                 gf::moe_win_group(mw, s);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                if (sh_forked) {
+                    CK(cudaStreamWaitEvent(s, d.ev_sh_done, 0));
+                    sh_forked = false;
+                }
+#endif
                 x3::WinArgs wa;
                 wa.grp_ptr = d.grp_ptr;
                 wa.grp_start = d.grp_start;
@@ -21841,8 +22161,17 @@ struct Model::Impl {
             if (nm > 1) {
                 const unsigned sq_ar = ++d.ar_seq;
                 const unsigned off_ar = d.mtp_ar_ptr != nullptr ? ++d.mtp_ar_off : 0u;
-                if (ar_post_on && !late && dump_s == nullptr)
-                    moe_post_done = allreduce_post(d.moe_out, T * D, ag, mi, sq_ar, d.xcnt, s, fhp, d.mtp_ar_ptr, off_ar);
+                if (ar_post_on && !late && dump_s == nullptr) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                    if (ar_pull_setting() && nm == 2) {
+                        const float* peer_mo = devs[(size_t) member(L0, 1 - mi).dev].moe_out;
+                        moe_post_done = strata::ds4::nvl::allreduce_pull_post(
+                            d.moe_out, peer_mo, T * D, ag, mi, sq_ar, s, fhp, d.mtp_ar_ptr, off_ar);
+                    }
+#endif
+                    if (!moe_post_done)
+                        moe_post_done = allreduce_post(d.moe_out, T * D, ag, mi, sq_ar, d.xcnt, s, fhp, d.mtp_ar_ptr, off_ar);
+                }
                 if (!moe_post_done)
                     allreduce(d.moe_out, T * D, ag, mi, sq_ar, d.xcnt, s, d.mtp_ar_ptr, off_ar);
             }
@@ -22274,6 +22603,7 @@ struct Model::Impl {
     bool pipe_submit(int s, const int* sv, const int* tk, int n,
                      const float* temps, const float* top_ps, const int* top_ks, const float* min_ps,
                      const uint64_t* seeds, const uint64_t* counters, std::string& err) {
+        wait_warm();
         if (!pipe_ready()) { err = "DS4_PIPE not ready"; return false; }
         if (!pipe_make(err)) return false;
         if (s < 0 || s >= kPipeSlots || pslot[s].live) { err = "pipe_submit: bad or busy slot"; return false; }
@@ -22382,6 +22712,7 @@ struct Model::Impl {
     bool pipe_submit_pass0(int s, const int* sv, const int* tk, int n,
                            const float* temps, const float* top_ps, const int* top_ks, const float* min_ps,
                            const uint64_t* seeds, const uint64_t* counters, std::string& err) {
+        wait_warm();
         if (max_passes != 2) return pipe_submit(s, sv, tk, n, temps, top_ps, top_ks, min_ps, seeds, counters, err);
         if (!pipe_ready()) { err = "DS4_PIPE not ready"; return false; }
         if (!pipe_make(err)) return false;
@@ -23346,6 +23677,7 @@ struct Model::Impl {
     }
     bool pipe_spec_submit(int s, const int* sv, const int* const* toks, const int* lens, int n,
                           const Model::VerifySpec* specs, std::string& err) {
+        wait_warm();
         if (!pipe_spec_ready()) { err = "DS4_PIPE_SPEC not ready"; return false; }
         if (!spipe_make(err)) return false;
         if (s < 0 || s >= spipe_n || spipe[s].live || pslot[s].live) { err = "pipe_spec_submit: bad or busy slot"; return false; }
@@ -23558,6 +23890,7 @@ struct Model::Impl {
     }
     bool pipe_spec_submit_pass0(int s, const int* sv, const int* const* toks, const int* lens, int n,
                                 const Model::VerifySpec* specs, std::string& err) {
+        wait_warm();
         if (max_passes != 2) return pipe_spec_submit(s, sv, toks, lens, n, specs, err);
         if (!pipe_spec_ready()) { err = "DS4_PIPE_SPEC not ready"; return false; }
         if (!spipe_make(err)) return false;
@@ -23806,6 +24139,7 @@ struct Model::Impl {
     // `spec` each run is a verify window (its backups kept, its drafter rings left for verify_multi to seed with the
     // rows it keeps), without it every row seeds its conversation's drafter rings here (Project Maya #611)
     bool step_runs(const int* sv, const int* const* toks, const int* lens, int n, bool spec, std::string& err) {
+        wait_warm();
         if (sqs.empty()) {
             err = "one conversation (no --parallel)";
             return false;
