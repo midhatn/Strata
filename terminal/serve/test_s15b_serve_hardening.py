@@ -287,7 +287,7 @@ class Vllm77451LeadingSystemHeaderTests(unittest.TestCase):
 
 class Issue6460ServerDefaultEffortTests(unittest.TestCase):
     """#6460: near-limit unasked thinking on /v1/messages & /v1/messages/count_tokens must still turn off
-    when the server supplies a default `reasoning_effort` (e.g. WS2 DeepSeek-V4.1 `reasoning_effort: max`)."""
+    when the server supplies a default `reasoning_effort` (e.g. DeepSeek-V4.1 default `reasoning_effort: max`)."""
 
     def setUp(self):
         self._prev_family = frontend._FAMILY
