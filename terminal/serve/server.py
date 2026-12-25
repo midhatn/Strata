@@ -39,6 +39,19 @@ import hashlib
 import hmac
 import codecs
 import json
+try:
+    import orjson as _orjson  # type: ignore
+except ImportError:
+    _orjson = None
+
+
+def _fast_json_loads(raw: bytes | str):
+    if _orjson is not None:
+        try:
+            return _orjson.loads(raw)
+        except ValueError:
+            pass
+    return json.loads(raw)
 import math
 import os
 import platform
@@ -10001,7 +10014,7 @@ def make_handler(svc: Service):
                             if path == "/v1/responses" else {"error": error}
                         self._json(429, body, retry_after=1)
                         return
-                req = json.loads(self._body() or b"{}")
+                req = _fast_json_loads(self._body() or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
                 if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
