@@ -15,6 +15,7 @@
 #include "ds4_marks.hpp"
 #include "ds4_kv_subarena.hpp"
 #include "ds4_vram_s16.cuh"
+#include "ds4_vram_s17.cuh"
 #include "ds4_d2h_guard.cuh"
 #include "ds4_mtp_graph_policy.hpp"
 #include "ds4_markov_q8_share.cuh"
@@ -1674,6 +1675,7 @@ struct Model::Impl {
         std::vector<CUdeviceptr> dev_va;
         std::vector<size_t> dev_va_bytes;
         std::vector<std::vector<CUmemGenericAllocationHandle>> dev_chunks;
+        std::vector<std::vector<CUmemGenericAllocationHandle>> dev_ik_chunks;
         size_t total_chunks = 0;
         size_t total_bytes = 0;
         bool released = false;
@@ -1747,6 +1749,8 @@ struct Model::Impl {
     int64_t kv_hisparse_toks = 0;
     std::atomic<int> dspark_q8_cnt{0};
     std::atomic<size_t> dspark_q8_saved{0};
+    std::atomic<int> dspark_q5k_cnt{0};
+    std::atomic<size_t> dspark_q5k_saved{0};
 #if STRATA_DS4_HAS_VMM
     struct KvVmmBuf {
         CUdeviceptr va = 0;
@@ -1782,6 +1786,7 @@ struct Model::Impl {
         std::unordered_map<CUmemGenericAllocationHandle, uint32_t> ik_ref;
         CUdeviceptr cow_tmp_va = 0;  // 1-gran VA reservation (0 physical VRAM) for D2D CoW unshare
         strata::ds4::SubChunkArena sub_arena;
+        strata::ds4::SubChunkArena ik_sub_arena;
     };
     std::vector<KvVmmDevPool> kv_vmm_devs;
     std::vector<std::vector<std::vector<KvVmmBuf>>> kv_vmm_ckv, kv_vmm_ik;
@@ -3622,6 +3627,8 @@ struct Model::Impl {
             return false;
         }
         int n = (int) t.shape[0], k = (int) t.shape[1];
+        const bool quantize_q5k = !q8 && dspark_dense_q5k_on() &&
+                                  strata::ds4::vram_s17::dspark_q5k_eligible(pre, t.dtype, k);
         const bool quantize_q8 = !q8 && dspark_dense_q8_on() &&
                                  strata::ds4::vram_s16::dspark_q8_eligible(pre, t.dtype, k);
         // a row's bytes, and the bytes of v of its values (BF16: 2 each; Q8_0: 34 every 32)
@@ -3633,7 +3640,7 @@ struct Model::Impl {
         }
         if (np > 1 || (r_at >= 0 && r_wd > 0)) {
             const int whole = cols ? n : k;
-            const int al_k = (q8 || (quantize_q8 && !cols)) ? 32 : 8;
+            const int al_k = (q8 || (!quantize_q5k && quantize_q8 && !cols)) ? 32 : 8;
             int at = 0, wd = 0;
             if (r_at >= 0 && r_wd > 0) {
                 if (r_at + r_wd > whole || r_at % al_k != 0 || r_wd % al_k != 0) {
@@ -3666,8 +3673,19 @@ struct Model::Impl {
             }
             w.swap(p);
         }
+        bool out_q5k = false;
         bool out_q8 = q8;
-        if (quantize_q8 && (k % 32) == 0) {
+        if (quantize_q5k && (k % 256) == 0) {
+            const size_t bf16_b = w.size();
+            std::vector<uint8_t> q5k_buf;
+            if (strata::ds4::vram_s17::quantize_bf16_matrix_q5_k(
+                    reinterpret_cast<const uint16_t*>(w.data()), n, k, q5k_buf, 4)) {
+                if (bf16_b > q5k_buf.size()) dspark_q5k_saved.fetch_add(bf16_b - q5k_buf.size(), std::memory_order_relaxed);
+                dspark_q5k_cnt.fetch_add(1, std::memory_order_relaxed);
+                w.swap(q5k_buf);
+                out_q5k = true;
+            }
+        } else if (quantize_q8 && (k % 32) == 0) {
             const size_t bf16_b = w.size();
             std::vector<uint8_t> q8_buf;
             if (strata::ds4::vram_s16::quantize_bf16_matrix_q8_0(
@@ -3683,11 +3701,17 @@ struct Model::Impl {
         cudaSetDevice(d.id);
         CK(cudaMemcpy(dp, w.data(), w.size(), cudaMemcpyHostToDevice));
         m = x3::Mat{};
-        m.fmt = out_q8 ? gg::kFmtQ8_0 : gg::kFmtBF16;
+        if (out_q5k) {
+            m.fmt = gg::kFmtGG;
+            m.K = gg::iq::kQ5_K;
+            m.ld = (int) gg::type_row_bytes(gg::iq::kQ5_K, k);
+        } else {
+            m.fmt = out_q8 ? gg::kFmtQ8_0 : gg::kFmtBF16;
+            m.ld = out_q8 ? (int) ((size_t) k / 32u * gg::kQ8Bytes) : k;
+        }
         m.raw = dp;
         m.k = k;
         m.n = n;
-        m.ld = out_q8 ? (int) ((size_t) k / 32u * gg::kQ8Bytes) : k;
         return true;
     }
     // a Q8_0 tensor's values as F32 (host)
@@ -3911,6 +3935,10 @@ struct Model::Impl {
 
     size_t mat_bytes(const std::string& pre) const {
         if (const Tensor* t = pk.get(pre + ".weight")) {
+            if (dspark_dense_q5k_on() && t->shape.size() == 2 &&
+                strata::ds4::vram_s17::dspark_q5k_eligible(pre, t->dtype, (int) t->shape[1])) {
+                return align256(strata::ds4::vram_s17::q5_k_matrix_bytes((int) t->shape[0], (int) t->shape[1]));
+            }
             if (dspark_dense_q8_on() && t->shape.size() == 2 &&
                 strata::ds4::vram_s16::dspark_q8_eligible(pre, t->dtype, (int) t->shape[1])) {
                 return align256(strata::ds4::vram_s16::q8_0_matrix_bytes((int) t->shape[0], (int) t->shape[1]));
@@ -4003,6 +4031,10 @@ struct Model::Impl {
         (void) d; (void) mi; (void) topk_ptr; (void) n_ints; (void) s;
 #endif
     }
+    static bool dspark_dense_q5k_on() {
+        static const bool on = std::getenv("DS4_DSPARK_DENSE_Q5K") != nullptr && std::atoi(std::getenv("DS4_DSPARK_DENSE_Q5K")) != 0;
+        return on;
+    }
     static bool dspark_dense_q8_on() {
         static const bool on = std::getenv("DS4_DSPARK_DENSE_Q8") != nullptr && std::atoi(std::getenv("DS4_DSPARK_DENSE_Q8")) != 0;
         return on;
@@ -4021,6 +4053,25 @@ struct Model::Impl {
         return on;
 #else
         return false;
+#endif
+    }
+    static bool win_tp_share_has_mask() {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        static const bool has = std::getenv("DS4_WIN_TP_SHARE_MASK") != nullptr && std::getenv("DS4_WIN_TP_SHARE_MASK")[0] != '\0';
+        return has;
+#else
+        return false;
+#endif
+    }
+    static uint64_t win_tp_share_mask() {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        static const uint64_t mask = [] {
+            const char* e = std::getenv("DS4_WIN_TP_SHARE_MASK");
+            return (e != nullptr && *e != '\0') ? (uint64_t) std::strtoull(e, nullptr, 0) : 0ULL;
+        }();
+        return mask;
+#else
+        return 0ULL;
 #endif
     }
     static bool tp_gate0_on() {
@@ -4064,7 +4115,7 @@ struct Model::Impl {
             if (devs[(size_t) di].s16_flags == nullptr) return false;
         return true;
     }
-    bool win_tp_shared_grp(int grp) const { return win_tp_share_on() && s16_p2p_subpairs(grp); }
+    bool win_tp_shared_grp(int grp) const { return strata::ds4::vram_s17::win_tp_share_grp_enabled(grp, win_tp_share_on(), win_tp_share_has_mask(), win_tp_share_mask()) && s16_p2p_subpairs(grp); }
     bool tp_gate0_grp(int grp) const { return tp_gate0_on() && s16_p2p_pair(grp); }
     bool tp_hc0_grp(int grp) const { return tp_hc0_on() && s16_p2p_pair(grp); }
     bool wqa_wkv_p2p_grp(int grp) const { return wqa_wkv_fused_on() && s16_p2p_pair(grp); }
@@ -5269,49 +5320,58 @@ struct Model::Impl {
             // puts encoder layers [0..yl] evenly across all groups in Pass 0 (with YOCO KV source yl at end of Pass 0
             // on the last group so pre-cut chunks run as a pure 1-pass linear pipeline across all GPUs!) and decoder
             // layers [yl+1..nl-1] across all groups in Pass 1 while preserving per-group VRAM balance.
-            const bool yoco_2pass = std::getenv("DS4_YOCO_2PASS") != nullptr && std::atoi(std::getenv("DS4_YOCO_2PASS")) != 0;
-            if (yoco_2pass && std::getenv("DS4_SPLIT") == nullptr && groups.size() >= 2 && (int) g.ratios.size() >= g.nl) {
+            const int yoco_2pass_mode = std::getenv("DS4_YOCO_2PASS") != nullptr ? std::atoi(std::getenv("DS4_YOCO_2PASS")) : 0;
+            if (yoco_2pass_mode != 0 && std::getenv("DS4_SPLIT") == nullptr && groups.size() >= 2 && (int) g.ratios.size() >= g.nl) {
                 int yl = -1;
                 for (int il = 0; il < g.nl && yl < 0; ++il)
                     if (g.ratios[(size_t) il] == 1) yl = il;
                 if (yl > 0 && yl + 1 < g.nl) {
                     const int G = (int) groups.size();
-                    const int enc = yl + 1, dec = g.nl - enc;
-                    std::vector<int> p0c((size_t) G, 0), p1c((size_t) G, 0);
-                    if (G == 4 && g.nl == 40 && yl == 20) {
-                        // Exact balanced 2-pass for 40L DeepSeek-V4.1 on 4 TP pairs:
-                        // Pass 0 (0..20): 5,5,5,6 (equal 5 MoE encoder layers/pair + L20 KV-only on G3 pre-cut)
-                        // Pass 1 (21..39): 3,6,6,4 -> totals (8,11,11,10), protecting G0 (MTP) & G3 (head) VRAM
-                        p0c = {5, 5, 5, 6};
-                        p1c = {3, 6, 6, 4};
+                    const int dg_auto = std::getenv("DS4_DSPARK_GROUP")
+                                            ? std::clamp(std::atoi(std::getenv("DS4_DSPARK_GROUP")), 0, G - 1)
+                                            : 0;
+                    std::vector<int> s3_grps;
+                    if (yoco_2pass_mode == 2 &&
+                        strata::ds4::vram_s17::s3_asym_2pass_split(G, g.nl, yl, dg_auto, s3_grps)) {
+                        for (int il = 0; il < g.nl; ++il) L[(size_t) il].grp = s3_grps[(size_t) il];
+                        const std::string sdesc = strata::ds4::vram_s17::format_split_runs(s3_grps);
+                        std::fprintf(stderr, "ds4: DS4_YOCO_2PASS=2 asymmetric S3-DSpark 2-pass split: %s (yoco=%d, dspark_grp=%d)\n",
+                                     sdesc.c_str(), yl, dg_auto);
                     } else {
-                        for (int gi = 0; gi < G; ++gi) p0c[(size_t) gi] = enc / G + (gi >= G - (enc % G) ? 1 : 0);
-                        const int dg_auto = std::getenv("DS4_DSPARK_GROUP")
-                                                ? std::clamp(std::atoi(std::getenv("DS4_DSPARK_GROUP")), 0, G - 1)
-                                                : 0;
-                        int rem_dec = dec;
-                        for (int gi = 0; gi < G; ++gi) {
-                            const int want = (gi == dg_auto && g.n_mtp > 0) ? std::max(1, dec / G - 2) : dec / G;
-                            p1c[(size_t) gi] = std::min(rem_dec, want);
-                            rem_dec -= p1c[(size_t) gi];
+                        const int enc = yl + 1, dec = g.nl - enc;
+                        std::vector<int> p0c((size_t) G, 0), p1c((size_t) G, 0);
+                        if (G == 4 && g.nl == 40 && yl == 20) {
+                            // Exact balanced 2-pass for 40L DeepSeek-V4.1 on 4 TP pairs:
+                            // Pass 0 (0..20): 5,5,5,6 (equal 5 MoE encoder layers/pair + L20 KV-only on G3 pre-cut)
+                            // Pass 1 (21..39): 3,6,6,4 -> totals (8,11,11,10), protecting G0 (MTP) & G3 (head) VRAM
+                            p0c = {5, 5, 5, 6};
+                            p1c = {3, 6, 6, 4};
+                        } else {
+                            for (int gi = 0; gi < G; ++gi) p0c[(size_t) gi] = enc / G + (gi >= G - (enc % G) ? 1 : 0);
+                            int rem_dec = dec;
+                            for (int gi = 0; gi < G; ++gi) {
+                                const int want = (gi == dg_auto && g.n_mtp > 0) ? std::max(1, dec / G - 2) : dec / G;
+                                p1c[(size_t) gi] = std::min(rem_dec, want);
+                                rem_dec -= p1c[(size_t) gi];
+                            }
+                            for (int gi = G - 1; gi >= 0 && rem_dec > 0; --gi) {
+                                if (gi == dg_auto && g.n_mtp > 0 && G > 1) continue;
+                                ++p1c[(size_t) gi];
+                                --rem_dec;
+                            }
+                            if (rem_dec > 0) p1c[(size_t) G - 1] += rem_dec;
                         }
-                        for (int gi = G - 1; gi >= 0 && rem_dec > 0; --gi) {
-                            if (gi == dg_auto && g.n_mtp > 0 && G > 1) continue;
-                            ++p1c[(size_t) gi];
-                            --rem_dec;
-                        }
-                        if (rem_dec > 0) p1c[(size_t) G - 1] += rem_dec;
+                        int il = 0;
+                        for (int gi = 0; gi < G; ++gi)
+                            for (int j = 0; j < p0c[(size_t) gi] && il < g.nl; ++j) L[(size_t) il++].grp = gi;
+                        for (int gi = 0; gi < G; ++gi)
+                            for (int j = 0; j < p1c[(size_t) gi] && il < g.nl; ++j) L[(size_t) il++].grp = gi;
+                        for (; il < g.nl; ++il) L[(size_t) il].grp = G - 1;
+                        std::string sdesc;
+                        for (int gi = 0; gi < G; ++gi) sdesc += (gi ? "," : "") + std::to_string(p0c[(size_t) gi]);
+                        for (int gi = 0; gi < G; ++gi) sdesc += "," + std::to_string(p1c[(size_t) gi]) + "@" + std::to_string(gi);
+                        std::fprintf(stderr, "ds4: DS4_YOCO_2PASS=1 interleaved 2-pass split: %s (yoco=%d)\n", sdesc.c_str(), yl);
                     }
-                    int il = 0;
-                    for (int gi = 0; gi < G; ++gi)
-                        for (int j = 0; j < p0c[(size_t) gi] && il < g.nl; ++j) L[(size_t) il++].grp = gi;
-                    for (int gi = 0; gi < G; ++gi)
-                        for (int j = 0; j < p1c[(size_t) gi] && il < g.nl; ++j) L[(size_t) il++].grp = gi;
-                    for (; il < g.nl; ++il) L[(size_t) il].grp = G - 1;
-                    std::string sdesc;
-                    for (int gi = 0; gi < G; ++gi) sdesc += (gi ? "," : "") + std::to_string(p0c[(size_t) gi]);
-                    for (int gi = 0; gi < G; ++gi) sdesc += "," + std::to_string(p1c[(size_t) gi]) + "@" + std::to_string(gi);
-                    std::fprintf(stderr, "ds4: DS4_YOCO_2PASS=1 interleaved 2-pass split: %s (yoco=%d)\n", sdesc.c_str(), yl);
                 }
             }
             // DS4_SPLIT=a,b,.. or a@g0,b@g1,..: the trunk layers each group takes
@@ -5838,10 +5898,17 @@ struct Model::Impl {
                 for (size_t gi = 0; gi < groups.size(); ++gi) if (tp_comp0_grp((int) gi)) np += (int) (groups[gi].mem.size() / 2);
                 if (np > 0) std::fprintf(stderr, "ds4: DS4_TP_COMP0=1 active on %d NVLink TP=2 pair(s) (dead rank-1 compressor skipped, 0-ULP)\n", np);
             }
-            if (win_tp_share_on()) {
+            if (win_tp_share_on() || win_tp_share_has_mask()) {
                 int np = 0;
-                for (size_t gi = 0; gi < groups.size(); ++gi) if (win_tp_shared_grp((int) gi)) np += (int) (groups[gi].mem.size() / 2);
-                if (np > 0) std::fprintf(stderr, "ds4: DS4_WIN_TP_SHARE=1 active on %d NVLink TP=2 pair(s) (peer-shared SWA rings, 0-ULP)\n", np);
+                uint64_t amask = 0;
+                for (size_t gi = 0; gi < groups.size(); ++gi)
+                    if (win_tp_shared_grp((int) gi)) {
+                        np += (int) (groups[gi].mem.size() / 2);
+                        if (gi < 64) amask |= (1ULL << gi);
+                    }
+                if (np > 0)
+                    std::fprintf(stderr, "ds4: DS4_WIN_TP_SHARE active on %d NVLink TP=2 pair(s) (group_mask=0x%llx, peer-shared SWA rings, 0-ULP)\n",
+                                 np, (unsigned long long) amask);
             }
             if (tp_gate0_on()) {
                 int np = 0;
@@ -6163,6 +6230,11 @@ struct Model::Impl {
                     member(l0, m).win = member(l0, m - 1).win;
                 }
             }
+        }
+        if (dspark_q5k_cnt.load(std::memory_order_relaxed) > 0) {
+            std::fprintf(stderr, "ds4: DS4_DSPARK_DENSE_Q5K=1 quantized %d DSpark BF16 matrices -> Q5_K (saved %.1f MiB VRAM)\n",
+                         dspark_q5k_cnt.load(std::memory_order_relaxed),
+                         (double) dspark_q5k_saved.load(std::memory_order_relaxed) / 1048576.0);
         }
         if (dspark_q8_cnt.load(std::memory_order_relaxed) > 0) {
             std::fprintf(stderr, "ds4: DS4_DSPARK_DENSE_Q8=1 quantized %d DSpark BF16 matrices -> Q8_0 (saved %.1f MiB VRAM)\n",
@@ -11526,6 +11598,12 @@ struct Model::Impl {
                 if (a.ok && sp->dev_va[di] != 0 && sp->dev_va_bytes[di] > 0) {
                     (void) a.addr_free(sp->dev_va[di], sp->dev_va_bytes[di]);
                 }
+                if (di < sp->dev_ik_chunks.size()) {
+                    for (CUmemGenericAllocationHandle h : sp->dev_ik_chunks[di]) {
+                        kv_vmm_ik_dec(di, h);
+                    }
+                    sp->dev_ik_chunks[di].clear();
+                }
                 for (CUmemGenericAllocationHandle h : sp->dev_chunks[di]) {
                     kv_vmm_ref_dec_free(di, h);
                 }
@@ -11580,12 +11658,14 @@ struct Model::Impl {
         free_grid(kv_vmm_ik);
         if (a.ok) {
             for (KvVmmDevPool& dp : kv_vmm_devs) {
-                dp.sub_arena.clear_all([&](uint64_t va, uint64_t /*handle*/) {
+                auto clear_sub = [&](uint64_t va, uint64_t /*handle*/) {
                     if (va != 0 && dp.gran > 0) {
                         (void) a.unmap((CUdeviceptr) va, dp.gran);
                         (void) a.addr_free((CUdeviceptr) va, dp.gran);
                     }
-                });
+                };
+                dp.sub_arena.clear_all(clear_sub);
+                dp.ik_sub_arena.clear_all(clear_sub);
                 if (dp.cow_tmp_va != 0 && dp.gran > 0) {
                     (void) a.addr_free(dp.cow_tmp_va, dp.gran);
                     dp.cow_tmp_va = 0;
@@ -11738,24 +11818,34 @@ struct Model::Impl {
         return true;
     }
 
+    strata::ds4::SubChunkArena& kv_vmm_sub_arena(size_t di, bool is_ik) {
+        return is_ik ? kv_vmm_devs[di].ik_sub_arena : kv_vmm_devs[di].sub_arena;
+    }
+    const strata::ds4::SubChunkArena& kv_vmm_sub_arena(size_t di, bool is_ik) const {
+        return is_ik ? kv_vmm_devs[di].ik_sub_arena : kv_vmm_devs[di].sub_arena;
+    }
+
     // Caller MUST ensure devs[di].st is synced before freeing a live sub-block so no in-flight GPU work reads/writes it.
-    void kv_vmm_sub_free_raw(size_t di, int page, int slot) {
+    void kv_vmm_sub_free_raw(size_t di, int page, int slot, bool is_ik) {
         if (page < 0 || slot < 0 || di >= kv_vmm_devs.size()) return;
         KvVmmDevPool& dp = kv_vmm_devs[di];
         uint64_t freed_va = 0, freed_h = 0;
-        if (dp.sub_arena.free_slot(page, slot, freed_va, freed_h)) {
+        if (kv_vmm_sub_arena(di, is_ik).free_slot(page, slot, freed_va, freed_h)) {
             const strata::ds4::vmm::Api& a = strata::ds4::vmm::api();
             if (a.ok && freed_va != 0 && dp.gran > 0) {
                 (void) a.unmap((CUdeviceptr) freed_va, dp.gran);
                 (void) a.addr_free((CUdeviceptr) freed_va, dp.gran);
             }
-            if (freed_h != 0) kv_vmm_ref_dec_free(di, (CUmemGenericAllocationHandle) freed_h);
+            if (freed_h != 0) {
+                if (is_ik) kv_vmm_ik_dec(di, (CUmemGenericAllocationHandle) freed_h);
+                kv_vmm_ref_dec_free(di, (CUmemGenericAllocationHandle) freed_h);
+            }
         }
     }
 
     void kv_vmm_sub_free_buf(size_t di, KvVmmBuf& b) {
         if (b.sub_page < 0) return;
-        kv_vmm_sub_free_raw(di, b.sub_page, b.sub_slot);
+        kv_vmm_sub_free_raw(di, b.sub_page, b.sub_slot, b.is_ik);
         b.sub_page = -1;
         b.sub_slot = -1;
         b.sub_cls = -1;
@@ -11765,12 +11855,14 @@ struct Model::Impl {
     }
 
     // Try to allocate a sub-block of class `cls` from existing pages or one chunk from dp.free_chunks.
+    // Separate arenas for c_KV vs ik ensure HiSparse c_KV spills drain pages cleanly and ik pages stay tracked in ik_ref.
     // Returns 1 on success, 0 if pool has no free chunks (caller may trim/spill and retry), -1 on hard CUDA error.
-    int kv_vmm_sub_try_alloc(size_t di, int cls, int& out_page, int& out_slot, uint8_t*& out_ptr, std::string& err,
+    int kv_vmm_sub_try_alloc(size_t di, int cls, bool is_ik, int& out_page, int& out_slot, uint8_t*& out_ptr, std::string& err,
                              bool allow_new_chunk = true) {
         KvVmmDevPool& dp = kv_vmm_devs[di];
+        strata::ds4::SubChunkArena& arena = kv_vmm_sub_arena(di, is_ik);
         uint64_t va_u64 = 0;
-        if (dp.sub_arena.try_alloc_existing(cls, out_page, out_slot, va_u64)) {
+        if (arena.try_alloc_existing(cls, out_page, out_slot, va_u64)) {
             out_ptr = (uint8_t*) (uintptr_t) va_u64;
             return 1;
         }
@@ -11792,9 +11884,11 @@ struct Model::Impl {
             return -1;
         }
         kv_vmm_ref_inc(di, h);
-        if (!dp.sub_arena.add_page(cls, gran, (uint64_t) page_va, (uint64_t) h, out_page, out_slot, va_u64)) {
+        if (is_ik) kv_vmm_ik_inc(di, h);
+        if (!arena.add_page(cls, gran, (uint64_t) page_va, (uint64_t) h, out_page, out_slot, va_u64)) {
             (void) a.unmap(page_va, gran);
             (void) a.addr_free(page_va, gran);
+            if (is_ik) kv_vmm_ik_dec(di, h);
             kv_vmm_ref_dec_free(di, h);
             err = "kv_pool: sub-arena add_page failed";
             return -1;
@@ -12138,7 +12232,8 @@ struct Model::Impl {
                     }
                     if (!has_excl && bp->sub_page >= 0) {
                         has_any = true;
-                        if (dp.sub_arena.page_is_exclusive(bp->sub_page) ||
+                        const auto& arena = bp->is_ik ? dp.ik_sub_arena : dp.sub_arena;
+                        if (arena.page_is_exclusive(bp->sub_page) ||
                             (want_sub_cls >= 0 && bp->sub_cls == want_sub_cls)) {
                             has_excl = true;
                         }
@@ -12397,9 +12492,10 @@ struct Model::Impl {
                 if (kv_vmm_ref_count(di, h_old) <= 1u) continue;
                 const bool hs_ckv = !b.is_ik && kv_hisparse_toks > 0;
                 if (dp.free_chunks.empty() || !kv_vmm_ckv_allowed(di, b.is_ik)) trim_others();
+                strata::ds4::vram_s17::HiSparseEvictGuard evict_g(sqs.size());
                 while (dp.free_chunks.empty() || !kv_vmm_ckv_allowed(di, b.is_ik)) {
                     const int vic = kv_pick_spill_victim(di, active_mask, s, -1, hs_ckv);
-                    if (vic < 0) break;
+                    if (!evict_g.allow(vic, hs_ckv)) break;
                     const int64_t vp = parked ? sqs[(size_t) vic].pos : seq_pos(vic);
                     if (!(hs_ckv ? kv_vmm_spill_ckv_only(vic, vp, err) : kv_vmm_spill_slot(vic, vp, err))) return false;
                 }
@@ -12481,17 +12577,18 @@ struct Model::Impl {
                     int np = -1, ns = -1;
                     uint8_t* nptr = nullptr;
                     const bool hs_ckv = !b.is_ik && kv_hisparse_toks > 0;
-                    int rc = kv_vmm_sub_try_alloc(di, want_cls, np, ns, nptr, err, kv_vmm_ckv_allowed(di, b.is_ik));
+                    int rc = kv_vmm_sub_try_alloc(di, want_cls, b.is_ik, np, ns, nptr, err, kv_vmm_ckv_allowed(di, b.is_ik));
                     if (rc == 0) {
                         trim_others();
-                        rc = kv_vmm_sub_try_alloc(di, want_cls, np, ns, nptr, err, kv_vmm_ckv_allowed(di, b.is_ik));
+                        rc = kv_vmm_sub_try_alloc(di, want_cls, b.is_ik, np, ns, nptr, err, kv_vmm_ckv_allowed(di, b.is_ik));
                     }
+                    strata::ds4::vram_s17::HiSparseEvictGuard evict_g(sqs.size());
                     while (rc == 0) {
                         const int vic = kv_pick_spill_victim(di, active_mask, s, want_cls, hs_ckv);
-                        if (vic < 0) break;
+                        if (!evict_g.allow(vic, hs_ckv)) break;
                         const int64_t vp = parked ? sqs[(size_t) vic].pos : seq_pos(vic);
                         if (!(hs_ckv ? kv_vmm_spill_ckv_only(vic, vp, err) : kv_vmm_spill_slot(vic, vp, err))) return false;
-                        rc = kv_vmm_sub_try_alloc(di, want_cls, np, ns, nptr, err, kv_vmm_ckv_allowed(di, b.is_ik));
+                        rc = kv_vmm_sub_try_alloc(di, want_cls, b.is_ik, np, ns, nptr, err, kv_vmm_ckv_allowed(di, b.is_ik));
                     }
                     if (rc < 0) return false;
                     if (rc == 0) {
@@ -12505,14 +12602,14 @@ struct Model::Impl {
                         if (cp_b > 0 &&
                             cudaMemcpyAsync(nptr, b.slab_ptr, cp_b, cudaMemcpyDeviceToDevice, devs[di].st) != cudaSuccess) {
                             (void) cudaGetLastError();
-                            kv_vmm_sub_free_raw(di, np, ns);
+                            kv_vmm_sub_free_raw(di, np, ns, b.is_ik);
                             err = "kv_pool: slab->sub-arena D2D failed on CUDA" + std::to_string(devs[di].id);
                             return false;
                         }
                         if (nbytes > cp_b &&
                             cudaMemsetAsync(nptr + cp_b, 0, nbytes - cp_b, devs[di].st) != cudaSuccess) {
                             (void) cudaGetLastError();
-                            kv_vmm_sub_free_raw(di, np, ns);
+                            kv_vmm_sub_free_raw(di, np, ns, b.is_ik);
                             err = "kv_pool: slab->sub-arena zero failed on CUDA" + std::to_string(devs[di].id);
                             return false;
                         }
@@ -12522,21 +12619,21 @@ struct Model::Impl {
                         if (b.sub_bytes > 0 &&
                             cudaMemcpyAsync(nptr, b.sub_ptr, b.sub_bytes, cudaMemcpyDeviceToDevice, devs[di].st) != cudaSuccess) {
                             (void) cudaGetLastError();
-                            kv_vmm_sub_free_raw(di, np, ns);
+                            kv_vmm_sub_free_raw(di, np, ns, b.is_ik);
                             err = "kv_pool: sub-arena grow D2D failed on CUDA" + std::to_string(devs[di].id);
                             return false;
                         }
                         if (nbytes > b.sub_bytes &&
                             cudaMemsetAsync(nptr + b.sub_bytes, 0, nbytes - b.sub_bytes, devs[di].st) != cudaSuccess) {
                             (void) cudaGetLastError();
-                            kv_vmm_sub_free_raw(di, np, ns);
+                            kv_vmm_sub_free_raw(di, np, ns, b.is_ik);
                             err = "kv_pool: sub-arena grow zero failed on CUDA" + std::to_string(devs[di].id);
                             return false;
                         }
                         // Sync BEFORE releasing old sub-block so no other slot can overwrite it before D2D completes.
                         if (cudaStreamSynchronize(devs[di].st) != cudaSuccess) {
                             (void) cudaGetLastError();
-                            kv_vmm_sub_free_raw(di, np, ns);
+                            kv_vmm_sub_free_raw(di, np, ns, b.is_ik);
                             err = "kv_pool: sub-arena grow sync failed on CUDA" + std::to_string(devs[di].id);
                             return false;
                         }
@@ -12544,7 +12641,7 @@ struct Model::Impl {
                     } else {
                         if (cudaMemsetAsync(nptr, 0, nbytes, devs[di].st) != cudaSuccess) {
                             (void) cudaGetLastError();
-                            kv_vmm_sub_free_raw(di, np, ns);
+                            kv_vmm_sub_free_raw(di, np, ns, b.is_ik);
                             err = "kv_pool: sub-arena zero failed on CUDA" + std::to_string(devs[di].id);
                             return false;
                         }
@@ -12572,9 +12669,10 @@ struct Model::Impl {
             const bool hs_ckv = !b.is_ik && kv_hisparse_toks > 0;
             while (b.chunks.size() < want) {
                 if (kv_vmm_devs[di].free_chunks.empty() || !kv_vmm_ckv_allowed(di, b.is_ik)) trim_others();
+                strata::ds4::vram_s17::HiSparseEvictGuard evict_g(sqs.size());
                 while (kv_vmm_devs[di].free_chunks.empty() || !kv_vmm_ckv_allowed(di, b.is_ik)) {
                     const int vic = kv_pick_spill_victim(di, active_mask, s, -1, hs_ckv);
-                    if (vic < 0) break;
+                    if (!evict_g.allow(vic, hs_ckv)) break;
                     const int64_t vp = parked ? sqs[(size_t) vic].pos : seq_pos(vic);
                     if (!(hs_ckv ? kv_vmm_spill_ckv_only(vic, vp, err) : kv_vmm_spill_slot(vic, vp, err))) return false;
                 }
@@ -12687,6 +12785,7 @@ struct Model::Impl {
             kv_ckv_spilled.assign((size_t) n, false);
             size_t tot_pool_bytes = 0, tot_saved_bytes = 0, tot_chunks_all = 0;
             size_t min_dev_chunks = SIZE_MAX, max_dev_chunks = 0;
+            std::vector<size_t> plan_base(devs.size(), 0u), plan_ik(devs.size(), 0u), plan_total(devs.size(), 0u), plan_eager(devs.size(), 0u);
             for (size_t di = 0; di < devs.size(); ++di) {
                 Dev& d = devs[di];
                 cudaSetDevice(d.id);
@@ -12731,9 +12830,46 @@ struct Model::Impl {
                         eager_n += (size_t) n * ((size_t) sr.cap * ik_rb());
                     }
                 }
-                const size_t total_chunks = strata::ds4::compute_vmm_pool_chunks(
+                plan_base[di] = base_chunks;
+                plan_ik[di] = ik_res_chunks;
+                plan_eager[di] = eager_n;
+                plan_total[di] = strata::ds4::compute_vmm_pool_chunks(
                     base_chunks, n_bufs, (size_t) n, gran, kv_pool_host_mode, kv_pool_lazy, kv_sub_arena_on,
                     kv_slab_rows, kv_lazy_floor, kv_pool_mb_dev[di], kv_lazy_chunks_dev[di]);
+            }
+            // TP-group consensus hot-KV capacity guard: when ranks in a TP group hold separate VMM pools
+            // (DS4_KV_TP_SHARE=0), align per-rank c_KV capacity to the group minimum so no rank diverges on spills.
+            for (size_t gi = 0; gi < groups.size(); ++gi) {
+                std::vector<size_t> rank_dis, r_tot, r_ik;
+                for (int d_idx : groups[gi].mem) {
+                    const size_t di = (size_t) d_idx;
+                    if (di < devs.size() && !kv_vmm_slave(di) && plan_total[di] > 0u) {
+                        rank_dis.push_back(di);
+                        r_tot.push_back(plan_total[di]);
+                        r_ik.push_back(plan_ik[di]);
+                    }
+                }
+                size_t min_ckv = 0u;
+                if (strata::ds4::vram_s17::hisparse_tp_consensus_budget(r_tot, r_ik, min_ckv)) {
+                    for (size_t ri = 0; ri < rank_dis.size(); ++ri) plan_total[rank_dis[ri]] = r_tot[ri];
+                    std::fprintf(stderr, "ds4: kv_pool TP-consensus (group %zu): aligned %zu ranks to %zu hot c_KV chunks/rank\n",
+                                 gi, rank_dis.size(), min_ckv);
+                }
+            }
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (kv_vmm_slave(di)) continue;
+                Dev& d = devs[di];
+                cudaSetDevice(d.id);
+                CUmemAllocationProp prop{};
+                prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+                prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                prop.location.id = d.id;
+                CUresult r = CUDA_SUCCESS;
+                const size_t gran = kv_vmm_devs[di].gran;
+                const size_t base_chunks = plan_base[di];
+                const size_t ik_res_chunks = plan_ik[di];
+                const size_t eager_n = plan_eager[di];
+                const size_t total_chunks = plan_total[di];
                 kv_vmm_devs[di].ik_reserved_chunks =
                     (kv_hisparse_toks > 0 && !kv_pool_host_mode) ? std::min(ik_res_chunks, total_chunks) : 0u;
                 const size_t extra_chunks = total_chunks > base_chunks ? (total_chunks - base_chunks) : 0u;
@@ -13410,6 +13546,7 @@ struct Model::Impl {
                     cand_sp->dev_va.assign(devs.size(), 0);
                     cand_sp->dev_va_bytes.assign(devs.size(), 0);
                     cand_sp->dev_chunks.assign(devs.size(), {});
+                    cand_sp->dev_ik_chunks.assign(devs.size(), {});
                     const strata::ds4::vmm::Api& a = strata::ds4::vmm::api();
                     bool pack_ok = true;
                     for (size_t di = 0; di < devs.size() && pack_ok; ++di) {
@@ -13427,16 +13564,35 @@ struct Model::Impl {
                         size_t need_chunks = 0;
                         const size_t va_b = strata::ds4::pack_prefix_layout(req_bytes, gran, offs, need_chunks);
                         if (need_chunks == 0) continue;
-                        if (dp.free_chunks.size() < need_chunks) trim_idle_others();
-                        while (dp.free_chunks.size() < need_chunks) {
-                            const int vic = kv_pick_spill_victim(di, amask, sq_bound);
-                            if (vic < 0) break;
-                            if (!kv_vmm_spill_slot(vic, seq_pos(vic), err)) {
+                        std::vector<uint8_t> chunk_is_ik;
+                        const size_t need_ik_chunks = strata::ds4::vram_s17::hisparse_shared_pfx_ik_chunks(
+                            req_bytes, offs, need_chunks, gran, chunk_is_ik);
+                        auto can_take_pfx = [&]() -> bool {
+                            if (kv_hisparse_toks > 0) {
+                                return strata::ds4::vram_s17::hisparse_can_take_mixed(
+                                    dp.free_chunks.size(), need_chunks, need_ik_chunks,
+                                    dp.ik_reserved_chunks, dp.ik_ref.size());
+                            }
+                            return dp.free_chunks.size() >= need_chunks;
+                        };
+                        if (!can_take_pfx()) trim_idle_others();
+                        strata::ds4::vram_s17::HiSparseEvictGuard evict_g(sqs.size());
+                        while (!can_take_pfx()) {
+                            const bool try_ckv = (kv_hisparse_toks > 0);
+                            int vic = kv_pick_spill_victim(di, amask, sq_bound, -1, try_ckv);
+                            bool use_ckv = try_ckv;
+                            if (vic < 0 && try_ckv && need_ik_chunks > 0u && dp.free_chunks.size() < need_chunks) {
+                                vic = kv_pick_spill_victim(di, amask, sq_bound, -1, false);
+                                use_ckv = false;
+                            }
+                            if (!evict_g.allow(vic, use_ckv)) break;
+                            if (!(use_ckv ? kv_vmm_spill_ckv_only(vic, seq_pos(vic), err)
+                                          : kv_vmm_spill_slot(vic, seq_pos(vic), err))) {
                                 pack_ok = false;
                                 break;
                             }
                         }
-                        if (!pack_ok || dp.free_chunks.size() < need_chunks) {
+                        if (!pack_ok || !can_take_pfx()) {
                             pack_ok = false;
                             break;
                         }
@@ -13458,6 +13614,10 @@ struct Model::Impl {
                             }
                             cand_sp->dev_chunks[di].push_back(h);
                             kv_vmm_ref_inc(di, h);
+                            if (chunk_is_ik[ci] != 0u) {
+                                cand_sp->dev_ik_chunks[di].push_back(h);
+                                kv_vmm_ik_inc(di, h);
+                            }
                         }
                         if (!pack_ok) break;
                         cand_sp->total_chunks += need_chunks;
@@ -13546,7 +13706,8 @@ struct Model::Impl {
                             if (can_mig) {
                                 std::string mig_err;
                                 for (MigTmp& mt : migs) {
-                                    int rc = kv_vmm_sub_try_alloc(mt.di, mt.cls, mt.page, mt.slot, mt.ptr, mig_err);
+                                    int rc = kv_vmm_sub_try_alloc(mt.di, mt.cls, mt.is_ik, mt.page, mt.slot, mt.ptr, mig_err,
+                                                                  kv_vmm_ckv_allowed(mt.di, mt.is_ik));
                                     if (rc != 1) { can_mig = false; break; }
                                     cudaSetDevice(devs[mt.di].id);
                                     if (cudaMemcpyAsync(mt.ptr, mt.old_src, mt.copy_bytes, cudaMemcpyDeviceToDevice, devs[mt.di].st) != cudaSuccess ||
@@ -13603,7 +13764,7 @@ struct Model::Impl {
                                 } else {
                                     for (Dev& d : devs) { cudaSetDevice(d.id); (void) cudaStreamSynchronize(d.st); }
                                     for (const MigTmp& mt : migs)
-                                        if (mt.page >= 0) kv_vmm_sub_free_raw(mt.di, mt.page, mt.slot);
+                                        if (mt.page >= 0) kv_vmm_sub_free_raw(mt.di, mt.page, mt.slot, mt.is_ik);
                                 }
                             }
                         } else if (Smut.pfx_pos > 0 && n_pos > Smut.pfx_pos && Smut.pos == n_pos &&
