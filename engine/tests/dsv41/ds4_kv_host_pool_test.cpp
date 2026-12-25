@@ -55,6 +55,14 @@ void test_budget_clamp() {
     CHECK(!kv_host_should_skip_store(/*explicit_store=*/false, /*uncopied=*/0, /*all_tp2=*/false, /*ec=*/true, 0.0));
     CHECK(kv_host_should_skip_store(/*explicit_store=*/false, /*uncopied=*/0, /*all_tp2=*/false, /*ec=*/true, 100.0));
     CHECK(kv_host_should_skip_store(/*explicit_store=*/false, /*uncopied=*/0, /*all_tp2=*/false, /*ec=*/false, 0.0));
+
+    // 7. GPU SharedKvPrefix vs Host-RAM L2 tie-breaker (par128_27k zero-copy preservation).
+    CHECK(kv_host_prefer_gpu_clone(27299, 27299, 0));     // tie: GPU zero-copy MUST win!
+    CHECK(kv_host_prefer_gpu_clone(27299, 10000, 0));     // GPU longer: GPU wins
+    CHECK(kv_host_prefer_gpu_clone(27299, 0, 0));         // L2 miss: GPU wins
+    CHECK(!kv_host_prefer_gpu_clone(10000, 80000, 0));    // L2 strictly longer: L2 wins
+    CHECK(!kv_host_prefer_gpu_clone(0, 27299, 0));        // no GPU prefix: L2 wins
+    CHECK(!kv_host_prefer_gpu_clone(1000, 1000, 1000));   // not > local_floor: neither
 }
 
 void test_multimodal_prefix_cap() {

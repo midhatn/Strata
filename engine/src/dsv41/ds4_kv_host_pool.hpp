@@ -102,6 +102,13 @@ inline bool kv_host_should_skip_store(bool explicit_store, size_t uncopied_cpu, 
     return all_tp2 || !expert_cache || kv_host_gb > 0.0;
 }
 
+// Prefer zero-copy resident GPU prefix sharing (DS4_PREFIX_SHARE=1) over Host-RAM L2 H2D restore
+// on ALL ties (gpu_len >= l2_len) and strict wins, avoiding 128x redundant physical KV copies.
+// Only restore from Host-RAM L2 when L2 covers strictly more tokens than any resident GPU prefix.
+inline bool kv_host_prefer_gpu_clone(size_t gpu_len, size_t l2_len, size_t local_floor) {
+    return gpu_len > local_floor && gpu_len >= l2_len;
+}
+
 // Sliding-window ring & partial-compressor-group boundary helpers (SWA correctness invariants).
 // Valid ring rows in [0, win): when pos < win, slots [pos, win) are unwritten and must be zeroed.
 inline int64_t swa_valid_ring_rows(int64_t pos, int64_t win) {

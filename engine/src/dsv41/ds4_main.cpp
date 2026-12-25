@@ -1305,10 +1305,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             l2_parked = true;
             kv_host_put(cur_closed, cur_rid);
         };
-        auto try_seq_clone = [&](size_t floor_reuse) -> int64_t {
-            if (!prefix_share_on || !reuse || !pics.empty() || m.seq_count() <= 1 || r.ids.size() <= 1) return 0;
-            int clone_src = -1;
-            int64_t clone_len = 0;
+        auto find_seq_clone = [&](size_t floor_reuse, int& out_src, int64_t& out_len) {
+            out_src = -1;
+            out_len = 0;
+            if (!prefix_share_on || !reuse || !pics.empty() || m.seq_count() <= 1 || r.ids.size() <= 1) return;
             for (int s = 0; s < m.seq_count(); ++s) {
                 if (s == m.seq_bound()) continue;
                 if (all_held != nullptr && (size_t) s < all_held->size() && !(*all_held)[(size_t) s].empty()) continue;
@@ -1317,12 +1317,14 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 while (k < ot.size() && k < r.ids.size() - 1 && ot[k] == r.ids[k]) ++k;
                 if (k <= floor_reuse || k < 16) continue;
                 const int64_t cl = m.seq_clonable_prefix(s, (int64_t) k);
-                if (cl > (int64_t) floor_reuse && cl > clone_len) {
-                    clone_src = s;
-                    clone_len = cl;
+                if (cl > (int64_t) floor_reuse && cl > out_len) {
+                    out_src = s;
+                    out_len = cl;
                 }
             }
-            if (clone_src < 0) return 0;
+        };
+        auto exec_seq_clone = [&](int clone_src, int64_t clone_len) -> int64_t {
+            if (clone_src < 0 || clone_len <= 0) return 0;
             park_current_l2();
             if (n_state > 0 && held.empty()) slot_put("");
             std::string clone_err;
@@ -1340,6 +1342,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 std::fprintf(stderr, "ds4: prefix share fallback (%s)\n", clone_err.c_str());
             }
             return cloned;
+        };
+        auto try_seq_clone = [&](size_t floor_reuse) -> int64_t {
+            int clone_src = -1;
+            int64_t clone_len = 0;
+            find_seq_clone(floor_reuse, clone_src, clone_len);
+            return exec_seq_clone(clone_src, clone_len);
         };
         const bool has_l2 = slot_max > 0 || kv_host_cache.enabled();
         // the conversation continues, reused in place - a conversation has to be in the model first: a fresh engine
@@ -1366,10 +1374,17 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const int pi = prefix_find(r.ids, pics, rs > 0 ? (size_t) rs : 0);
             const size_t plen = pi >= 0 ? prefixes[(size_t) pi].tokens.size() : 0;
             const size_t local_floor = std::max<size_t>(plen, rs > 0 ? (size_t) rs : 0);
+            // Check resident GPU SharedKvPrefix FIRST so 128 shared-prefix agents stay zero-copy on GPU;
+            // only pull from Host-RAM L2 when L2 covers strictly more tokens than any resident GPU prefix.
+            int gpu_src = -1;
+            int64_t gpu_len = 0;
+            find_seq_clone(local_floor, gpu_src, gpu_len);
             size_t l2_peek = 0;
             if (reuse && kv_host_cache.enabled() && r.ids.size() >= 2)
                 (void) kv_host_cache.pick(r.ids, to_slot_pics(pics), local_floor, l2_peek);
-            const int64_t cloned = try_seq_clone(std::max(local_floor, l2_peek));
+            const int64_t cloned = strata::ds4::kv_host_prefer_gpu_clone((size_t) std::max<int64_t>(0, gpu_len), l2_peek, local_floor)
+                                       ? exec_seq_clone(gpu_src, gpu_len)
+                                       : 0;
             size_t l2_back = 0;
             bool l2_whole = false;
             std::vector<strata::ds4::SlotPic> restored_pics;
