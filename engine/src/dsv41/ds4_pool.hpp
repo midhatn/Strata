@@ -6,6 +6,7 @@
 // of the current one; idle workers spin for a while, then sleep on a condition variable.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -13,6 +14,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -140,6 +142,47 @@ private:
     std::condition_variable cv_;
 };
 
+/// Execute fn(0..n-1) across all NUMA pools proportionally by active worker count (calling thread helps pools[0]).
+/// Falls back to pools[0]->run() when single-pool, when secondary pools have 0 workers, or when n is small enough
+/// that one socket finishes faster than cross-socket wakeup overhead.
+template <class Fn>
+inline void run_all_pools(const std::vector<std::unique_ptr<Pool>>& pools, int n, const Fn& fn) {
+    if (n <= 0 || pools.empty()) return;
+    const size_t np = pools.size();
+    if (np == 1 || n < pools[0]->size() * 2) {
+        pools[0]->run(n, fn);
+        return;
+    }
+    int total_w = 0;
+    std::vector<int> w(np, 0);
+    for (size_t i = 0; i < np; ++i) {
+        w[i] = (i == 0) ? std::max(1, pools[i]->size()) : std::max(0, pools[i]->size() - 1);
+        total_w += w[i];
+    }
+    if (total_w <= w[0]) {
+        pools[0]->run(n, fn);
+        return;
+    }
+    std::vector<int> off(np + 1, 0);
+    int acc_w = 0;
+    for (size_t i = 0; i < np; ++i) {
+        acc_w += w[i];
+        off[i + 1] = (i + 1 == np) ? n : (int) (((int64_t) n * acc_w) / total_w);
+    }
+    std::vector<std::function<void(int)>> funcs(np);
+    for (size_t i = 0; i < np; ++i) {
+        const int base = off[i];
+        const int cnt = off[i + 1] - base;
+        if (cnt > 0) {
+            funcs[i] = [&fn, base](int j) { fn(base + j); };
+            pools[i]->start(cnt, funcs[i]);
+        }
+    }
+    if (off[1] > off[0]) pools[0]->help();
+    for (size_t i = 0; i < np; ++i)
+        if (off[i + 1] > off[i]) pools[i]->wait();
+}
+
 /// (DS4_FLOW_DOWN_PART) rows [0, rows) of a matrix `pitch` bytes a row: each row's bytes [off, off + len) moved to the
 /// front of the same buffer, side by side (row r to r * len). Safe in place because len <= pitch.
 inline void compact_rows(uint8_t* base, size_t rows, size_t pitch, size_t off, size_t len) {
@@ -201,7 +244,7 @@ public:
         const uint64_t seen = done_.load(std::memory_order_acquire);
         waiters_.fetch_add(1, std::memory_order_seq_cst);
         done_cv_.wait_for(lk, std::chrono::microseconds(us), [&] {
-            return done_.load(std::memory_order_acquire) != seen;
+            return done_.load(std::memory_order_seq_cst) != seen;
         });
         waiters_.fetch_sub(1, std::memory_order_relaxed);
     }
