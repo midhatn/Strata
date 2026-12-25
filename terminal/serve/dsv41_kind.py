@@ -321,6 +321,46 @@ def rest_add_supported(exe: str | None) -> bool | None:
     return _probe_exe_token(exe, b"REST_ADD ")
 
 
+def warm_supported(exe: str | None) -> bool | None:
+    """Zero-subprocess binary probe for `WARM` Host-RAM L2 pre-warming support (`OK WARM `)."""
+    return _probe_exe_token(exe, b"OK WARM ")
+
+
+def strip_messages_for_warm(messages: list[dict]) -> list[dict]:
+    """Return text-only prefix messages safe for speculative `WARM` without invoking PIL/VisionTower.
+
+    Stops cleanly at the first image/media block because engine `WARM` matches the text prefix up to the
+    first image span without decoding or encoding pictures."""
+    out: list[dict] = []
+    for msg in messages or ():
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            out.append(msg)
+            continue
+        text_parts: list[str] = []
+        hit_media = False
+        for part in content:
+            if isinstance(part, str):
+                text_parts.append(part)
+            elif isinstance(part, dict):
+                ptype = str(part.get("type") or "").lower()
+                if ptype in ("text", "input_text", "output_text"):
+                    t = part.get("text")
+                    if isinstance(t, str):
+                        text_parts.append(t)
+                elif ptype in ("image", "image_url", "input_image", "file", "input_file") or "image_url" in part:
+                    hit_media = True
+                    break
+        if hit_media:
+            if text_parts:
+                out.append({**msg, "content": "".join(text_parts)})
+            break
+        out.append({**msg, "content": "".join(text_parts)})
+    return out
+
+
 def ids_bin_dir() -> Path:
     """Return tmpfs directory for short-lived binary int32 token-ID payloads (no whitespace in path)."""
     import tempfile

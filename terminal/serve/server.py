@@ -1066,7 +1066,10 @@ class StrataEngine:
         self.dsv41_multi = 0                                     # READY ... multi=N: engine concurrent conversations (GEN rid=<id>)
         self.dsv41_genb = bool(self.dsv41_engine and dsv41_kind.genb_supported(exe))
         self.dsv41_rest_add = bool(self.dsv41_engine and dsv41_kind.rest_add_supported(exe))
+        self.dsv41_warm = bool(self.dsv41_engine and dsv41_kind.warm_supported(exe))
         self._last_rest_add = 0
+        self._warm_lock = threading.Lock()
+        self._warm_q = queue.Queue(maxsize=8)
         self.turn_id = dsv41_kind.fam.USER_TOKEN_ID if self.dsv41_engine else self.TURN_ID
         self._shape_muse = muse                               # restart() and the retries below build again from this instance
         self.stat = {}                   # the last request's STAT line (Ling / NemoChonk: lookahead hit rate, bytes per token, tok/s), see ling32_kind.parse_stat
@@ -1433,6 +1436,26 @@ class StrataEngine:
                         self._last_rest_add = int(line.split()[2])
                     except (IndexError, ValueError):
                         pass
+                elif line.startswith("OK WARM") and self.proc is proc:
+                    parts = line.split()
+                    try:
+                        restored = int(parts[2]) if len(parts) >= 3 else 0
+                        slot_i = int(parts[3]) if len(parts) >= 4 else -1
+                    except ValueError:
+                        restored, slot_i = 0, -1
+                    wq = getattr(self, "_warm_q", None)
+                    if wq is not None:
+                        try:
+                            wq.put_nowait((restored, slot_i))
+                        except queue.Full:
+                            try:
+                                wq.get_nowait()
+                            except queue.Empty:
+                                pass
+                            try:
+                                wq.put_nowait((restored, slot_i))
+                            except queue.Full:
+                                pass
                 continue
             if dsv41_multi and self._route_dsv41_multi(line, slot_q, slot_busy, dsv41_rids):
                 continue
@@ -1460,6 +1483,12 @@ class StrataEngine:
         lines.put(None)
         for q in slot_q:
             q.put(None)
+        wq = getattr(self, "_warm_q", None)
+        if wq is not None and self.proc is proc:
+            try:
+                wq.put_nowait(None)
+            except queue.Full:
+                pass
 
     def death_note(self) -> str:
         """Why the engine most likely ended, from the end of its log: its own watchdog (issue #29), else RAM."""
@@ -3373,6 +3402,64 @@ class StrataEngine:
             return True
         except (OSError, ValueError):
             return False
+
+    def warm_prompt(self, ids: list[int], timeout: float = 5.0) -> dict:
+        """Send non-blocking `WARM` command to restore a Host-RAM L2 entry into an idle VRAM slot."""
+        if not getattr(self, "dsv41_engine", False) or not getattr(self, "dsv41_warm", False):
+            return {"status": "skipped", "restored_tokens": 0, "slot": -1, "reason": "unsupported"}
+        if not ids:
+            return {"status": "skipped", "restored_tokens": 0, "slot": -1, "reason": "empty"}
+        if getattr(self, "unloaded", False) or not self.alive() or self.proc is None or self.proc.stdin is None:
+            return {"status": "skipped", "restored_tokens": 0, "slot": -1, "reason": "unloaded"}
+        if any(getattr(self, "slot_busy", ())):
+            return {"status": "skipped", "restored_tokens": 0, "slot": -1, "reason": "busy"}
+        wlock = getattr(self, "_warm_lock", None)
+        if wlock is None:
+            wlock = self._warm_lock = threading.Lock()
+        if not wlock.acquire(blocking=False):
+            return {"status": "skipped", "restored_tokens": 0, "slot": -1, "reason": "busy"}
+        ids_bin = None
+        try:
+            if getattr(self, "unloaded", False) or not self.alive() or self.proc is None or self.proc.stdin is None:
+                return {"status": "skipped", "restored_tokens": 0, "slot": -1, "reason": "unloaded"}
+            if any(getattr(self, "slot_busy", ())):
+                return {"status": "skipped", "restored_tokens": 0, "slot": -1, "reason": "busy"}
+            wq = getattr(self, "_warm_q", None)
+            if wq is None:
+                wq = self._warm_q = queue.Queue(maxsize=8)
+            while True:
+                try:
+                    wq.get_nowait()
+                except queue.Empty:
+                    break
+            if self._use_genb(len(ids)):
+                ids_bin = dsv41_kind.write_ids_bin(ids, tag="warm")
+                wire = f"WARM ids_bin={ids_bin}\n"
+            else:
+                wire = f"WARM {','.join(str(int(t)) for t in ids)}\n"
+            try:
+                with self.wlock:
+                    self.proc.stdin.write(wire)
+                    self.proc.stdin.flush()
+            except (OSError, ValueError):
+                return {"status": "skipped", "restored_tokens": 0, "slot": -1, "reason": "unloaded"}
+            try:
+                reply = wq.get(timeout=max(0.1, float(timeout)))
+            except queue.Empty:
+                return {"status": "skipped", "restored_tokens": 0, "slot": -1, "reason": "timeout"}
+            if reply is None:
+                return {"status": "skipped", "restored_tokens": 0, "slot": -1, "reason": "unloaded"}
+            restored, slot_i = reply
+            return {
+                "status": "warmed" if restored > 0 else "miss",
+                "restored_tokens": int(restored),
+                "slot": int(slot_i),
+                "reason": None,
+            }
+        finally:
+            if ids_bin is not None:
+                dsv41_kind.unlink_quiet(ids_bin)
+            wlock.release()
 
     def generate_dsv41_multi(self, ids, max_new, sampling, cancel, embeddings=None):
         """DeepSeek-V4.1-Flash-1214 `--parallel N` (READY ... multi=N): up to 128 conversations run at once in the engine.
@@ -6162,6 +6249,9 @@ class Service:
         self.http_keepalive: bool = os.environ.get("STRATA_HTTP_KEEPALIVE", "").strip().lower() in ("1", "true", "yes", "on")
         self._rest_lock = threading.Lock()
         self._rest_cache: dict = {}
+        self._rest_bg_lock = threading.Lock()
+        self._rest_busy = False
+        self._rest_pending: tuple[str, list[str]] | None = None
 
     def set_family(self, family: str | None) -> None:
         """The model family (None: the Qwen form this server was written for)."""
@@ -7989,16 +8079,7 @@ class Service:
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
 
-    def maybe_sync_rest_workspace(self, workspace: str | None, active_files: list[str] | None) -> int:
-        """Optionally tokenize allowlisted workspace active files and push `REST_ADD <bin>` to `strata-dsv41`."""
-        if not workspace or not active_files:
-            return 0
-        roots = dsv41_kind.allowed_rest_roots()
-        if not roots:
-            return 0
-        send_fn = getattr(self.engine, "send_rest_add", None)
-        if not callable(send_fn) or not getattr(self.engine, "dsv41_rest_add", False):
-            return 0
+    def _sync_rest_once(self, workspace: str, active_files: list[str], roots: list[Path], send_fn) -> int:
         with self._rest_lock:
             bin_path, n_toks = dsv41_kind.build_rest_corpus_bin(
                 self.tok, workspace, active_files, roots, cache_state=self._rest_cache,
@@ -8007,6 +8088,85 @@ class Service:
                 if send_fn(bin_path):
                     return n_toks
         return 0
+
+    def maybe_sync_rest_workspace(self, workspace: str | None, active_files: list[str] | None,
+                                  *, background: bool = False) -> int:
+        """Optionally tokenize allowlisted workspace active files and push `REST_ADD <bin>` to `strata-dsv41`.
+        When `background=True`, coalesces updates onto a single daemon worker so request TTFT never stalls."""
+        if not workspace or not active_files:
+            return 0
+        roots = dsv41_kind.allowed_rest_roots()
+        if not roots:
+            return 0
+        send_fn = getattr(self.engine, "send_rest_add", None)
+        if not callable(send_fn) or not getattr(self.engine, "dsv41_rest_add", False):
+            return 0
+        if not background:
+            return self._sync_rest_once(workspace, list(active_files), roots, send_fn)
+        with self._rest_bg_lock:
+            self._rest_pending = (workspace, list(active_files))
+            if self._rest_busy:
+                return 0
+            self._rest_busy = True
+
+        def _drain():
+            try:
+                while True:
+                    with self._rest_bg_lock:
+                        item = self._rest_pending
+                        self._rest_pending = None
+                        if item is None:
+                            self._rest_busy = False
+                            return
+                    ws_i, files_i = item
+                    try:
+                        r_now = dsv41_kind.allowed_rest_roots()
+                        s_now = getattr(self.engine, "send_rest_add", None)
+                        if r_now and callable(s_now) and getattr(self.engine, "dsv41_rest_add", False):
+                            self._sync_rest_once(ws_i, files_i, r_now, s_now)
+                    except Exception:
+                        pass
+            finally:
+                with self._rest_bg_lock:
+                    self._rest_busy = False
+
+        threading.Thread(target=_drain, daemon=True, name="strata-rest-sync").start()
+        return 0
+
+    def warm_session(self, ids: list[int], timeout: float = 5.0) -> dict:
+        """Pre-warm a session's Host-RAM L2 KV entry into an idle VRAM slot without triggering cold load or blocking."""
+        t0 = time.perf_counter()
+        n = len(ids)
+        def _pack(res: dict) -> dict:
+            return {
+                "status": res["status"],
+                "restored_tokens": int(res.get("restored_tokens", 0)),
+                "prompt_tokens": n,
+                "slot": int(res.get("slot", -1)),
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "reason": res.get("reason"),
+            }
+        if n == 0:
+            return _pack({"status": "skipped", "restored_tokens": 0, "slot": -1, "reason": "empty"})
+        eng = self.engine
+        if eng is None or getattr(eng, "unloaded", False):
+            return _pack({"status": "skipped", "restored_tokens": 0, "slot": -1, "reason": "unloaded"})
+        alive_fn = getattr(eng, "alive", None)
+        if callable(alive_fn) and not alive_fn():
+            return _pack({"status": "skipped", "restored_tokens": 0, "slot": -1, "reason": "unloaded"})
+        warm_fn = getattr(eng, "warm_prompt", None)
+        if not (getattr(eng, "dsv41_engine", False) and getattr(eng, "dsv41_warm", False) and callable(warm_fn)):
+            return _pack({"status": "skipped", "restored_tokens": 0, "slot": -1, "reason": "unsupported"})
+        if getattr(eng, "dsv41_multi", 0) > 1:
+            if any(getattr(eng, "slot_busy", ())):
+                return _pack({"status": "skipped", "restored_tokens": 0, "slot": -1, "reason": "busy"})
+            return _pack(warm_fn(ids, timeout=timeout))
+        if not self.fifo.acquire(blocking=False):
+            return _pack({"status": "skipped", "restored_tokens": 0, "slot": -1, "reason": "busy"})
+        try:
+            return _pack(warm_fn(ids, timeout=timeout))
+        finally:
+            self.fifo.release()
 
     def close_rest_corpus(self) -> None:
         with self._rest_lock:
@@ -8356,7 +8516,9 @@ class Service:
                     print(f"[strata] thinking capped at {max_new - reserve} of max_tokens {max_new} to leave room for "
                           f"the answer (budget {budget})", flush=True)
                 budget = max(1, max_new - reserve)
-        landing = soft_landing_plan(budget, max_new) if (thinking and self.reasoning_soft_landing) else None
+        req_soft = sampling.get("reasoning_soft_landing") if isinstance(sampling, dict) else None
+        soft_landing_on = req_soft if isinstance(req_soft, bool) else bool(self.reasoning_soft_landing)
+        landing = soft_landing_plan(budget, max_new) if (thinking and soft_landing_on) else None
         noted = False                                   # the landing note was written
         parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
                                  recover=self.tool_call_recovery, declared_only=declared_only,
@@ -9923,8 +10085,14 @@ def make_handler(svc: Service):
                 except OSError:
                     pass
             host = self.headers.get("Host")
-            if getattr(self, "_is_unix", False) and (not host or host.lower() in ("localhost", "127.0.0.1", "unix")):
-                return True
+            if getattr(self, "_is_unix", False):
+                h_norm = (host or "").strip().lower()
+                if h_norm.startswith("["):
+                    h_norm = h_norm.partition("]")[0].lstrip("[")
+                elif ":" in h_norm:
+                    h_norm = h_norm.partition(":")[0]
+                if not h_norm or h_norm in ("localhost", "127.0.0.1", "::1", "unix"):
+                    return True
             if svc.api_key or host_allowed(host, svc.host_names, "*" in svc.allowed_hosts):
                 return True
             print(f"[strata] refused a request for Host {host!r} from {self.client_address[0]}: not a name this server "
@@ -10730,7 +10898,7 @@ def make_handler(svc: Service):
                         req["_strata_rest_active_files"] = r_files
                     if r_ws and r_files and hasattr(svc, "maybe_sync_rest_workspace"):
                         try:
-                            svc.maybe_sync_rest_workspace(r_ws, r_files)
+                            svc.maybe_sync_rest_workspace(r_ws, r_files, background=True)
                         except Exception:
                             pass
                 if path in ("/completion", "/v1/chat/completions", "/v1/messages", "/v1/responses"):
@@ -10758,6 +10926,8 @@ def make_handler(svc: Service):
                     self._tokenize(req)
                 elif path in ("/detokenize", "/v1/detokenize"):
                     self._detokenize(req)
+                elif path in ("/v1/sessions/warm", "/v1/v1/sessions/warm"):
+                    self._warm(req)
                 elif path == "/v1/images/generations":
                     self._images(req)
                 else:
@@ -11132,6 +11302,30 @@ def make_handler(svc: Service):
                              "tokens_predicted": len(tokens), "tokens_evaluated": len(ids),
                              "truncated": False, "stop_type": "limit" if last["finish"] == "length" else "eos",
                              "timings": timings})
+
+        def _warm(self, req):
+            if req.get("model") is not None:
+                check_model = getattr(svc, "check_model", None)
+                if callable(check_model):
+                    model_err = check_model(req)
+                    if model_err is not None:
+                        self._json(404, {"error": model_err})
+                        return
+            raw_ids = req.get("prompt_ids")
+            if raw_ids is not None:
+                if not isinstance(raw_ids, list) or not raw_ids or any(
+                        isinstance(t, bool) or not isinstance(t, int) or t < 0 for t in raw_ids):
+                    raise ValueError("prompt_ids must be a non-empty list of non-negative integers")
+                ids = [int(t) for t in raw_ids]
+            elif req.get("messages") is not None:
+                wreq = svc.with_shared(req, "openai")
+                messages, tools, kw = openai_to_messages(wreq)
+                require_messages(messages)
+                clean_msgs = dsv41_kind.strip_messages_for_warm(messages)
+                ids = svc.encode_prompt(clean_msgs, tools, kw, store=True) if clean_msgs else []
+            else:
+                raise ValueError("warm requires 'messages' or 'prompt_ids'")
+            self._json(200, svc.warm_session(ids))
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
