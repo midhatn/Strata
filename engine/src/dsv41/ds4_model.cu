@@ -12183,7 +12183,7 @@ struct Model::Impl {
                     (void) a.addr_free(dp.cow_tmp_va, dp.gran);
                     dp.cow_tmp_va = 0;
                 }
-                if (!dp.chunk_loc.empty()) {
+                if (!dp.chunk_loc.empty() || !dp.released_dev_ids.empty()) {
                     for (const auto& kv : dp.chunk_loc)
                         if (kv.first != 0) (void) a.release(kv.first);
                 } else {

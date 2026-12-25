@@ -132,6 +132,21 @@ void test_elastic_pool_conservation_hisparse_and_oom_fallback() {
     EXPECT_TRUE(pool.released_dev_ids.size() == 20u);
     EXPECT_TRUE(pool.conservation_ok());
     for (uint64_t h : pool.free_chunks) EXPECT_TRUE(pool.chunk_loc[h] == 1);
+
+    // 5. 100%-reclaimed teardown (keep=0, hyst=0 -> chunk_loc empty, all handles already released):
+    //    teardown() MUST release 0 handles (ZERO double-release!).
+    const size_t r_rem = pool.reclaim_idle(0u, 0u, -1, 1000u, [&](uint64_t h, int /*dev*/) {
+        EXPECT_TRUE(released_handles.insert(h).second);
+    });
+    EXPECT_TRUE(r_rem == 20u);
+    EXPECT_TRUE(pool.chunk_loc.empty());
+    EXPECT_TRUE(pool.released_dev_ids.size() == 40u);
+    EXPECT_TRUE(pool.conservation_ok());
+    const size_t td_rel = pool.teardown([&](uint64_t h, int /*dev*/) {
+        EXPECT_TRUE(released_handles.insert(h).second);
+    });
+    EXPECT_TRUE(td_rel == 0u);
+    EXPECT_TRUE(pool.conservation_ok());
 }
 
 void test_non_hanging_abortable_wait_and_error_priority() {

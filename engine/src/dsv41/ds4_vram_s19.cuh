@@ -178,6 +178,26 @@ struct ElasticPoolState {
         free_chunks.swap(kept);
         return released;
     }
+
+    // Teardown releases strictly currently materialized handles in chunk_loc (zero double-release
+    // even when 100% of handles were elastically released so chunk_loc is empty).
+    template <class ReleaseFn>
+    size_t teardown(ReleaseFn&& release_cb) {
+        size_t released = 0u;
+        for (const auto& kv : chunk_loc) {
+            if (kv.first != 0u) {
+                release_cb(kv.first, kv.second);
+                ++released;
+            }
+        }
+        chunk_loc.clear();
+        free_chunks.clear();
+        released_dev_ids.clear();
+        live_mapped = 0u;
+        ik_mapped_chunks = 0u;
+        total_chunks = 0u;
+        return released;
+    }
 };
 
 // ---- S19-D2: Non-Hanging run_dev_chunks() Error Unwind ----
