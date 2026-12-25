@@ -24,6 +24,7 @@
 #include <cfloat>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 
@@ -232,6 +233,245 @@ __global__ void __launch_bounds__(kSmT) softmax_kernel(const float* __restrict__
         const int e = threadIdx.x + k * kSmT;
         if (e < n) pr[e] = to16(v[k] * inv, fp16);
     }
+}
+
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+// Volta (sm_70) native HMMA.884 FlashAttention-2 for bidirectional ViT attention (head_dim=64, FP16 I/O, FP32 acc).
+// 4 warps (128 threads), BQ=64 queries/CTA (16 rows/warp, Q resident in registers), BK=32 keys/tile,
+// 14.3 KB SMEM (4 CTAs/SM), 0 spills, 2-shuffle (^2, ^4) in-register online softmax, eliminates 72 MiB s_/p_ VRAM.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+struct VisM8N8K4Acc {
+    float v0, v1, v2, v3, v4, v5, v6, v7;
+    __device__ __forceinline__ void zero() { v0 = v1 = v2 = v3 = v4 = v5 = v6 = v7 = 0.0f; }
+    __device__ __forceinline__ void mma_rc(uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
+        asm volatile(
+            "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+            "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+            : "+f"(v0), "+f"(v1), "+f"(v2), "+f"(v3), "+f"(v4), "+f"(v5), "+f"(v6), "+f"(v7)
+            : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+    }
+    __device__ __forceinline__ void mma_rr(uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
+        asm volatile(
+            "mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 "
+            "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+            : "+f"(v0), "+f"(v1), "+f"(v2), "+f"(v3), "+f"(v4), "+f"(v5), "+f"(v6), "+f"(v7)
+            : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+    }
+    __device__ __forceinline__ void rescale(float sA, float sB) {
+        v0 *= sA; v1 *= sA; v2 *= sB; v3 *= sB;
+        v4 *= sA; v5 *= sA; v6 *= sB; v7 *= sB;
+    }
+};
+#endif
+
+__global__ void __launch_bounds__(128, 4) vis_flash_hmma_d64_kernel(
+    const uint16_t* __restrict__ qkv, uint16_t* __restrict__ out,
+    int N, int heads, float scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    constexpr int BQ = 64, BK = 32, HD = 64, LD_KV = 72, LD_P = 40;
+    __shared__ __align__(16) uint16_t sK[BK * LD_KV];
+    __shared__ __align__(16) uint16_t sV[BK * LD_KV];
+    __shared__ __align__(16) uint16_t sP[BQ * LD_P];
+
+    const int q_base = (int) blockIdx.x * BQ;
+    if (q_base >= N) return;
+    const int hh = (int) blockIdx.y;
+    const int tid = (int) threadIdx.x;
+    const int wid = tid >> 5, lane = tid & 31;
+    const int D = heads * HD, H3 = 3 * D;
+
+    const int qp    = (lane >> 2) & 3;
+    const int j     = (lane & 3) + ((lane >> 4) & 1) * 4;
+    const int k_row = lane & 3;
+    const int col4  = ((lane >> 4) & 1) * 4;
+    const int c_row = 4 * ((lane >> 4) & 1) + (lane & 1);
+    const int c_col = 2 * ((lane >> 1) & 1);
+
+    const int qr   = wid * 16;
+    const int q_a  = qr + (qp >> 1) * 8 + j;
+    const int rA   = qr + (qp >> 1) * 8 + c_row;
+    const int rB   = rA + 2;
+    const int b_c  = (qp & 1) * 8 + j;
+    const int c_c0 = (qp & 1) * 8 + c_col;
+    const int v_c0 = (qp & 1) * 8 + col4;
+
+    uint2 q_reg[16];
+    {
+        const int gr = q_base + q_a;
+        const uint16_t* qp_ptr = qkv + (size_t) gr * H3 + hh * HD;
+        if (gr < N) {
+#pragma unroll
+            for (int kk = 0; kk < 16; ++kk) q_reg[kk] = *reinterpret_cast<const uint2*>(qp_ptr + kk * 4);
+        } else {
+#pragma unroll
+            for (int kk = 0; kk < 16; ++kk) q_reg[kk] = make_uint2(0u, 0u);
+        }
+    }
+
+    VisM8N8K4Acc o[4];
+#pragma unroll
+    for (int f = 0; f < 4; ++f) o[f].zero();
+
+    float mA = -FLT_MAX, mB = -FLT_MAX;
+    float lA = 0.0f, lB = 0.0f;
+    constexpr float kLog2E = 1.4426950408889634f;
+    const float sc_log2 = scale * kLog2E;
+
+    for (int k0 = 0; k0 < N; k0 += BK) {
+        for (int i = tid; i < BK * (HD / 8); i += 128) {
+            const int r = i >> 3, c8 = (i & 7) << 3;
+            const int gk = k0 + r;
+            *reinterpret_cast<uint4*>(&sK[r * LD_KV + c8]) =
+                (gk < N) ? *reinterpret_cast<const uint4*>(qkv + (size_t) gk * H3 + D + hh * HD + c8)
+                         : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&sV[r * LD_KV + c8]) =
+                (gk < N) ? *reinterpret_cast<const uint4*>(qkv + (size_t) gk * H3 + 2 * D + hh * HD + c8)
+                         : make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncthreads();
+
+        VisM8N8K4Acc sd[2];
+        sd[0].zero();
+        sd[1].zero();
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            const uint2 kb0 = *reinterpret_cast<const uint2*>(&sK[(0 + b_c) * LD_KV + kk * 4]);
+            const uint2 kb1 = *reinterpret_cast<const uint2*>(&sK[(16 + b_c) * LD_KV + kk * 4]);
+            sd[0].mma_rc(q_reg[kk].x, q_reg[kk].y, kb0.x, kb0.y);
+            sd[1].mma_rc(q_reg[kk].x, q_reg[kk].y, kb1.x, kb1.y);
+        }
+
+        float mxA = -FLT_MAX, mxB = -FLT_MAX;
+        const bool full_k = (k0 + BK <= N);
+        if (full_k) {
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                sd[nt].v0 *= sc_log2; sd[nt].v1 *= sc_log2; sd[nt].v4 *= sc_log2; sd[nt].v5 *= sc_log2;
+                sd[nt].v2 *= sc_log2; sd[nt].v3 *= sc_log2; sd[nt].v6 *= sc_log2; sd[nt].v7 *= sc_log2;
+                mxA = fmaxf(mxA, fmaxf(fmaxf(sd[nt].v0, sd[nt].v1), fmaxf(sd[nt].v4, sd[nt].v5)));
+                mxB = fmaxf(mxB, fmaxf(fmaxf(sd[nt].v2, sd[nt].v3), fmaxf(sd[nt].v6, sd[nt].v7)));
+            }
+        } else {
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int c0 = k0 + nt * 16 + c_c0;
+                const bool o0 = (c0 + 0 < N), o1 = (c0 + 1 < N), o4 = (c0 + 4 < N), o5 = (c0 + 5 < N);
+                sd[nt].v0 = o0 ? sd[nt].v0 * sc_log2 : -FLT_MAX;
+                sd[nt].v1 = o1 ? sd[nt].v1 * sc_log2 : -FLT_MAX;
+                sd[nt].v4 = o4 ? sd[nt].v4 * sc_log2 : -FLT_MAX;
+                sd[nt].v5 = o5 ? sd[nt].v5 * sc_log2 : -FLT_MAX;
+                sd[nt].v2 = o0 ? sd[nt].v2 * sc_log2 : -FLT_MAX;
+                sd[nt].v3 = o1 ? sd[nt].v3 * sc_log2 : -FLT_MAX;
+                sd[nt].v6 = o4 ? sd[nt].v6 * sc_log2 : -FLT_MAX;
+                sd[nt].v7 = o5 ? sd[nt].v7 * sc_log2 : -FLT_MAX;
+                mxA = fmaxf(mxA, fmaxf(fmaxf(sd[nt].v0, sd[nt].v1), fmaxf(sd[nt].v4, sd[nt].v5)));
+                mxB = fmaxf(mxB, fmaxf(fmaxf(sd[nt].v2, sd[nt].v3), fmaxf(sd[nt].v6, sd[nt].v7)));
+            }
+        }
+        mxA = fmaxf(mxA, __shfl_xor_sync(0xffffffffu, mxA, 2));
+        mxA = fmaxf(mxA, __shfl_xor_sync(0xffffffffu, mxA, 4));
+        mxB = fmaxf(mxB, __shfl_xor_sync(0xffffffffu, mxB, 2));
+        mxB = fmaxf(mxB, __shfl_xor_sync(0xffffffffu, mxB, 4));
+
+        const float mnA = fmaxf(mA, mxA), mnB = fmaxf(mB, mxB);
+        const float alA = (k0 == 0) ? 0.0f : exp2f(mA - mnA);
+        const float alB = (k0 == 0) ? 0.0f : exp2f(mB - mnB);
+        mA = mnA;
+        mB = mnB;
+
+#pragma unroll
+        for (int f = 0; f < 4; ++f) o[f].rescale(alA, alB);
+
+        float lsA = 0.0f, lsB = 0.0f;
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const int col = nt * 16 + c_c0;
+            float e0, e1, e4, e5, f0, f1, f4, f5;
+            if (full_k) {
+                e0 = exp2f(sd[nt].v0 - mnA); e1 = exp2f(sd[nt].v1 - mnA);
+                e4 = exp2f(sd[nt].v4 - mnA); e5 = exp2f(sd[nt].v5 - mnA);
+                f0 = exp2f(sd[nt].v2 - mnB); f1 = exp2f(sd[nt].v3 - mnB);
+                f4 = exp2f(sd[nt].v6 - mnB); f5 = exp2f(sd[nt].v7 - mnB);
+            } else {
+                const int c0 = k0 + col;
+                e0 = (c0 + 0 < N) ? exp2f(sd[nt].v0 - mnA) : 0.0f;
+                e1 = (c0 + 1 < N) ? exp2f(sd[nt].v1 - mnA) : 0.0f;
+                e4 = (c0 + 4 < N) ? exp2f(sd[nt].v4 - mnA) : 0.0f;
+                e5 = (c0 + 5 < N) ? exp2f(sd[nt].v5 - mnA) : 0.0f;
+                f0 = (c0 + 0 < N) ? exp2f(sd[nt].v2 - mnB) : 0.0f;
+                f1 = (c0 + 1 < N) ? exp2f(sd[nt].v3 - mnB) : 0.0f;
+                f4 = (c0 + 4 < N) ? exp2f(sd[nt].v6 - mnB) : 0.0f;
+                f5 = (c0 + 5 < N) ? exp2f(sd[nt].v7 - mnB) : 0.0f;
+            }
+            lsA += (e0 + e1) + (e4 + e5);
+            lsB += (f0 + f1) + (f4 + f5);
+            *reinterpret_cast<__half2*>(&sP[rA * LD_P + col + 0]) = __floats2half2_rn(e0, e1);
+            *reinterpret_cast<__half2*>(&sP[rA * LD_P + col + 4]) = __floats2half2_rn(e4, e5);
+            *reinterpret_cast<__half2*>(&sP[rB * LD_P + col + 0]) = __floats2half2_rn(f0, f1);
+            *reinterpret_cast<__half2*>(&sP[rB * LD_P + col + 4]) = __floats2half2_rn(f4, f5);
+        }
+        lsA += __shfl_xor_sync(0xffffffffu, lsA, 2);
+        lsA += __shfl_xor_sync(0xffffffffu, lsA, 4);
+        lsB += __shfl_xor_sync(0xffffffffu, lsB, 2);
+        lsB += __shfl_xor_sync(0xffffffffu, lsB, 4);
+        lA = lA * alA + lsA;
+        lB = lB * alB + lsB;
+        __syncwarp();
+
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 4) {
+            const uint2 pa = *reinterpret_cast<const uint2*>(&sP[q_a * LD_P + kk]);
+            const uint16_t* vr = sV + (kk + k_row) * LD_KV + v_c0;
+            const uint2 vb0 = *reinterpret_cast<const uint2*>(vr + 0);
+            const uint2 vb1 = *reinterpret_cast<const uint2*>(vr + 16);
+            const uint2 vb2 = *reinterpret_cast<const uint2*>(vr + 32);
+            const uint2 vb3 = *reinterpret_cast<const uint2*>(vr + 48);
+            o[0].mma_rr(pa.x, pa.y, vb0.x, vb0.y);
+            o[1].mma_rr(pa.x, pa.y, vb1.x, vb1.y);
+            o[2].mma_rr(pa.x, pa.y, vb2.x, vb2.y);
+            o[3].mma_rr(pa.x, pa.y, vb3.x, vb3.y);
+        }
+        __syncthreads();
+    }
+
+    const float invA = 1.0f / fmaxf(lA, 1e-20f);
+    const float invB = 1.0f / fmaxf(lB, 1e-20f);
+    const int grA = q_base + rA, grB = q_base + rB;
+#pragma unroll
+    for (int f = 0; f < 4; ++f) {
+        const int col = f * 16 + c_c0;
+        if (grA < N) {
+            *reinterpret_cast<__half2*>(&out[(size_t) grA * D + hh * HD + col + 0]) =
+                __floats2half2_rn(o[f].v0 * invA, o[f].v1 * invA);
+            *reinterpret_cast<__half2*>(&out[(size_t) grA * D + hh * HD + col + 4]) =
+                __floats2half2_rn(o[f].v4 * invA, o[f].v5 * invA);
+        }
+        if (grB < N) {
+            *reinterpret_cast<__half2*>(&out[(size_t) grB * D + hh * HD + col + 0]) =
+                __floats2half2_rn(o[f].v2 * invB, o[f].v3 * invB);
+            *reinterpret_cast<__half2*>(&out[(size_t) grB * D + hh * HD + col + 4]) =
+                __floats2half2_rn(o[f].v6 * invB, o[f].v7 * invB);
+        }
+    }
+#else
+    (void) qkv; (void) out; (void) N; (void) heads; (void) scale;
+#endif
+}
+#endif
+
+static bool vision_flash_hmma_enabled(int dev, bool use_fp16, int hd) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    if (!use_fp16 || hd != 64 || dev < 0) return false;
+    const char* e = std::getenv("DS4_VISION_FLASH");
+    if (e != nullptr && std::strcmp(e, "0") == 0) return false;
+    int maj = 0, min = 0;
+    return cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+           cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+           maj == 7 && min == 0;
+#else
+    (void) dev; (void) use_fp16; (void) hd;
+    return false;
+#endif
 }
 
 // mid = silu(gate) * up, gate | up the halves of w1's row (BF16 steps, as the reference's)
@@ -640,9 +880,10 @@ bool VisionTower::acquire(std::string& err) {
         err = "vision: work buffer sizes";
         return fail();
     }
+    const bool use_flash = vision_flash_hmma_enabled(at_, use_fp16_, hd);
     const bool ok = dalloc(x_, (size_t) max_n_ * D, err) && dalloc(xn_, (size_t) max_n_ * D, err) && dalloc(qkv_, qkv_n, err) &&
                     dalloc(y_, y_n, err) && dalloc(o_, (size_t) max_n_ * D, err) && dalloc(mid_, (size_t) rb_ * I, err) &&
-                    dalloc(s_, (size_t) qb_ * max_n_, err) && dalloc(p_, (size_t) qb_ * max_n_, err) &&
+                    (use_flash || (dalloc(s_, (size_t) qb_ * max_n_, err) && dalloc(p_, (size_t) qb_ * max_n_, err))) &&
                     dalloc(slot_[0], slot_n_, err) && dalloc(slot_[1], slot_n_, err) && dalloc(ws_, kWs, err);
     if (!ok) return fail();
     if (use_fp32_) {
@@ -1001,40 +1242,53 @@ bool VisionTower::encode(const uint8_t* rgb, int width, int height, std::vector<
                       f32_w_, f32_x_, s, err)) return false;
             strata_ds4_launch(qkv_rope_kernel, nr, kT, 0, s, y_, bqkv_[l], r0, gw, inv_freq_, g.heads, hd, qkv_, fp16);
         }
-        for (int q0 = 0; q0 < N; q0 += qb) {
-            const int nq = std::min(qb, N - q0);
-            const float one = 1.0f, zero = 0.0f;
-            for (int hh = 0; hh < g.heads; ++hh) {
-                if (use_fp32_) {
-                    // Pascal (sm_61): FP32 cublasSgemm attention (no FP16/BF16 Tensor Cores)
-                    strata_ds4_launch(bf16_strided_to_f32_kernel, grid_for_elems((size_t) N * (size_t) hd), kT, 0, s,
-                                      qkv_ + D + hh * hd, H3, f32_w_, hd, N, hd);
-                    strata_ds4_launch(bf16_strided_to_f32_kernel, grid_for_elems((size_t) nq * (size_t) hd), kT, 0, s,
-                                      qkv_ + (size_t) q0 * H3 + hh * hd, H3, f32_x_, hd, nq, hd);
-                    VB(cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, N, nq, hd, &scale, f32_w_, hd, f32_x_, hd, &zero, s_, N));
-                    strata_ds4_launch(softmax_kernel, nq, kSmT, 0, s, s_, N, p_, 0);
-                    strata_ds4_launch(bf16_strided_to_f32_kernel, grid_for_elems((size_t) N * (size_t) hd), kT, 0, s,
-                                      qkv_ + 2 * D + hh * hd, H3, f32_w_, hd, N, hd);
-                    strata_ds4_launch(bf16_strided_to_f32_kernel, grid_for_elems((size_t) nq * (size_t) N), kT, 0, s,
-                                      p_, N, f32_x_, N, nq, N);
-                    VB(cublasSgemm(h, CUBLAS_OP_N, CUBLAS_OP_N, hd, nq, N, &one, f32_w_, hd, f32_x_, N, &zero, y_, hd));
-                    strata_ds4_launch(f32_to_bf16_strided_kernel, grid_for_elems((size_t) nq * (size_t) hd), kT, 0, s,
-                                      y_, hd, o_ + hh * hd, D, nq, hd);
-                } else {
-                    // S^T (keys x queries, column-major) = K Q^T: row-major S [query][key]
-                    VB(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, N, nq, hd, &scale, qkv_ + D + hh * hd, dt16, H3,
-                                    qkv_ + (size_t) q0 * H3 + hh * hd, dt16, H3, &zero, s_, CUDA_R_32F, N,
-                                    CUBLAS_COMPUTE_32F, algo16));
-                    strata_ds4_launch(softmax_kernel, nq, kSmT, 0, s, s_, N, p_, fp16);
-                    // O^T (hd x queries) = V^T P^T: row-major O [query][head's hd] at column hh * hd
-                    VB(cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, hd, nq, N, &one, qkv_ + 2 * D + hh * hd, dt16, H3,
-                                    p_, dt16, N, &zero, o_ + hh * hd, dt16, D, CUBLAS_COMPUTE_32F,
-                                    algo16));
-                }
+        if (s_ == nullptr) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+            strata_ds4_launch(vis_flash_hmma_d64_kernel, dim3(cdiv(N, 64), g.heads), 128, 0, s,
+                              qkv_, o_, N, g.heads, scale);
+            for (int q0 = 0; q0 < N; q0 += rb_) {
+                const int nq = std::min(rb_, N - q0);
+                if (!gemm(h, wo, D, o_ + (size_t) q0 * D, D, y_, CUDA_R_32F, D, nq, D, D, 1.0f, use_fp16_, use_fp32_,
+                          f32_w_, f32_x_, s, err)) return false;
+                strata_ds4_launch(add_rows_kernel, nq, kT, 0, s, x_ + (size_t) q0 * D, y_, D, bo_[l], D);
             }
-            if (!gemm(h, wo, D, o_, D, y_, CUDA_R_32F, D, nq, D, D, 1.0f, use_fp16_, use_fp32_,
-                      f32_w_, f32_x_, s, err)) return false;
-            strata_ds4_launch(add_rows_kernel, nq, kT, 0, s, x_ + (size_t) q0 * D, y_, D, bo_[l], D);
+#endif
+        } else {
+            for (int q0 = 0; q0 < N; q0 += qb) {
+                const int nq = std::min(qb, N - q0);
+                const float one = 1.0f, zero = 0.0f;
+                for (int hh = 0; hh < g.heads; ++hh) {
+                    if (use_fp32_) {
+                        // Pascal (sm_61): FP32 cublasSgemm attention (no FP16/BF16 Tensor Cores)
+                        strata_ds4_launch(bf16_strided_to_f32_kernel, grid_for_elems((size_t) N * (size_t) hd), kT, 0, s,
+                                          qkv_ + D + hh * hd, H3, f32_w_, hd, N, hd);
+                        strata_ds4_launch(bf16_strided_to_f32_kernel, grid_for_elems((size_t) nq * (size_t) hd), kT, 0, s,
+                                          qkv_ + (size_t) q0 * H3 + hh * hd, H3, f32_x_, hd, nq, hd);
+                        VB(cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, N, nq, hd, &scale, f32_w_, hd, f32_x_, hd, &zero, s_, N));
+                        strata_ds4_launch(softmax_kernel, nq, kSmT, 0, s, s_, N, p_, 0);
+                        strata_ds4_launch(bf16_strided_to_f32_kernel, grid_for_elems((size_t) N * (size_t) hd), kT, 0, s,
+                                          qkv_ + 2 * D + hh * hd, H3, f32_w_, hd, N, hd);
+                        strata_ds4_launch(bf16_strided_to_f32_kernel, grid_for_elems((size_t) nq * (size_t) N), kT, 0, s,
+                                          p_, N, f32_x_, N, nq, N);
+                        VB(cublasSgemm(h, CUBLAS_OP_N, CUBLAS_OP_N, hd, nq, N, &one, f32_w_, hd, f32_x_, N, &zero, y_, hd));
+                        strata_ds4_launch(f32_to_bf16_strided_kernel, grid_for_elems((size_t) nq * (size_t) hd), kT, 0, s,
+                                          y_, hd, o_ + hh * hd, D, nq, hd);
+                    } else {
+                        // S^T (keys x queries, column-major) = K Q^T: row-major S [query][key]
+                        VB(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, N, nq, hd, &scale, qkv_ + D + hh * hd, dt16, H3,
+                                        qkv_ + (size_t) q0 * H3 + hh * hd, dt16, H3, &zero, s_, CUDA_R_32F, N,
+                                        CUBLAS_COMPUTE_32F, algo16));
+                        strata_ds4_launch(softmax_kernel, nq, kSmT, 0, s, s_, N, p_, fp16);
+                        // O^T (hd x queries) = V^T P^T: row-major O [query][head's hd] at column hh * hd
+                        VB(cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, hd, nq, N, &one, qkv_ + 2 * D + hh * hd, dt16, H3,
+                                        p_, dt16, N, &zero, o_ + hh * hd, dt16, D, CUBLAS_COMPUTE_32F,
+                                        algo16));
+                    }
+                }
+                if (!gemm(h, wo, D, o_, D, y_, CUDA_R_32F, D, nq, D, D, 1.0f, use_fp16_, use_fp32_,
+                          f32_w_, f32_x_, s, err)) return false;
+                strata_ds4_launch(add_rows_kernel, nq, kT, 0, s, x_ + (size_t) q0 * D, y_, D, bo_[l], D);
+            }
         }
         strata_ds4_launch(rmsnorm_kernel, N, kT, 0, s, x_, n2_[l], D, g.eps, xn_, fp16);
         for (int r0 = 0; r0 < N; r0 += rb_) {
