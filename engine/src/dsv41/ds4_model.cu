@@ -6483,8 +6483,12 @@ struct Model::Impl {
         // runtime sparse_attn() never calls cudaMalloc while DS4_AR_P2P=1 or CUDA Graphs are active.
         for (size_t di = 0; di < devs.size(); ++di) {
             Dev& d = devs[di];
-            if (d.max_ahn <= 0) continue;
             cudaSetDevice(d.id);
+            if (chunk > 0) {
+                size_t ms_b = 0;
+                if (init_moe_sort(d.st, &ms_b) && ms_b > 0) d.scratch += ms_b;
+            }
+            if (d.max_ahn <= 0) continue;
             size_t split_b = 0;
             if (init_attn_split(d.st, d.max_ahn, &split_b) && split_b > 0) d.scratch += split_b;
             if (d.scores_rows > 0) {
@@ -24428,6 +24432,7 @@ struct Model::Impl {
         }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
         const bool side_mhc_elig = strata::ds4::s16::side_mhc_setting() && wp.async && T >= 1 && T <= kWin &&
+                                   !(nm == 2 && tp_hc0_grp(l.grp)) &&
                                    d.sh_st != nullptr && d.ev_sh_go != nullptr && d.ev_sh_done != nullptr &&
                                    dump_s == nullptr && !prof_on && !prof_window && !ds4_dbg("DS4_TLOG2") && !fork_shared_setting();
         const bool stg_gr_elig = strata::ds4::s16::stage_graph_setting() && !ffn_graph_failed.load(std::memory_order_relaxed) &&
@@ -24498,7 +24503,11 @@ struct Model::Impl {
                     bool fc_pre = false;
                     bool mhc_forked = false;
                     if (cok) {
-                        if (side_mhc_elig) {
+                        const bool hc0_sg = (nm == 2) && tp_hc0_grp(l.grp);
+                        if (hc0_sg && mi == 1) {
+                            hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
+                            s16_hc_bcast(d, mi, T, true, s);
+                        } else if (side_mhc_elig) {
                             if (cudaEventRecord(d.ev_sh_go, s) == cudaSuccess &&
                                 cudaStreamWaitEvent(d.sh_st, d.ev_sh_go, 0) == cudaSuccess) {
                                 if (l.hcf_fn_bf16 != nullptr) {
@@ -24516,36 +24525,43 @@ struct Model::Impl {
                             }
                             if (!mhc_forked) cok = false;
                             else hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
-                        } else if (hc_msn_on && H == 4) {
-                            HcMsn hm{};
-                            hm.fn = l.hcf_fn_bf16 == nullptr ? l.hcf_fn : nullptr;
-                            hm.fn16 = l.hcf_fn_bf16;
-                            hm.fn_is_fp16 = l.hcf_fn_is_fp16 ? 1 : 0;
-                            hm.n_mix = (2 + H) * H;
-                            hm.mix_eps = g.eps;
-                            hm.cnt = d.hccnt;
-                            hm.f = {d.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb,
-                                    d.pre, d.h, d.a_pre, l.ffn_norm, D, g.eps, d.x};
-                            hc_msn(hm, s, T);
-                            fc_pre = true;
                         } else {
-                            if (l.hcf_fn_bf16 != nullptr) {
-                                if (l.hcf_fn_is_fp16)
-                                    hc_mix_split_fp16(d.h, l.hcf_fn_bf16, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt,
-                                                      l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, s);
-                                else
-                                    hc_mix_split_bf16(d.h, l.hcf_fn_bf16, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt,
-                                                      l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, s);
+                            if (hc_msn_on && H == 4) {
+                                HcMsn hm{};
+                                hm.fn = l.hcf_fn_bf16 == nullptr ? l.hcf_fn : nullptr;
+                                hm.fn16 = l.hcf_fn_bf16;
+                                hm.fn_is_fp16 = l.hcf_fn_is_fp16 ? 1 : 0;
+                                hm.n_mix = (2 + H) * H;
+                                hm.mix_eps = g.eps;
+                                hm.cnt = d.hccnt;
+                                hm.f = {d.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb,
+                                        d.pre, d.h, d.a_pre, l.ffn_norm, D, g.eps, d.x};
+                                hc_msn(hm, s, T);
+                                fc_pre = true;
                             } else {
-                                hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt,
-                                             l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, s);
+                                if (l.hcf_fn_bf16 != nullptr) {
+                                    if (l.hcf_fn_is_fp16)
+                                        hc_mix_split_fp16(d.h, l.hcf_fn_bf16, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt,
+                                                          l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, s);
+                                    else
+                                        hc_mix_split_bf16(d.h, l.hcf_fn_bf16, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt,
+                                                          l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, s);
+                                } else {
+                                    hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt,
+                                                 l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, s);
+                                }
+                                hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
                             }
-                            hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
+                            if (hc0_sg) s16_hc_bcast(d, mi, T, true, s);
                         }
-                        run_gate(l, d.x, D, T, d.glog, s);
-                        route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx,
-                                      d.rw, d.plan_ptr, nullptr, 0u, s, l.gate_bias_vl, 0ull, 0, 0);
-                        strata::ds4::s16::maybe_prune_decode(d.rw, d.plan_ptr, l.k_exp, T, 0ull, s);
+                        const bool gate0_sg = (nm == 2) && tp_gate0_grp(l.grp);
+                        if (!gate0_sg || mi == 0) {
+                            run_gate(l, d.x, D, T, d.glog, s);
+                            route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx,
+                                          d.rw, d.plan_ptr, nullptr, 0u, s, l.gate_bias_vl, 0ull, 0, 0);
+                            strata::ds4::s16::maybe_prune_decode(d.rw, d.plan_ptr, l.k_exp, T, 0ull, s, d.ridx);
+                        }
+                        if (gate0_sg) s16_gate_bcast(d, l, mi, T, s);
                         const int SFF = l.s1.n;
                         if (!gg::mv_swiglu(l.s1, l.s3, d.x, T, (size_t) D, g.lim, d.sh, (size_t) SFF, s)) {
                             x3::MvJob j2[2] = {job(l.s1, d.x, d.sg, T, D, SFF), job(l.s3, d.x, d.su, T, D, SFF)};
@@ -24812,7 +24828,7 @@ struct Model::Impl {
                         run_gate(l, d.x, D, T, d.glog, s);
                         route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx,
                                       d.rw, d.plan_ptr, nullptr, 0u, s, l.gate_bias_vl, 0ull, 0, 0);
-                        if (!l.mtp) strata::ds4::s16::maybe_prune_decode(d.rw, d.plan_ptr, l.k_exp, T, 0ull, s);
+                        if (!l.mtp) strata::ds4::s16::maybe_prune_decode(d.rw, d.plan_ptr, l.k_exp, T, 0ull, s, d.ridx);
                     }
                     if (gate0_fg) s16_gate_bcast(d, l, mi, T, s);
                     if (cok && !fork_sh_elig) cok = emit_shared_expert(s);
@@ -25060,7 +25076,7 @@ struct Model::Impl {
                               d.plan_ptr, use_host ? reqs + slot : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0ull : wp.vl, na[0],
                               na[1]);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-                if (!l.mtp) strata::ds4::s16::maybe_prune_decode(d.rw, d.plan_ptr, l.k_exp, T, wp.vl, s);
+                if (!l.mtp) strata::ds4::s16::maybe_prune_decode(d.rw, d.plan_ptr, l.k_exp, T, wp.vl, s, d.ridx);
 #endif
             }
             if (gate0_fn) s16_gate_bcast(d, l, mi, T, s);

@@ -52,6 +52,7 @@ struct MoePruneCfg {
 // Zero local arrays -> guaranteed 0 bytes stack frame, 0 bytes spill stores/loads on sm_70.
 __global__ void __launch_bounds__(32)
 moe_refmass_prune_decode_kernel(float* __restrict__ rw, unsigned long long* __restrict__ plan_ptr,
+                                int* __restrict__ ridx,
                                 int k_exp, int T, float topp, int k_min, int vl_k, uint64_t vl_mask) {
     const int t = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
     if (t >= T) return;
@@ -60,6 +61,7 @@ moe_refmass_prune_decode_kernel(float* __restrict__ rw, unsigned long long* __re
     if (ke <= 1) return;
     float* w = rw + (size_t) t * kPicks;
     unsigned long long* p = plan_ptr != nullptr ? (plan_ptr + (size_t) t * kPicks) : nullptr;
+    int* id = ridx != nullptr ? (ridx + (size_t) t * kPicks) : nullptr;
     const bool is_vl = (vl_k > 0) && (t < 64) && (((vl_mask >> t) & 1ull) != 0ull);
     const int eff_max_k = is_vl ? (vl_k < ke ? vl_k : ke) : ke;
     const int eff_min_k = k_min < eff_max_k ? k_min : eff_max_k;
@@ -92,6 +94,7 @@ moe_refmass_prune_decode_kernel(float* __restrict__ rw, unsigned long long* __re
         } else {
             w[best_j] = 0.0f;
             if (p != nullptr) p[best_j] = 0ull;
+            if (id != nullptr) id[best_j] = -1;
         }
     }
 }
@@ -156,13 +159,13 @@ moe_refmass_prune_prefill_kernel(int* __restrict__ ridx, float* __restrict__ rw,
 }
 
 inline void maybe_prune_decode(float* rw, unsigned long long* plan_ptr, int k_exp, int T,
-                               uint64_t vl_mask, cudaStream_t s) {
+                               uint64_t vl_mask, cudaStream_t s, int* ridx = nullptr) {
     const MoePruneCfg& c = MoePruneCfg::get();
     if (!c.active() || T <= 0 || k_exp <= 1) return;
     if (c.topp <= 0.0f && (c.vl_k <= 0 || vl_mask == 0ull)) return;
     const unsigned blocks = (unsigned) ((T + 31) / 32);
     moe_refmass_prune_decode_kernel<<<blocks, 32, 0, s>>>(
-        rw, plan_ptr, k_exp, T, c.topp, c.k_min, c.vl_k, vl_mask);
+        rw, plan_ptr, ridx, k_exp, T, c.topp, c.k_min, c.vl_k, vl_mask);
 }
 
 inline void maybe_prune_prefill(int* ridx, float* rw, int k_exp, int T, cudaStream_t s) {
