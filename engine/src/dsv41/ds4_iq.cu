@@ -4674,26 +4674,7 @@ iq_bsoa_skinny_m8_win_kernel(const Args a) {
 }
 
 
-template <int TY, bool GU>
-static void cfg_bsoa_one() {
-    auto carve = [](auto k) {
-        (void) cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-    };
-    carve(iq_bsoa_regdirect_kernel<TY, GU, 16, 4>);
-    carve(iq_bsoa_regdirect_kernel<TY, GU, 32, 2>);
-    carve(iq_bsoa_regdirect_kernel<TY, GU, 64, 2>);
-    carve(iq_bsoa_skinny_m8_set_kernel<TY, GU>);
-    carve(iq_bsoa_skinny_m8_win_kernel<TY, GU, false>);
-    carve(iq_bsoa_skinny_m8_win_kernel<TY, GU, true>);
-}
 
-static void cfg_bsoa_all() {
-    cfg_bsoa_one<kIQ1_S, true>();
-    cfg_bsoa_one<kIQ1_S, false>();
-    cfg_bsoa_one<kIQ2_XXS, true>();
-    cfg_bsoa_one<kIQ2_XXS, false>();
-    (void) cudaGetLastError();
-}
 
 template <int TY, bool GU>
 static bool dispatch_bsoa_set(const SetArgs& a, cudaStream_t s, int dev, const int* h_bounds) {
@@ -4761,26 +4742,25 @@ static bool try_launch_bsoa_set(const SetArgs& a, cudaStream_t s, const int* h_b
 
 
 // Thin-decode Block-Major [nb][N] SoA Split-K __dp4a GEMV for IQ1_S & IQ2_XXS
-// MAX_M==1: kTiles=1, L1-hot __ldg grid (46-64 regs, 1.4 KiB SMEM -> lowest B1 latency).
-// MAX_M==2: kTiles=GU?2:4, SMEM tab preload (2x/4x sxq reuse -> beats AoS on B4_28g).
-// 100% coalesced LDG.E.EF.128 weights, ZERO __syncthreads() in K-loop, 0 spills, 1e-7 parity with AoS!
+// Unified kTiles=GU?1:2 with SMEM grid preload (8 KiB IQ1_S / split 2x1 KiB IQ2_XXS, zero 64b bank conflicts)
+// under V100 96 KiB MaxShared carveout: 6 CTAs/SM (MAX_M=1) / 4 CTAs/SM (MAX_M=2), 0 spills, 1e-7 parity with AoS!
 template <int TY, bool GU, int MAX_M>
-__global__ void __launch_bounds__((GU ? 128 : 160), MAX_M == 1 ? 6 : 3)
+__global__ void __launch_bounds__((GU ? 128 : 160), MAX_M == 1 ? 6 : 4)
 iq_bsoa_dp4a_win_kernel(const Args a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800
     constexpr int kW = GU ? 4 : 5;
     constexpr int kT = kW * 32;
-    constexpr int kTiles = (MAX_M == 1) ? 1 : (GU ? 2 : 4);
-    constexpr bool kSmemTab = (MAX_M > 1);
-    constexpr size_t TAB_BYTES = kSmemTab ? ((TY == kIQ1_S) ? 8192u : 2048u) : 0u;
+    constexpr int kTiles = GU ? 1 : 2;
+    constexpr size_t TAB_BYTES = (TY == kIQ1_S) ? 8192u : 2048u;
     constexpr size_t SXQ_BYTES = (size_t) kW * MAX_M * 64u * sizeof(int);
     constexpr size_t SXD_BYTES = (size_t) kW * MAX_M * 8u  * sizeof(float);
     constexpr size_t RED_BYTES = (size_t) kW * (GU ? 2u : 1u) * kTiles * MAX_M * 32u * sizeof(float);
     constexpr size_t TAIL_BYTES = (SXQ_BYTES + SXD_BYTES) > RED_BYTES ? (SXQ_BYTES + SXD_BYTES) : RED_BYTES;
 
     __shared__ __align__(16) unsigned char sm_raw[TAB_BYTES + TAIL_BYTES];
-    uint32_t* sm_tab1  = (kSmemTab && TY == kIQ1_S)   ? reinterpret_cast<uint32_t*>(sm_raw) : nullptr;
-    uint2*    sm_tab2  = (kSmemTab && TY == kIQ2_XXS) ? reinterpret_cast<uint2*>(sm_raw)    : nullptr;
+    uint32_t* sm_tab1    = (TY == kIQ1_S)   ? reinterpret_cast<uint32_t*>(sm_raw)         : nullptr;
+    uint32_t* sm_tab2_lo = (TY == kIQ2_XXS) ? reinterpret_cast<uint32_t*>(sm_raw)         : nullptr;
+    uint32_t* sm_tab2_hi = (TY == kIQ2_XXS) ? reinterpret_cast<uint32_t*>(sm_raw + 1024u) : nullptr;
     int*      sxq_base = reinterpret_cast<int*>(sm_raw + TAB_BYTES);
     float*    sxd_base = reinterpret_cast<float*>(sm_raw + TAB_BYTES + SXQ_BYTES);
     float*    red_base = reinterpret_cast<float*>(sm_raw + TAB_BYTES);
@@ -4795,13 +4775,15 @@ iq_bsoa_dp4a_win_kernel(const Args a) {
 
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31;
-    if constexpr (kSmemTab) {
-        if constexpr (TY == kIQ1_S) {
-            const uint4* src = reinterpret_cast<const uint4*>(iq1s_grid_gpu);
-            for (int i = tid; i < 512; i += kT) reinterpret_cast<uint4*>(sm_tab1)[i] = src[i];
-        } else {
-            const uint4* src = reinterpret_cast<const uint4*>(iq2xxs_grid);
-            for (int i = tid; i < 128; i += kT) reinterpret_cast<uint4*>(sm_tab2)[i] = src[i];
+    if constexpr (TY == kIQ1_S) {
+        const uint4* src = reinterpret_cast<const uint4*>(iq1s_grid_gpu);
+        for (int i = tid; i < 512; i += kT) reinterpret_cast<uint4*>(sm_tab1)[i] = src[i];
+    } else {
+        const uint2* src = reinterpret_cast<const uint2*>(iq2xxs_grid);
+        for (int i = tid; i < 256; i += kT) {
+            const uint2 v = src[i];
+            sm_tab2_lo[i] = v.x;
+            sm_tab2_hi[i] = v.y;
         }
     }
 
@@ -4831,10 +4813,12 @@ iq_bsoa_dp4a_win_kernel(const Args a) {
 #pragma unroll 1
             for (int ch = 0; ch < 2; ++ch) {
                 const uint4 qs4 = bsoa_ld_cs_v4(soa_qs + ((size_t) (ibs * 2 + ch) * (size_t) N_out + (size_t) n_clamped) * 16u);
+                const uint32_t qh_a = (ch == 0) ? qh4.x : qh4.z;
+                const uint32_t qh_b = (ch == 0) ? qh4.y : qh4.w;
 #pragma unroll
                 for (int sub = 0; sub < 4; ++sub) {
                     const uint32_t q4 = bsoa_u4_word(qs4, sub);
-                    const uint32_t qh_w = bsoa_u4_word(qh4, ch * 2 + (sub >> 1));
+                    const uint32_t qh_w = (sub < 2) ? qh_a : qh_b;
                     const uint32_t qh = (qh_w >> ((sub & 1) * 16)) & 0xFFFFu;
                     const bool neg = (qh & 0x8000u) != 0u;
                     const float sc_f = (float) (2 * ((int) ((qh >> 12) & 7u)) + 1);
@@ -4845,14 +4829,13 @@ iq_bsoa_dp4a_win_kernel(const Args a) {
 #pragma unroll
                     for (int il = 0; il < 4; ++il) {
                         const uint32_t gi = ((q4 >> (8 * il)) & 0xFFu) | (((qh >> (3 * il)) & 7u) << 8);
-                        const uint32_t g = kSmemTab ? sm_tab1[gi]
-                                                    : __ldg(reinterpret_cast<const uint32_t*>(iq1s_grid_gpu) + gi);
+                        const uint32_t g = sm_tab1[gi];
                         const int w_lo = (int) iq1_codes(g & 0x0F0F0F0Fu, neg);
                         const int w_hi = (int) iq1_codes((g >> 4) & 0x0F0F0F0Fu, neg);
                         const int xoff = sb_idx * 8 + il * 2;
 #pragma unroll
                         for (int m = 0; m < MAX_M; ++m) {
-                            if (m < nr) {
+                            if (MAX_M == 1 || m < nr) {
                                 const int2 xv = *reinterpret_cast<const int2*>(sxq_w + m * 64 + xoff);
                                 isum[m] = __dp4a(w_lo, xv.x, isum[m]);
                                 isum[m] = __dp4a(w_hi, xv.y, isum[m]);
@@ -4861,13 +4844,13 @@ iq_bsoa_dp4a_win_kernel(const Args a) {
                     }
 #pragma unroll
                     for (int m = 0; m < MAX_M; ++m) {
-                        if (m < nr) sb_acc[m] = fmaf(sxd_w[m * 8 + sb_idx] * sc_f, (float) isum[m], sb_acc[m]);
+                        if (MAX_M == 1 || m < nr) sb_acc[m] = fmaf(sxd_w[m * 8 + sb_idx] * sc_f, (float) isum[m], sb_acc[m]);
                     }
                 }
             }
 #pragma unroll
             for (int m = 0; m < MAX_M; ++m) {
-                if (m < nr) acc[m] = fmaf(d_f, sb_acc[m], acc[m]);
+                if (MAX_M == 1 || m < nr) acc[m] = fmaf(d_f, sb_acc[m], acc[m]);
             }
         } else {
             const uint8_t* soa_qs = wbase;
@@ -4892,15 +4875,13 @@ iq_bsoa_dp4a_win_kernel(const Args a) {
 #pragma unroll
                     for (int il = 0; il < 4; ++il) {
                         const uint32_t gidx = (q4 >> (8 * il)) & 0xFFu;
-                        const uint2 g = kSmemTab ? sm_tab2[gidx]
-                                                 : __ldg(reinterpret_cast<const uint2*>(iq2xxs_grid) + gidx);
                         const uint32_t sg = ksigns8(aux32 >> (7 * il));
-                        const int w_lo = sgn4(g.x, sg);
-                        const int w_hi = sgn4(g.y, sg >> 4);
+                        const int w_lo = sgn4(sm_tab2_lo[gidx], sg);
+                        const int w_hi = sgn4(sm_tab2_hi[gidx], sg >> 4);
                         const int xoff = sb_idx * 8 + il * 2;
 #pragma unroll
                         for (int m = 0; m < MAX_M; ++m) {
-                            if (m < nr) {
+                            if (MAX_M == 1 || m < nr) {
                                 const int2 xv = *reinterpret_cast<const int2*>(sxq_w + m * 64 + xoff);
                                 isum[m] = __dp4a(w_lo, xv.x, isum[m]);
                                 isum[m] = __dp4a(w_hi, xv.y, isum[m]);
@@ -4909,13 +4890,13 @@ iq_bsoa_dp4a_win_kernel(const Args a) {
                     }
 #pragma unroll
                     for (int m = 0; m < MAX_M; ++m) {
-                        if (m < nr) sb_acc[m] = fmaf(sxd_w[m * 8 + sb_idx] * sc_f, (float) isum[m], sb_acc[m]);
+                        if (MAX_M == 1 || m < nr) sb_acc[m] = fmaf(sxd_w[m * 8 + sb_idx] * sc_f, (float) isum[m], sb_acc[m]);
                     }
                 }
             }
 #pragma unroll
             for (int m = 0; m < MAX_M; ++m) {
-                if (m < nr) acc[m] = fmaf(d_f, sb_acc[m], acc[m]);
+                if (MAX_M == 1 || m < nr) acc[m] = fmaf(d_f, sb_acc[m], acc[m]);
             }
         }
     };
@@ -5011,6 +4992,29 @@ iq_bsoa_dp4a_win_kernel(const Args a) {
 #endif
 }
 
+template <int TY, bool GU>
+static void cfg_bsoa_one() {
+    auto carve = [](auto k) {
+        (void) cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    };
+    carve(iq_bsoa_regdirect_kernel<TY, GU, 16, 4>);
+    carve(iq_bsoa_regdirect_kernel<TY, GU, 32, 2>);
+    carve(iq_bsoa_regdirect_kernel<TY, GU, 64, 2>);
+    carve(iq_bsoa_skinny_m8_set_kernel<TY, GU>);
+    carve(iq_bsoa_skinny_m8_win_kernel<TY, GU, false>);
+    carve(iq_bsoa_skinny_m8_win_kernel<TY, GU, true>);
+    carve(iq_bsoa_dp4a_win_kernel<TY, GU, 1>);
+    carve(iq_bsoa_dp4a_win_kernel<TY, GU, 2>);
+}
+
+static void cfg_bsoa_all() {
+    cfg_bsoa_one<kIQ1_S, true>();
+    cfg_bsoa_one<kIQ1_S, false>();
+    cfg_bsoa_one<kIQ2_XXS, true>();
+    cfg_bsoa_one<kIQ2_XXS, false>();
+    (void) cudaGetLastError();
+}
+
 template <bool GU>
 bool try_launch_bsoa_decode(const Args& a, int groups, int ne_max, cudaStream_t s) {
     const bool is_bsoa = GU ? ((a.bsoa & 3) == 3) : ((a.bsoa & 4) != 0);
@@ -5024,13 +5028,12 @@ bool try_launch_bsoa_decode(const Args& a, int groups, int ne_max, cudaStream_t 
     if (cudaGetDevice(&dev) != cudaSuccess || !dev_ready(dev, s)) return false;
     if (ne_max <= 8) {
         const int nt = GU ? 128 : 160;
+        const int tile_n = GU ? 32 : 64;
+        const dim3 grid((unsigned) ((N + tile_n - 1) / tile_n), (unsigned) groups);
         if (ne_max <= 1) {
-            const dim3 grid((unsigned) ((N + 31) / 32), (unsigned) groups);
             if (ty == kIQ1_S) strata_ds4_launch(iq_bsoa_dp4a_win_kernel<kIQ1_S, GU, 1>, grid, nt, 0, s, a);
             else              strata_ds4_launch(iq_bsoa_dp4a_win_kernel<kIQ2_XXS, GU, 1>, grid, nt, 0, s, a);
         } else {
-            const int tile_n = GU ? 64 : 128;
-            const dim3 grid((unsigned) ((N + tile_n - 1) / tile_n), (unsigned) groups);
             if (ty == kIQ1_S) strata_ds4_launch(iq_bsoa_dp4a_win_kernel<kIQ1_S, GU, 2>, grid, nt, 0, s, a);
             else              strata_ds4_launch(iq_bsoa_dp4a_win_kernel<kIQ2_XXS, GU, 2>, grid, nt, 0, s, a);
         }

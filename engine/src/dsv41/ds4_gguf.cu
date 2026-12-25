@@ -3421,7 +3421,6 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
                                                     a.n_ff, sc->hq, sc->hd, sc->part, a.k))
 #endif
                 launch_groups<DownK>(m, a.n_embd, a.k, 1, s);
-        }
     }
     CombArgs c{};
     c.plan_ptr = a.plan_ptr;
