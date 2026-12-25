@@ -256,6 +256,7 @@ void cand_blocks_and_topk(const float* score, long long stride, int T, const Row
 struct AttnScratch {
     uint16_t* rows = nullptr;   // [max_t * cap][512] BF16
     int max_t = 0, cap = 0;     // queries, rows a query (at least the sel_stride)
+    unsigned* split_done = nullptr;   // [mla_s20::kV8DoneCap] zero-init atomic counters for deadlock-free v8 L2 merge
 };
 constexpr int kAttnScratchT = 7;   // (the staged kernel wins from 8 queries: V100, Sun)
 struct AttnRows {

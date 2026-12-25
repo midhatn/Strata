@@ -18,6 +18,7 @@
 #include "ds4_vram_s17.cuh"
 #include "ds4_vram_s19.cuh"
 #include "ds4_idx_split_s17.cuh"
+#include "ds4_mla_s20.cuh"
 #include "ds4_d2h_guard.cuh"
 #include "ds4_mtp_graph_policy.hpp"
 #include "ds4_markov_q8_share.cuh"
@@ -814,6 +815,10 @@ struct Dev {
     // driver's staging, ~1.7 ms a copy): h | pre | topk | cand
     uint8_t* bounce = nullptr;
     cudaEvent_t ev_out = nullptr;
+    cudaStream_t kv_dma_st = nullptr;       // Wave S20: dedicated non-blocking Copy-Engine stream for L2 KV park/load
+    cudaEvent_t kv_dma_ev = nullptr;        // compute <-> kv_dma_st ordering event
+    cudaEvent_t kv_dma_peer_ev = nullptr;   // peer H2D -> NVLink P2P ordering event (isolated from ev_out)
+    unsigned* v8_split_done = nullptr;      // Wave S20: [kV8DoneCap] zeroed atomic counters for deadlock-free v8 L2 merge
     float* tap = nullptr;   // a window's stream means before a DSpark target layer
     // threads / tensor parallelism: its group and its index in it, the group's all-reduces it took part in, xfer_put's
     // block counter, the hand-off to the next group (host-mapped: h | pre | topk | cand, then its flag), the window
@@ -3501,6 +3506,9 @@ struct Model::Impl {
                 d.vmm_arena.used = 0;
             }
 #endif
+            if (d.kv_dma_peer_ev) cudaEventDestroy(d.kv_dma_peer_ev);
+            if (d.kv_dma_ev) cudaEventDestroy(d.kv_dma_ev);
+            if (d.kv_dma_st) cudaStreamDestroy(d.kv_dma_st);
             if (d.st) cudaStreamDestroy(d.st);
             if (d.ev) cudaEventDestroy(d.ev);
         }
@@ -4189,9 +4197,35 @@ struct Model::Impl {
         return false;
 #endif
     }
+    static uint64_t tp_idx_split_mask() {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        return strata::ds4::mla_s20::tp_idx_split_mask_setting();
+#else
+        return 0ull;
+#endif
+    }
+    bool tp_idx_want_split_grp(int grp) const {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if (!o.threads || grp < 0 || (size_t) grp >= groups.size()) return false;
+        const Group& G = groups[(size_t) grp];
+        if (G.mem.size() != 2 || !G.p2p_ok) return false;
+        bool eff_idx0 = false, eff_split = false;
+        strata::ds4::mla_s20::tp_idx_effective_policy(tp_idx0_on(), tp_idx_split_on(), tp_idx_split_mask(), grp,
+                                                      eff_idx0, eff_split);
+        return eff_split;
+#else
+        (void) grp;
+        return false;
+#endif
+    }
     bool tp_idx0_grp(int grp) const {
-        return tp_idx0_on() && o.threads && grp >= 0 && (size_t) grp < groups.size() &&
-               groups[(size_t) grp].mem.size() == 2 && groups[(size_t) grp].p2p_ok;
+        if (!o.threads || grp < 0 || (size_t) grp >= groups.size()) return false;
+        const Group& G = groups[(size_t) grp];
+        if (G.mem.size() != 2 || !G.p2p_ok) return false;
+        bool eff_idx0 = false, eff_split = false;
+        strata::ds4::mla_s20::tp_idx_effective_policy(tp_idx0_on(), tp_idx_split_on(), tp_idx_split_mask(), grp,
+                                                      eff_idx0, eff_split);
+        return eff_idx0;
     }
     bool kv_vmm_slave(size_t di) const {
         return di < kv_vmm_owner.size() && kv_vmm_owner[di] >= 0 && kv_vmm_owner[di] != (int) di;
@@ -4263,10 +4297,9 @@ struct Model::Impl {
     }
     bool tp_idx_split_grp(int grp) const {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-        if (!tp_idx_split_on() || tp_idx0_on() || !o.threads || grp < 0 || (size_t) grp >= groups.size()) return false;
+        if (!tp_idx_want_split_grp(grp)) return false;
         const Group& G = groups[(size_t) grp];
-        return G.mem.size() == 2 && G.p2p_ok &&
-               devs[(size_t) G.mem[0]].idx_split.buf != nullptr &&
+        return devs[(size_t) G.mem[0]].idx_split.buf != nullptr &&
                devs[(size_t) G.mem[1]].idx_split.buf != nullptr;
 #else
         (void) grp;
@@ -5318,6 +5351,9 @@ struct Model::Impl {
             d.id = ids[i];
             CK(strata::ds4::host_s16::init_device_spin_flags(d.id));
             CK(cudaStreamCreateWithFlags(&d.st, cudaStreamNonBlocking));
+            CK(cudaStreamCreateWithFlags(&d.kv_dma_st, cudaStreamNonBlocking));
+            CK(cudaEventCreateWithFlags(&d.kv_dma_ev, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&d.kv_dma_peer_ev, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&d.ev2, cudaEventDisableTiming));
             if (!x3::prepare(d.st) || (pk.gguf && !gg::prepare(d.st))) {
@@ -6252,7 +6288,8 @@ struct Model::Impl {
                             CK(cudaMemset(d0.s16_flags, 0, (size_t) strata::ds4::vram_s16::kNumFlags * sizeof(unsigned)));
                             cudaSetDevice(d1.id);
                             CK(cudaMemset(d1.s16_flags, 0, (size_t) strata::ds4::vram_s16::kNumFlags * sizeof(unsigned)));
-                            if (tp_idx_split_on() && !tp_idx0_on() && G.mem.size() == 2) {
+                            const int gi_idx = (int) (&G - groups.data());
+                            if (tp_idx_want_split_grp(gi_idx)) {
                                 if (!dalloc(d0, d0.idx_split.buf, strata::ds4::idx_s17::kBufU32, err) ||
                                     !dalloc(d0, d0.idx_split.flags, 2, err) ||
                                     !dalloc(d1, d1.idx_split.buf, strata::ds4::idx_s17::kBufU32, err) ||
@@ -6264,10 +6301,11 @@ struct Model::Impl {
                                 CK(cudaMemset(d1.idx_split.flags, 0, 2 * sizeof(unsigned)));
                             }
                         }
-                        if (tp_idx_split_on() && !tp_idx0_on() && G.mem.size() == 2)
-                            std::fprintf(stderr, "ds4: DS4_TP_IDX_SPLIT=1 active on group %zu (%.2f MiB/dev, min_clen=%d)\n",
+                        if (tp_idx_want_split_grp((int) (&G - groups.data())))
+                            std::fprintf(stderr, "ds4: DS4_TP_IDX_SPLIT=1 active on group %zu (%.2f MiB/dev, min_clen=%d, mask=0x%llx)\n",
                                          (size_t) (&G - groups.data()),
-                                         (double) strata::ds4::idx_s17::kBufBytes / 1048576.0, tp_idx_split_min_clen());
+                                         (double) strata::ds4::idx_s17::kBufBytes / 1048576.0, tp_idx_split_min_clen(),
+                                         (unsigned long long) tp_idx_split_mask());
                     }
                 }
             }
@@ -6444,8 +6482,12 @@ struct Model::Impl {
         if (ok && ds4_dbg("DS4_DBG_DEVH"))
             std::fprintf(stderr, "DBG devh: id=%d h=%p h2=%p\n", d.id, (void*) d.h, (void*) d.h2);
             if (!ok) return false;
+            if (!dalloc(d, d.v8_split_done, (size_t) strata::ds4::mla_s20::kV8DoneCap, err)) return false;
+            cudaSetDevice(d.id);
+            CK(cudaMemset(d.v8_split_done, 0, (size_t) strata::ds4::mla_s20::kV8DoneCap * sizeof(unsigned)));
             d.attn_scr.max_t = kAttnScratchT;
             d.attn_scr.cap = (int) topk_stride();
+            d.attn_scr.split_done = d.v8_split_done;
             if (!(multi_attn && o.seqs > 1)) {
                 if (!dalloc(d, d.attn_scr.rows, (size_t) kAttnScratchT * topk_stride() * g.hd, err)) return false;
             }
@@ -13798,7 +13840,10 @@ struct Model::Impl {
                         return false;
                     d.mscr.max_t = mscr_max_t_vmm;
                     d.mscr.cap = (int) topk_stride();
+                    d.mscr.split_done = d.v8_split_done;
                     d.attn_scr.rows = d.mscr.rows;
+                    d.attn_scr.max_t = mscr_max_t_vmm;
+                    d.attn_scr.split_done = d.v8_split_done;
                 }
                 std::fprintf(stderr, "ds4: DS4_MULTI_ATTN=1 batched decode attention enabled (%.1f MB/GPU gross, %.1f MB/GPU net, max_t=%d)\n",
                              ((double) ma_rows_max(g.win) * g.hd + (double) mscr_max_t_vmm * topk_stride() * g.hd) * 2.0 / 1e6,
@@ -13936,7 +13981,10 @@ struct Model::Impl {
                     return false;
                 d.mscr.max_t = mscr_max_t;
                 d.mscr.cap = (int) topk_stride();
+                d.mscr.split_done = d.v8_split_done;
                 d.attn_scr.rows = d.mscr.rows;
+                d.attn_scr.max_t = mscr_max_t;
+                d.attn_scr.split_done = d.v8_split_done;
             }
             std::fprintf(stderr, "ds4: DS4_MULTI_ATTN=1 batched decode attention enabled (%.1f MB/GPU gross, %.1f MB/GPU net, max_t=%d)\n",
                          ((double) ma_rows_max(g.win) * g.hd + (double) mscr_max_t * topk_stride() * g.hd) * 2.0 / 1e6,
@@ -15032,14 +15080,19 @@ struct Model::Impl {
         put(&n, 8);
         put(toks.data(), (size_t) n * 4);
         const bool dst_pageable = strata::ds4::d2h_ptr_is_pageable(dst);
+        const bool use_dma = !dst_pageable && strata::ds4::mla_s20::kv_dma_stream_enabled();
+        auto dma_st_of = [&](size_t di) -> cudaStream_t {
+            return (use_dma && devs[di].kv_dma_st != nullptr) ? devs[di].kv_dma_st : devs[di].st;
+        };
         std::vector<bool> dev_busy(devs.size(), false);
         std::vector<bool> dev_synced(devs.size(), false);
+        std::vector<bool> dev_dma_ordered(devs.size(), false);
         auto sync_busy = [&]() -> bool {
             bool ok_s = true;
             for (size_t di = 0; di < devs.size(); ++di) {
                 if (!dev_busy[di]) continue;
                 cudaSetDevice(devs[di].id);
-                if (cudaStreamSynchronize(devs[di].st) != cudaSuccess) {
+                if (cudaStreamSynchronize(dma_st_of(di)) != cudaSuccess) {
                     if (err.empty())
                         err = "slot_save_buf: D2H sync failed on CUDA" + std::to_string(devs[di].id) + ": " +
                               cudaGetErrorString(cudaGetLastError());
@@ -15058,7 +15111,14 @@ struct Model::Impl {
             }
         };
         auto ensure_d2h_ready = [&](size_t di) {
-            if (dst_pageable) ensure_synced(di);
+            if (dst_pageable) {
+                ensure_synced(di);
+            } else if (use_dma && devs[di].kv_dma_st != nullptr && devs[di].kv_dma_ev != nullptr && !dev_dma_ordered[di]) {
+                // Non-blocking event handoff: orders D2H after prior d.st writes without stalling concurrent compute!
+                (void) cudaEventRecord(devs[di].kv_dma_ev, devs[di].st);
+                (void) cudaStreamWaitEvent(devs[di].kv_dma_st, devs[di].kv_dma_ev, 0);
+                dev_dma_ordered[di] = true;
+            }
         };
         std::vector<size_t> lay_win_off(L.size(), 0), lay_comp_off(L.size(), 0);
         for (size_t i = 0; i < L.size(); ++i) {
@@ -15072,7 +15132,7 @@ struct Model::Impl {
             } else {
                 cudaSetDevice(d.id);
                 ensure_d2h_ready((size_t) l.dev);
-                if (cudaMemcpyAsync(p + off, l.win, (size_t) wb, cudaMemcpyDeviceToHost, d.st) != cudaSuccess) {
+                if (cudaMemcpyAsync(p + off, l.win, (size_t) wb, cudaMemcpyDeviceToHost, dma_st_of((size_t) l.dev)) != cudaSuccess) {
                     err = l.name + "window ring: " + cudaGetErrorString(cudaGetLastError());
                     (void) sync_busy();
                     return 0;
@@ -15091,8 +15151,9 @@ struct Model::Impl {
                 } else {
                     cudaSetDevice(d.id);
                     ensure_d2h_ready((size_t) l.dev);
-                    if (cudaMemcpyAsync(p + off, l.c_kv, cb, cudaMemcpyDeviceToHost, d.st) != cudaSuccess ||
-                        cudaMemcpyAsync(p + off + cb, l.c_score, cb, cudaMemcpyDeviceToHost, d.st) != cudaSuccess) {
+                    const cudaStream_t dst_s = dma_st_of((size_t) l.dev);
+                    if (cudaMemcpyAsync(p + off, l.c_kv, cb, cudaMemcpyDeviceToHost, dst_s) != cudaSuccess ||
+                        cudaMemcpyAsync(p + off + cb, l.c_score, cb, cudaMemcpyDeviceToHost, dst_s) != cudaSuccess) {
                         err = l.name + "compressor's group: " + cudaGetErrorString(cudaGetLastError());
                         (void) sync_busy();
                         return 0;
@@ -15130,9 +15191,10 @@ struct Model::Impl {
                 const size_t pcb = (size_t) pfx_r * ckv_rb(), pib = (size_t) pfx_r * ik_rb();
                 cudaSetDevice(ds.id);
                 ensure_d2h_ready((size_t) di);
-                cp_ok = pfx_ckv != nullptr && cudaMemcpyAsync(p + off, pfx_ckv, pcb, cudaMemcpyDeviceToHost, ds.st) == cudaSuccess;
+                const cudaStream_t dst_s = dma_st_of((size_t) di);
+                cp_ok = pfx_ckv != nullptr && cudaMemcpyAsync(p + off, pfx_ckv, pcb, cudaMemcpyDeviceToHost, dst_s) == cudaSuccess;
                 if (cp_ok && ik != nullptr)
-                    cp_ok = pfx_ik != nullptr && cudaMemcpyAsync(p + off + cb, pfx_ik, pib, cudaMemcpyDeviceToHost, ds.st) == cudaSuccess;
+                    cp_ok = pfx_ik != nullptr && cudaMemcpyAsync(p + off + cb, pfx_ik, pib, cudaMemcpyDeviceToHost, dst_s) == cudaSuccess;
                 if (cp_ok) dev_busy[(size_t) di] = true;
             }
             if (cp_ok && sfx_r > 0) {
@@ -15152,7 +15214,7 @@ struct Model::Impl {
                 } else {
                     cudaSetDevice(ds.id);
                     ensure_d2h_ready((size_t) di);
-                    cp_ok = ckv != nullptr && cudaMemcpyAsync(p + off + pcb, ckv, scb, cudaMemcpyDeviceToHost, ds.st) == cudaSuccess;
+                    cp_ok = ckv != nullptr && cudaMemcpyAsync(p + off + pcb, ckv, scb, cudaMemcpyDeviceToHost, dma_st_of((size_t) di)) == cudaSuccess;
                     if (cp_ok) dev_busy[(size_t) di] = true;
                 }
                 if (cp_ok && ik != nullptr) {
@@ -15162,7 +15224,7 @@ struct Model::Impl {
                     } else {
                         cudaSetDevice(ds.id);
                         ensure_d2h_ready((size_t) di);
-                        cp_ok = cudaMemcpyAsync(p + off + cb + pib, ik, sib, cudaMemcpyDeviceToHost, ds.st) == cudaSuccess;
+                        cp_ok = cudaMemcpyAsync(p + off + cb + pib, ik, sib, cudaMemcpyDeviceToHost, dma_st_of((size_t) di)) == cudaSuccess;
                         if (cp_ok) dev_busy[(size_t) di] = true;
                     }
                 }
@@ -15391,15 +15453,22 @@ struct Model::Impl {
                 if (!ok && wrote) {
                     for (Dev& d : p.devs) {
                         cudaSetDevice(d.id);
+                        if (d.kv_dma_st != nullptr) (void) cudaStreamSynchronize(d.kv_dma_st);
                         (void) cudaStreamSynchronize(d.st);
                     }
                     p.reset();
                 }
             }
         } guard{*this, wrote, ok};
-        for (Dev& d : devs) {
-            cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
+        const bool use_dma = strata::ds4::mla_s20::kv_dma_stream_enabled();
+        auto dma_st_of = [&](size_t di) -> cudaStream_t {
+            return (use_dma && devs[di].kv_dma_st != nullptr) ? devs[di].kv_dma_st : devs[di].st;
+        };
+        if (!use_dma) {
+            for (Dev& d : devs) {
+                cudaSetDevice(d.id);
+                cudaStreamSynchronize(d.st);
+            }
         }
         SeqMask keep_mask = SeqMask::one(sq_bound);
         if (active_seqs != nullptr) {
@@ -15410,24 +15479,45 @@ struct Model::Impl {
         if (n_pos > 0 && !kv_ensure(sq_bound, n_pos + kWin, keep_mask, false, err, /*sync_new=*/true))
             return false;
         std::vector<bool> dev_busy(devs.size(), false);
+        std::vector<bool> dev_synced(devs.size(), false);
+        std::vector<bool> dev_dma_ordered(devs.size(), false);
+        auto ensure_synced = [&](size_t di) {
+            if (!use_dma) return;
+            if (!dev_synced[di]) {
+                cudaSetDevice(devs[di].id);
+                (void) strata::ds4::wait_stream_outside_driver(devs[di].st);
+                dev_synced[di] = true;
+            }
+        };
+        auto ensure_h2d_ordered = [&](size_t di) {
+            if (use_dma && devs[di].kv_dma_st != nullptr && devs[di].kv_dma_ev != nullptr && !dev_dma_ordered[di]) {
+                // Non-blocking event handoff: orders H2D after prior d.st work on this slot without freezing other slots!
+                (void) cudaEventRecord(devs[di].kv_dma_ev, devs[di].st);
+                (void) cudaStreamWaitEvent(devs[di].kv_dma_st, devs[di].kv_dma_ev, 0);
+                dev_dma_ordered[di] = true;
+            }
+        };
         for (size_t i = 0; i < L.size(); ++i) {
             Layer& l = L[i];
             const size_t wb = lay_wb[i], cb = lay_cb[i];
             for (int m = 0; m < l.nm; ++m) {
                 Layer& lm = member(l, m);
-                const Dev& dm = devs[(size_t) lm.dev];
+                const size_t ldi = (size_t) lm.dev;
+                const Dev& dm = devs[ldi];
                 cudaSetDevice(dm.id);
+                ensure_h2d_ordered(ldi);
+                const cudaStream_t dst_s = dma_st_of(ldi);
                 const size_t valid_wb = std::min(wb, (size_t) strata::ds4::swa_valid_ring_rows(n_pos, g.win) * win_rb());
                 if (!(win_tp_shared_grp(l.grp) && (m & 1) != 0)) {
-                    if ((valid_wb > 0 && cudaMemcpyAsync(lm.win, data + lay_win_off[i], valid_wb, cudaMemcpyHostToDevice, dm.st) != cudaSuccess) ||
-                        (valid_wb < wb && cudaMemsetAsync(lm.win + valid_wb, 0, wb - valid_wb, dm.st) != cudaSuccess)) {
+                    if ((valid_wb > 0 && cudaMemcpyAsync(lm.win, data + lay_win_off[i], valid_wb, cudaMemcpyHostToDevice, dst_s) != cudaSuccess) ||
+                        (valid_wb < wb && cudaMemsetAsync(lm.win + valid_wb, 0, wb - valid_wb, dst_s) != cudaSuccess)) {
                         err = l.name + "window ring: " + cudaGetErrorString(cudaGetLastError());
                         return false;
                     }
                 }
                 if (cb > 0 && lm.c_kv != nullptr) {
-                    if (cudaMemcpyAsync(lm.c_kv, data + lay_comp_off[i], cb, cudaMemcpyHostToDevice, dm.st) != cudaSuccess ||
-                        cudaMemcpyAsync(lm.c_score, data + lay_comp_off[i] + cb, cb, cudaMemcpyHostToDevice, dm.st) != cudaSuccess) {
+                    if (cudaMemcpyAsync(lm.c_kv, data + lay_comp_off[i], cb, cudaMemcpyHostToDevice, dst_s) != cudaSuccess ||
+                        cudaMemcpyAsync(lm.c_score, data + lay_comp_off[i] + cb, cb, cudaMemcpyHostToDevice, dst_s) != cudaSuccess) {
                         err = l.name + "compressor's group: " + cudaGetErrorString(cudaGetLastError());
                         return false;
                     }
@@ -15436,15 +15526,15 @@ struct Model::Impl {
                         if (rem < l.ratio) {
                             const size_t zoff = (size_t) rem * (size_t) g.hd;
                             const size_t zbytes = (size_t) (l.ratio - rem) * (size_t) g.hd * sizeof(float);
-                            if (cudaMemsetAsync(lm.c_kv + zoff, 0, zbytes, dm.st) != cudaSuccess ||
-                                cudaMemsetAsync(lm.c_score + zoff, 0, zbytes, dm.st) != cudaSuccess) {
+                            if (cudaMemsetAsync(lm.c_kv + zoff, 0, zbytes, dst_s) != cudaSuccess ||
+                                cudaMemsetAsync(lm.c_score + zoff, 0, zbytes, dst_s) != cudaSuccess) {
                                 err = l.name + "compressor's group zero-tail: " + cudaGetErrorString(cudaGetLastError());
                                 return false;
                             }
                         }
                     }
                 }
-                dev_busy[(size_t) lm.dev] = true;
+                dev_busy[ldi] = true;
             }
         }
         bool slot_spilled = false;
@@ -15469,22 +15559,26 @@ struct Model::Impl {
                 }
 #endif
                 if (ckv_sp && ik_sp) {
+                    ensure_synced(di);
                     if (s.ckv[di] != nullptr) std::memcpy(s.ckv[di], data + soff, cb);
                     if (s.ik[di] != nullptr) std::memcpy(s.ik[di], data + soff + cb, ib);
                     continue;
                 }
                 if (ckv_sp || ik_sp) {
+                    ensure_synced(di);
                     cudaSetDevice(devs[di].id);
+                    ensure_h2d_ordered(di);
+                    const cudaStream_t dst_s = dma_st_of(di);
                     if (s.ckv[di] != nullptr) {
                         if (ckv_sp) std::memcpy(s.ckv[di], data + soff, cb);
-                        else if (cudaMemcpyAsync(s.ckv[di], data + soff, cb, cudaMemcpyHostToDevice, devs[di].st) != cudaSuccess) {
+                        else if (cudaMemcpyAsync(s.ckv[di], data + soff, cb, cudaMemcpyHostToDevice, dst_s) != cudaSuccess) {
                             err = "source layer " + std::to_string(s.layer) + "'s compressed KV: " + cudaGetErrorString(cudaGetLastError());
                             return false;
                         }
                     }
                     if (s.ik[di] != nullptr) {
                         if (ik_sp) std::memcpy(s.ik[di], data + soff + cb, ib);
-                        else if (cudaMemcpyAsync(s.ik[di], data + soff + cb, ib, cudaMemcpyHostToDevice, devs[di].st) != cudaSuccess) {
+                        else if (cudaMemcpyAsync(s.ik[di], data + soff + cb, ib, cudaMemcpyHostToDevice, dst_s) != cudaSuccess) {
                             err = "source layer " + std::to_string(s.layer) + "'s index keys: " + cudaGetErrorString(cudaGetLastError());
                             return false;
                         }
@@ -15498,21 +15592,24 @@ struct Model::Impl {
                 if (grp >= 0 && (size_t) grp < groups.size() && groups[(size_t) grp].mem.size() == 2 &&
                     groups[(size_t) grp].p2p_ok && groups[(size_t) grp].mem[1] == (int) di) {
                     const size_t m0 = (size_t) groups[(size_t) grp].mem[0];
-                    if (m0 < di && h2d_ready[m0] && devs[m0].ev_out != nullptr &&
+                    const cudaEvent_t peer_ev = (use_dma && devs[m0].kv_dma_peer_ev != nullptr) ? devs[m0].kv_dma_peer_ev : devs[m0].ev_out;
+                    if (m0 < di && h2d_ready[m0] && peer_ev != nullptr &&
                         (s.ckv[di] == nullptr || s.ckv[m0] != nullptr) &&
                         (s.ik[di] == nullptr || s.ik[m0] != nullptr)) {
                         cudaSetDevice(devs[di].id);
-                        if (cudaStreamWaitEvent(devs[di].st, devs[m0].ev_out, 0) != cudaSuccess) {
+                        ensure_h2d_ordered(di);
+                        const cudaStream_t dst_s = dma_st_of(di);
+                        if (cudaStreamWaitEvent(dst_s, peer_ev, 0) != cudaSuccess) {
                             err = "source layer " + std::to_string(s.layer) + " P2P wait: " + cudaGetErrorString(cudaGetLastError());
                             return false;
                         }
                         if (s.ckv[di] != nullptr &&
-                            cudaMemcpyPeerAsync(s.ckv[di], devs[di].id, s.ckv[m0], devs[m0].id, cb, devs[di].st) != cudaSuccess) {
+                            cudaMemcpyPeerAsync(s.ckv[di], devs[di].id, s.ckv[m0], devs[m0].id, cb, dst_s) != cudaSuccess) {
                             err = "source layer " + std::to_string(s.layer) + " P2P ckv: " + cudaGetErrorString(cudaGetLastError());
                             return false;
                         }
                         if (s.ik[di] != nullptr &&
-                            cudaMemcpyPeerAsync(s.ik[di], devs[di].id, s.ik[m0], devs[m0].id, ib, devs[di].st) != cudaSuccess) {
+                            cudaMemcpyPeerAsync(s.ik[di], devs[di].id, s.ik[m0], devs[m0].id, ib, dst_s) != cudaSuccess) {
                             err = "source layer " + std::to_string(s.layer) + " P2P ik: " + cudaGetErrorString(cudaGetLastError());
                             return false;
                         }
@@ -15523,25 +15620,28 @@ struct Model::Impl {
 #endif
                 if (!used_peer) {
                     cudaSetDevice(devs[di].id);
+                    ensure_h2d_ordered(di);
+                    const cudaStream_t dst_s = dma_st_of(di);
                     if (s.ckv[di] != nullptr &&
-                        cudaMemcpyAsync(s.ckv[di], data + soff, cb, cudaMemcpyHostToDevice, devs[di].st) != cudaSuccess) {
+                        cudaMemcpyAsync(s.ckv[di], data + soff, cb, cudaMemcpyHostToDevice, dst_s) != cudaSuccess) {
                         err = "source layer " + std::to_string(s.layer) + "'s compressed KV: " + cudaGetErrorString(cudaGetLastError());
                         return false;
                     }
                     if (s.ik[di] != nullptr &&
-                        cudaMemcpyAsync(s.ik[di], data + soff + cb, ib, cudaMemcpyHostToDevice, devs[di].st) != cudaSuccess) {
+                        cudaMemcpyAsync(s.ik[di], data + soff + cb, ib, cudaMemcpyHostToDevice, dst_s) != cudaSuccess) {
                         err = "source layer " + std::to_string(s.layer) + "'s index keys: " + cudaGetErrorString(cudaGetLastError());
                         return false;
                     }
                     dev_busy[di] = true;
 #if !defined(STRATA_METAL)
                     const int grp0 = devs[di].grp;
+                    const cudaEvent_t peer_ev = (use_dma && devs[di].kv_dma_peer_ev != nullptr) ? devs[di].kv_dma_peer_ev : devs[di].ev_out;
                     if (grp0 >= 0 && (size_t) grp0 < groups.size() && groups[(size_t) grp0].mem.size() == 2 &&
                         groups[(size_t) grp0].p2p_ok && groups[(size_t) grp0].mem[0] == (int) di &&
-                        devs[di].ev_out != nullptr) {
+                        peer_ev != nullptr) {
                         const size_t m1 = (size_t) groups[(size_t) grp0].mem[1];
                         if (m1 > di && !kv_vmm_slave(m1) && (s.ckv[m1] != nullptr || s.ik[m1] != nullptr)) {
-                            if (cudaEventRecord(devs[di].ev_out, devs[di].st) == cudaSuccess) h2d_ready[di] = true;
+                            if (cudaEventRecord(peer_ev, dst_s) == cudaSuccess) h2d_ready[di] = true;
                             else (void) cudaGetLastError();
                         }
                     }
@@ -15596,7 +15696,17 @@ struct Model::Impl {
         for (size_t di = 0; di < devs.size(); ++di) {
             if (!dev_busy[di]) continue;
             cudaSetDevice(devs[di].id);
-            if (cudaStreamSynchronize(devs[di].st) != cudaSuccess) {
+            const cudaStream_t dst_s = dma_st_of(di);
+            if (use_dma && devs[di].kv_dma_st != nullptr && devs[di].kv_dma_ev != nullptr) {
+                // Order subsequent compute on d.st after H2D finishes, then wait ONLY on kv_dma_st (never stalling d.st!).
+                if (cudaEventRecord(devs[di].kv_dma_ev, dst_s) != cudaSuccess ||
+                    cudaStreamWaitEvent(devs[di].st, devs[di].kv_dma_ev, 0) != cudaSuccess) {
+                    err = "slot_load_pics: DMA->compute event handoff failed on CUDA" + std::to_string(devs[di].id) + ": " +
+                          cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+            }
+            if (cudaStreamSynchronize(dst_s) != cudaSuccess) {
                 err = "slot_load_pics: H2D sync failed on CUDA" + std::to_string(devs[di].id) + ": " +
                       cudaGetErrorString(cudaGetLastError());
                 return false;

@@ -10,6 +10,7 @@
 #include "ds4_numerics.cuh"
 #include "ds4_q6k.cuh"
 #include "ds4_attn_split.cuh"
+#include "ds4_mla_s20.cuh"
 #include "ds4_wmma.cuh"
 #include "ds4_experts_rule.hpp"
 
@@ -10066,16 +10067,115 @@ constexpr int kV8H16PartLd = 34;
 constexpr int kV8H8PartLd = 18;
 constexpr float kV8RowScale = 0.0625f;
 constexpr float kV8PScale = 16384.0f;
-constexpr int kV8MaxSplits = 16;
-constexpr size_t kV8H32Smem = (size_t) 2 * 32 * kV8Ld * sizeof(__half) +
-                              (size_t) 16 * kV8Ld * sizeof(__half) +
-                              (size_t) 4 * 32 * kV8H32PartLd * sizeof(float);   // 92,416 B (2-way xor8 -> 4 slices, 0 Bar#2, 0 bank conflicts!)
-constexpr size_t kV8H16Smem = (size_t) 2 * 16 * kV8Ld * sizeof(__half) +
-                              (size_t) 32 * kV8Ld * sizeof(__half) +
-                              (size_t) 8 * 16 * kV8H16PartLd * sizeof(float);   // 83,968 B (0-conflict kk^32 QK^T, 0 fdiv!)
-constexpr size_t kV8H8Smem  = (size_t) 2 * 8 * kV8Ld * sizeof(__half) +
-                              (size_t) 16 * kV8Ld * sizeof(__half) +
-                              (size_t) 4 * 8 * kV8H8PartLd * sizeof(float);     // 35,584 B (4-way in-warp xor8+xor4 -> 4 slices, 2 CTAs/SM!)
+constexpr int kV8MaxSplits = strata::ds4::mla_s20::kV8MaxSplits;
+constexpr size_t kV8H32Smem   = (size_t) 2 * 32 * kV8Ld * sizeof(__half) +
+                                (size_t) 16 * kV8Ld * sizeof(__half) +
+                                (size_t) 4 * 32 * kV8H32PartLd * sizeof(float);   // 92,416 B (2-way xor8 -> 4 slices, 0 Bar#2, 0 bank conflicts!)
+constexpr size_t kV8H16Smem   = (size_t) 2 * 16 * kV8Ld * sizeof(__half) +
+                                (size_t) 32 * kV8Ld * sizeof(__half) +
+                                (size_t) 8 * 16 * kV8H16PartLd * sizeof(float);   // 83,968 B (0-conflict kk^32 QK^T, 0 fdiv!)
+constexpr size_t kV8H8Smem    = (size_t) 2 * 8 * kV8Ld * sizeof(__half) +
+                                (size_t) 16 * kV8Ld * sizeof(__half) +
+                                (size_t) 4 * 8 * kV8H8PartLd * sizeof(float);     // 35,584 B (4-way in-warp xor8+xor4 -> 4 slices, 2 CTAs/SM!)
+constexpr size_t kV8H32QhSmem = (size_t) 1 * 32 * kV8Ld * sizeof(__half) +
+                                (size_t) 16 * kV8Ld * sizeof(__half) +
+                                (size_t) 4 * 32 * kV8H32PartLd * sizeof(float);   // 59,136 B (Qh-only, -33% HMMA/LDS)
+constexpr size_t kV8H16QhSmem = (size_t) 1 * 16 * kV8Ld * sizeof(__half) +
+                                (size_t) 32 * kV8Ld * sizeof(__half) +
+                                (size_t) 8 * 16 * kV8H16PartLd * sizeof(float);   // 67,328 B (Qh-only, -33% HMMA/LDS)
+constexpr size_t kV8H8QhSmem  = (size_t) 1 * 8 * kV8Ld * sizeof(__half) +
+                                (size_t) 16 * kV8Ld * sizeof(__half) +
+                                (size_t) 4 * 8 * kV8H8PartLd * sizeof(float);     // 27,264 B (Qh-only, 2 CTAs/SM)
+
+__device__ __forceinline__ float v8_ld_cg_f32(const float* p) {
+    float v;
+    asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ float4 v8_ld_cg_f4(const float4* p) {
+    float4 v;
+    asm volatile("ld.global.cg.v4.f32 {%0, %1, %2, %3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
+    return v;
+}
+
+// Deadlock-free last-CTA L2 merge for split-KV sparse_attn_v8 (zero spin-wait barriers; CUDA-Graph idempotent).
+// Precondition: ALL CTAs for (hb, t) (including n_loc == 0 CTAs!) have written their part_o/part_ml and call this.
+template <int H_BLK, int N_THREADS>
+__device__ __forceinline__ void v8_fused_split_reduce(
+    float* __restrict__ smem_f, const float* __restrict__ part_o, const float* __restrict__ part_ml,
+    const float* __restrict__ sink, unsigned* __restrict__ split_done, float* __restrict__ out,
+    int heads, int hb, int t, int n_splits) {
+    __threadfence();
+    __syncthreads();
+    __shared__ int s_last;
+    const int tid = (int) threadIdx.x;
+    if (tid == 0) {
+        const int slot = t * (int) gridDim.x + (int) blockIdx.x;
+        const unsigned prev = atomicAdd(&split_done[slot], 1u);
+        if (prev + 1u == (unsigned) n_splits) {
+            split_done[slot] = 0u;
+            s_last = 1;
+        } else {
+            s_last = 0;
+        }
+    }
+    __syncthreads();
+    if (!s_last) return;
+
+    float* s_w = smem_f;
+    float* s_invd = smem_f + H_BLK * n_splits;
+    if (tid < H_BLK) {
+        const int h = hb + tid;
+        const float sh = sink[h];
+        float m_all = sh;
+        for (int sp = 0; sp < n_splits; ++sp) {
+            const size_t ml_idx = (((size_t) t * n_splits + sp) * heads + h) * 2;
+            const float m_sp = v8_ld_cg_f32(&part_ml[ml_idx]);
+            const float l_sp = v8_ld_cg_f32(&part_ml[ml_idx + 1]);
+            if (l_sp > 0.0f) m_all = fmaxf(m_all, m_sp);
+        }
+        float den = __expf(sh - m_all);
+        for (int sp = 0; sp < n_splits; ++sp) {
+            const size_t ml_idx = (((size_t) t * n_splits + sp) * heads + h) * 2;
+            const float m_sp = v8_ld_cg_f32(&part_ml[ml_idx]);
+            const float l_sp = v8_ld_cg_f32(&part_ml[ml_idx + 1]);
+            float w = 0.0f;
+            if (l_sp > 0.0f) {
+                w = __expf(m_sp - m_all);
+                den += l_sp * w;
+            }
+            s_w[tid * n_splits + sp] = w;
+        }
+        s_invd[tid] = fast_div_pos(1.0f, den);
+    }
+    __syncthreads();
+
+    constexpr int total_f4 = H_BLK * 128;
+    for (int idx = tid; idx < total_f4; idx += N_THREADS) {
+        const int lh = idx >> 7;
+        const int c4 = idx & 127;
+        const int h = hb + lh;
+        const float* w_row = s_w + lh * n_splits;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (int sp = 0; sp < n_splits; ++sp) {
+            const float w = w_row[sp];
+            if (w != 0.0f) {
+                const float4* po4 = reinterpret_cast<const float4*>(
+                    part_o + (((size_t) t * n_splits + sp) * heads + h) * 512) + c4;
+                const float4 v = v8_ld_cg_f4(po4);
+                a0 += v.x * w;
+                a1 += v.y * w;
+                a2 += v.z * w;
+                a3 += v.w * w;
+            }
+        }
+        const float inv_d = s_invd[lh];
+        float4* dst4 = reinterpret_cast<float4*>(out + ((size_t) t * heads + h) * 512) + c4;
+        *dst4 = make_float4(a0 * inv_d, a1 * inv_d, a2 * inv_d, a3 * inv_d);
+    }
+}
 
 __device__ __forceinline__ float pow2_12_minus_e(int e) {
     const int bi = max(1, min(254, 139 - e));
@@ -10088,19 +10188,20 @@ __device__ __forceinline__ uint32_t e2m1_pair_h2_scale(uint32_t byte8, __half2 h
     return *reinterpret_cast<const uint32_t*>(&v);
 }
 
-template <bool kUseRows>
+template <bool kUseRows, bool kQhOnly = false>
 __global__ void __launch_bounds__(512, 1)
 sparse_attn_v8_h32_kernel(const float* __restrict__ q, const uint16_t* __restrict__ win,
                           const uint8_t* __restrict__ ckv_arg, const uint8_t* __restrict__ ckv_pfx_arg, int ckv_pfx_n_arg,
                           AttnCkv ckv_rows, const int* __restrict__ sel, int sel_stride, AttnRows ar,
                           const float* __restrict__ sink, int heads, float scale, int n_splits,
-                          float* __restrict__ out, float* __restrict__ part_o, float* __restrict__ part_ml) {
+                          float* __restrict__ out, float* __restrict__ part_o, float* __restrict__ part_ml,
+                          unsigned* __restrict__ split_done = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800
     constexpr int D = 512, BK = 16;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     __half* Qh = reinterpret_cast<__half*>(smem_raw);
-    __half* Ql = Qh + 32 * kV8Ld;
-    __half* KVs = Ql + 32 * kV8Ld;
+    __half* Ql = kQhOnly ? Qh : (Qh + 32 * kV8Ld);
+    __half* KVs = kQhOnly ? (Qh + 32 * kV8Ld) : (Ql + 32 * kV8Ld);
     float* part = reinterpret_cast<float*>(KVs + BK * kV8Ld);
 
     __shared__ uint32_t sm_e4m3[256];
@@ -10119,22 +10220,22 @@ sparse_attn_v8_h32_kernel(const float* __restrict__ q, const uint16_t* __restric
     int n_win, n_sel, w0;
     attn_rows_at(ar, t, w0, n_win, n_sel);
     const int total = n_win + n_sel;
-    const int chunk = (n_splits == 1) ? total : (((total + n_splits - 1) / n_splits + (BK - 1)) & ~(BK - 1));
-    const int r_beg = sp * chunk;
-    const int r_end = min(total, r_beg + chunk);
-    const int n_loc = max(0, r_end - r_beg);
+    int r_beg = 0, r_end = 0;
+    strata::ds4::mla_s20::v8_split_range(total, BK, n_splits, sp, r_beg, r_end);
+    const int n_loc = r_end - r_beg;
 
     if (n_loc == 0) {
         if (n_splits == 1) {
             for (int i = tid; i < 32 * D; i += 512)
                 out[((size_t) t * heads + hb + i / D) * D + (i % D)] = 0.0f;
-        } else if (tid < 32) {
+            return;
+        }
+        if (tid < 32) {
             const size_t ml_idx = (((size_t) t * n_splits + sp) * heads + hb + tid) * 2;
             part_ml[ml_idx] = -INFINITY;
             part_ml[ml_idx + 1] = 0.0f;
         }
-        return;
-    }
+    } else {
 
     if (tid < 256) {
         const __half2 s = __float2half2_rn(e4m3_value((uint8_t) tid));
@@ -10172,9 +10273,11 @@ sparse_attn_v8_h32_kernel(const float* __restrict__ q, const uint16_t* __restric
             const __half2 hi0 = __floats2half2_rn(x0, x1), hi1 = __floats2half2_rn(x2, x3);
             *reinterpret_cast<__half2*>(qdh + c) = hi0;
             *reinterpret_cast<__half2*>(qdh + c + 2) = hi1;
-            const float2 f0 = __half22float2(hi0), f1 = __half22float2(hi1);
-            *reinterpret_cast<__half2*>(qdl + c) = __floats2half2_rn(x0 - f0.x, x1 - f0.y);
-            *reinterpret_cast<__half2*>(qdl + c + 2) = __floats2half2_rn(x2 - f1.x, x3 - f1.y);
+            if constexpr (!kQhOnly) {
+                const float2 f0 = __half22float2(hi0), f1 = __half22float2(hi1);
+                *reinterpret_cast<__half2*>(qdl + c) = __floats2half2_rn(x0 - f0.x, x1 - f0.y);
+                *reinterpret_cast<__half2*>(qdl + c + 2) = __floats2half2_rn(x2 - f1.x, x3 - f1.y);
+            }
         }
     }
 
@@ -10276,7 +10379,7 @@ sparse_attn_v8_h32_kernel(const float* __restrict__ q, const uint16_t* __restric
         {
             M8N8K4Acc sh, sl_acc;
             sh.zero();
-            sl_acc.zero();
+            if constexpr (!kQhOnly) sl_acc.zero();
             const __half* qha = Qh + (qk_h0 + j) * kV8Ld + qk_d0;
             const __half* qla = Ql + (qk_h0 + j) * kV8Ld + qk_d0;
             const __half* kb = KVs + (qk_k0 + j) * kV8Ld + qk_d0;
@@ -10285,16 +10388,18 @@ sparse_attn_v8_h32_kernel(const float* __restrict__ q, const uint16_t* __restric
                 const int kc = kk ^ qk_swz;
                 const uint4 kv = *reinterpret_cast<const uint4*>(kb + kc);
                 const uint4 qhv = *reinterpret_cast<const uint4*>(qha + kc);
-                const uint4 qlv = *reinterpret_cast<const uint4*>(qla + kc);
                 sh.mma_rc(qhv.x, qhv.y, kv.x, kv.y);
-                sl_acc.mma_rc(qlv.x, qlv.y, kv.x, kv.y);
                 sh.mma_rc(qhv.z, qhv.w, kv.z, kv.w);
-                sl_acc.mma_rc(qlv.z, qlv.w, kv.z, kv.w);
+                if constexpr (!kQhOnly) {
+                    const uint4 qlv = *reinterpret_cast<const uint4*>(qla + kc);
+                    sl_acc.mma_rc(qlv.x, qlv.y, kv.x, kv.y);
+                    sl_acc.mma_rc(qlv.z, qlv.w, kv.z, kv.w);
+                }
             }
-            float v0 = sh.v0 + sl_acc.v0, v1 = sh.v1 + sl_acc.v1;
-            float v2 = sh.v2 + sl_acc.v2, v3 = sh.v3 + sl_acc.v3;
-            float v4 = sh.v4 + sl_acc.v4, v5 = sh.v5 + sl_acc.v5;
-            float v6 = sh.v6 + sl_acc.v6, v7 = sh.v7 + sl_acc.v7;
+            float v0 = kQhOnly ? sh.v0 : (sh.v0 + sl_acc.v0), v1 = kQhOnly ? sh.v1 : (sh.v1 + sl_acc.v1);
+            float v2 = kQhOnly ? sh.v2 : (sh.v2 + sl_acc.v2), v3 = kQhOnly ? sh.v3 : (sh.v3 + sl_acc.v3);
+            float v4 = kQhOnly ? sh.v4 : (sh.v4 + sl_acc.v4), v5 = kQhOnly ? sh.v5 : (sh.v5 + sl_acc.v5);
+            float v6 = kQhOnly ? sh.v6 : (sh.v6 + sl_acc.v6), v7 = kQhOnly ? sh.v7 : (sh.v7 + sl_acc.v7);
             v0 += __shfl_xor_sync(0xffffffffu, v0, 8);
             v1 += __shfl_xor_sync(0xffffffffu, v1, 8);
             v2 += __shfl_xor_sync(0xffffffffu, v2, 8);
@@ -10406,26 +10511,32 @@ sparse_attn_v8_h32_kernel(const float* __restrict__ q, const uint16_t* __restric
             part_ml[ml_idx + 1] = den[tid];
         }
     }
+    }
+    if (n_splits > 1 && split_done != nullptr) {
+        v8_fused_split_reduce<32, 512>(reinterpret_cast<float*>(smem_raw), part_o, part_ml, sink, split_done, out,
+                                       heads, hb, t, n_splits);
+    }
 #else
     (void) q; (void) win; (void) ckv_arg; (void) ckv_pfx_arg; (void) ckv_pfx_n_arg; (void) ckv_rows;
     (void) sel; (void) sel_stride; (void) ar; (void) sink; (void) heads; (void) scale; (void) n_splits;
-    (void) out; (void) part_o; (void) part_ml;
+    (void) out; (void) part_o; (void) part_ml; (void) split_done;
 #endif
 }
 
-template <bool kUseRows>
+template <bool kUseRows, bool kQhOnly = false>
 __global__ void __launch_bounds__(512, 1)
 sparse_attn_v8_h16_kernel(const float* __restrict__ q, const uint16_t* __restrict__ win,
                           const uint8_t* __restrict__ ckv_arg, const uint8_t* __restrict__ ckv_pfx_arg, int ckv_pfx_n_arg,
                           AttnCkv ckv_rows, const int* __restrict__ sel, int sel_stride, AttnRows ar,
                           const float* __restrict__ sink, int heads, float scale, int n_splits,
-                          float* __restrict__ out, float* __restrict__ part_o, float* __restrict__ part_ml) {
+                          float* __restrict__ out, float* __restrict__ part_o, float* __restrict__ part_ml,
+                          unsigned* __restrict__ split_done = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800
     constexpr int D = 512, BK = 32;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     __half* Qh = reinterpret_cast<__half*>(smem_raw);
-    __half* Ql = Qh + 16 * kV8Ld;
-    __half* KVs = Ql + 16 * kV8Ld;
+    __half* Ql = kQhOnly ? Qh : (Qh + 16 * kV8Ld);
+    __half* KVs = kQhOnly ? (Qh + 16 * kV8Ld) : (Ql + 16 * kV8Ld);
     float* part = reinterpret_cast<float*>(KVs + BK * kV8Ld);
 
     __shared__ uint32_t sm_e4m3[256];
@@ -10444,29 +10555,29 @@ sparse_attn_v8_h16_kernel(const float* __restrict__ q, const uint16_t* __restric
     int n_win, n_sel, w0;
     attn_rows_at(ar, t, w0, n_win, n_sel);
     const int total = n_win + n_sel;
-    const int chunk = (n_splits == 1) ? total : (((total + n_splits - 1) / n_splits + (BK - 1)) & ~(BK - 1));
-    const int r_beg = sp * chunk;
-    const int r_end = min(total, r_beg + chunk);
-    const int n_loc = max(0, r_end - r_beg);
+    int r_beg = 0, r_end = 0;
+    strata::ds4::mla_s20::v8_split_range(total, BK, n_splits, sp, r_beg, r_end);
+    const int n_loc = r_end - r_beg;
 
     if (n_loc == 0) {
         if (n_splits == 1) {
             for (int i = tid; i < 16 * D; i += 512)
                 out[((size_t) t * heads + hb + i / D) * D + (i % D)] = 0.0f;
-        } else if (tid < 16) {
+            return;
+        }
+        if (tid < 16) {
             const size_t ml_idx = (((size_t) t * n_splits + sp) * heads + hb + tid) * 2;
             part_ml[ml_idx] = -INFINITY;
             part_ml[ml_idx + 1] = 0.0f;
         }
-        return;
-    }
+    } else {
 
     if (tid < 256) {
         const __half2 s = __float2half2_rn(e4m3_value((uint8_t) tid));
         sm_e4m3[tid] = *reinterpret_cast<const uint32_t*>(&s);
     }
 
-    // Load 16 heads of Q into Qh + Ql (32 threads/head = 512 threads)
+    // Load 16 heads of Q into Qh (+ Ql unless kQhOnly) (32 threads/head = 512 threads)
     {
         const int h = wp, l32 = lane;
         const float* qr = q + ((size_t) t * heads + hb + h) * D;
@@ -10494,9 +10605,11 @@ sparse_attn_v8_h16_kernel(const float* __restrict__ q, const uint16_t* __restric
             const __half2 hi0 = __floats2half2_rn(x0, x1), hi1 = __floats2half2_rn(x2, x3);
             *reinterpret_cast<__half2*>(qdh + c) = hi0;
             *reinterpret_cast<__half2*>(qdh + c + 2) = hi1;
-            const float2 f0 = __half22float2(hi0), f1 = __half22float2(hi1);
-            *reinterpret_cast<__half2*>(qdl + c) = __floats2half2_rn(x0 - f0.x, x1 - f0.y);
-            *reinterpret_cast<__half2*>(qdl + c + 2) = __floats2half2_rn(x2 - f1.x, x3 - f1.y);
+            if constexpr (!kQhOnly) {
+                const float2 f0 = __half22float2(hi0), f1 = __half22float2(hi1);
+                *reinterpret_cast<__half2*>(qdl + c) = __floats2half2_rn(x0 - f0.x, x1 - f0.y);
+                *reinterpret_cast<__half2*>(qdl + c + 2) = __floats2half2_rn(x2 - f1.x, x3 - f1.y);
+            }
         }
     }
 
@@ -10600,7 +10713,7 @@ sparse_attn_v8_h16_kernel(const float* __restrict__ q, const uint16_t* __restric
         {
             M8N8K4Acc sh, sl_acc;
             sh.zero();
-            sl_acc.zero();
+            if constexpr (!kQhOnly) sl_acc.zero();
             const __half* qha = Qh + (qk_h0 + j) * kV8Ld + qk_d0;
             const __half* qla = Ql + (qk_h0 + j) * kV8Ld + qk_d0;
             const __half* kb = KVs + (qk_k0 + j) * kV8Ld + qk_d0;
@@ -10609,22 +10722,24 @@ sparse_attn_v8_h16_kernel(const float* __restrict__ q, const uint16_t* __restric
                 const int kc = kk ^ qk_swz;
                 const uint4 kv = *reinterpret_cast<const uint4*>(kb + kc);
                 const uint4 qhv = *reinterpret_cast<const uint4*>(qha + kc);
-                const uint4 qlv = *reinterpret_cast<const uint4*>(qla + kc);
                 sh.mma_rc(qhv.x, qhv.y, kv.x, kv.y);
-                sl_acc.mma_rc(qlv.x, qlv.y, kv.x, kv.y);
                 sh.mma_rc(qhv.z, qhv.w, kv.z, kv.w);
-                sl_acc.mma_rc(qlv.z, qlv.w, kv.z, kv.w);
+                if constexpr (!kQhOnly) {
+                    const uint4 qlv = *reinterpret_cast<const uint4*>(qla + kc);
+                    sl_acc.mma_rc(qlv.x, qlv.y, kv.x, kv.y);
+                    sl_acc.mma_rc(qlv.z, qlv.w, kv.z, kv.w);
+                }
             }
             float* pw = part + wp_d8 * (16 * kV8H16PartLd);
             const int r0 = qk_h0 + c_row, k0 = qk_k0 + c_col;
-            pw[(r0 + 0) * kV8H16PartLd + (k0 + 0)] = sh.v0 + sl_acc.v0;
-            pw[(r0 + 0) * kV8H16PartLd + (k0 + 1)] = sh.v1 + sl_acc.v1;
-            pw[(r0 + 2) * kV8H16PartLd + (k0 + 0)] = sh.v2 + sl_acc.v2;
-            pw[(r0 + 2) * kV8H16PartLd + (k0 + 1)] = sh.v3 + sl_acc.v3;
-            pw[(r0 + 0) * kV8H16PartLd + (k0 + 4)] = sh.v4 + sl_acc.v4;
-            pw[(r0 + 0) * kV8H16PartLd + (k0 + 5)] = sh.v5 + sl_acc.v5;
-            pw[(r0 + 2) * kV8H16PartLd + (k0 + 4)] = sh.v6 + sl_acc.v6;
-            pw[(r0 + 2) * kV8H16PartLd + (k0 + 5)] = sh.v7 + sl_acc.v7;
+            pw[(r0 + 0) * kV8H16PartLd + (k0 + 0)] = kQhOnly ? sh.v0 : (sh.v0 + sl_acc.v0);
+            pw[(r0 + 0) * kV8H16PartLd + (k0 + 1)] = kQhOnly ? sh.v1 : (sh.v1 + sl_acc.v1);
+            pw[(r0 + 2) * kV8H16PartLd + (k0 + 0)] = kQhOnly ? sh.v2 : (sh.v2 + sl_acc.v2);
+            pw[(r0 + 2) * kV8H16PartLd + (k0 + 1)] = kQhOnly ? sh.v3 : (sh.v3 + sl_acc.v3);
+            pw[(r0 + 0) * kV8H16PartLd + (k0 + 4)] = kQhOnly ? sh.v4 : (sh.v4 + sl_acc.v4);
+            pw[(r0 + 0) * kV8H16PartLd + (k0 + 5)] = kQhOnly ? sh.v5 : (sh.v5 + sl_acc.v5);
+            pw[(r0 + 2) * kV8H16PartLd + (k0 + 4)] = kQhOnly ? sh.v6 : (sh.v6 + sl_acc.v6);
+            pw[(r0 + 2) * kV8H16PartLd + (k0 + 5)] = kQhOnly ? sh.v7 : (sh.v7 + sl_acc.v7);
         }
         __syncthreads();
 
@@ -10706,28 +10821,34 @@ sparse_attn_v8_h16_kernel(const float* __restrict__ q, const uint16_t* __restric
             part_ml[ml_idx + 1] = den[tid];
         }
     }
+    }
+    if (n_splits > 1 && split_done != nullptr) {
+        v8_fused_split_reduce<16, 512>(reinterpret_cast<float*>(smem_raw), part_o, part_ml, sink, split_done, out,
+                                       heads, hb, t, n_splits);
+    }
 #else
     (void) q; (void) win; (void) ckv_arg; (void) ckv_pfx_arg; (void) ckv_pfx_n_arg; (void) ckv_rows;
     (void) sel; (void) sel_stride; (void) ar; (void) sink; (void) heads; (void) scale; (void) n_splits;
-    (void) out; (void) part_o; (void) part_ml;
+    (void) out; (void) part_o; (void) part_ml; (void) split_done;
 #endif
 }
 
-// Volta/Turing 8-head online-softmax mma.m8n8k4 Flash-MLA Sparse Attention for --tp 8 (64 / 8 = 8 heads/GPU).
-// 256 threads (8 warps), BK=16, 44.1 KiB total SMEM -> 2 CTAs/SM occupancy, 16-way d-split QK^T, 0 wasted M-half, 0 spills.
-template <bool kUseRows>
+// Volta/Turing 8-head online-softmax mma.m8n8k4 Flash-MLA Sparse Attention (T=1..6 high-split-K decode & --tp 8).
+// 256 threads (8 warps), BK=16, 37.2 KiB total SMEM -> 2 CTAs/SM (160 CTAs on 80-SM V100!), 0 dead splits, 0 spills.
+template <bool kUseRows, bool kQhOnly = false>
 __global__ void __launch_bounds__(256, 2)
 sparse_attn_v8_h8_kernel(const float* __restrict__ q, const uint16_t* __restrict__ win,
                          const uint8_t* __restrict__ ckv_arg, const uint8_t* __restrict__ ckv_pfx_arg, int ckv_pfx_n_arg,
                          AttnCkv ckv_rows, const int* __restrict__ sel, int sel_stride, AttnRows ar,
                          const float* __restrict__ sink, int heads, float scale, int n_splits,
-                         float* __restrict__ out, float* __restrict__ part_o, float* __restrict__ part_ml) {
+                         float* __restrict__ out, float* __restrict__ part_o, float* __restrict__ part_ml,
+                         unsigned* __restrict__ split_done = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800
     constexpr int D = 512, BK = 16;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     __half* Qh = reinterpret_cast<__half*>(smem_raw);
-    __half* Ql = Qh + 8 * kV8Ld;
-    __half* KVs = Ql + 8 * kV8Ld;
+    __half* Ql = kQhOnly ? Qh : (Qh + 8 * kV8Ld);
+    __half* KVs = kQhOnly ? (Qh + 8 * kV8Ld) : (Ql + 8 * kV8Ld);
     float* part = reinterpret_cast<float*>(KVs + BK * kV8Ld);
 
     __shared__ uint32_t sm_e4m3[256];
@@ -10746,29 +10867,29 @@ sparse_attn_v8_h8_kernel(const float* __restrict__ q, const uint16_t* __restrict
     int n_win, n_sel, w0;
     attn_rows_at(ar, t, w0, n_win, n_sel);
     const int total = n_win + n_sel;
-    const int chunk = (n_splits == 1) ? total : (((total + n_splits - 1) / n_splits + (BK - 1)) & ~(BK - 1));
-    const int r_beg = sp * chunk;
-    const int r_end = min(total, r_beg + chunk);
-    const int n_loc = max(0, r_end - r_beg);
+    int r_beg = 0, r_end = 0;
+    strata::ds4::mla_s20::v8_split_range(total, BK, n_splits, sp, r_beg, r_end);
+    const int n_loc = r_end - r_beg;
 
     if (n_loc == 0) {
         if (n_splits == 1) {
             for (int i = tid; i < 8 * D; i += 256)
                 out[((size_t) t * heads + hb + i / D) * D + (i % D)] = 0.0f;
-        } else if (tid < 8) {
+            return;
+        }
+        if (tid < 8) {
             const size_t ml_idx = (((size_t) t * n_splits + sp) * heads + hb + tid) * 2;
             part_ml[ml_idx] = -INFINITY;
             part_ml[ml_idx + 1] = 0.0f;
         }
-        return;
-    }
+    } else {
 
     {
         const __half2 s = __float2half2_rn(e4m3_value((uint8_t) tid));
         sm_e4m3[tid] = *reinterpret_cast<const uint32_t*>(&s);
     }
 
-    // Load 8 heads of Q into Qh + Ql (1 warp/head = 256 threads)
+    // Load 8 heads of Q into Qh (+ Ql unless kQhOnly) (1 warp/head = 256 threads)
     {
         const int h = wp, l32 = lane;
         const float* qr = q + ((size_t) t * heads + hb + h) * D;
@@ -10796,9 +10917,11 @@ sparse_attn_v8_h8_kernel(const float* __restrict__ q, const uint16_t* __restrict
             const __half2 hi0 = __floats2half2_rn(x0, x1), hi1 = __floats2half2_rn(x2, x3);
             *reinterpret_cast<__half2*>(qdh + c) = hi0;
             *reinterpret_cast<__half2*>(qdh + c + 2) = hi1;
-            const float2 f0 = __half22float2(hi0), f1 = __half22float2(hi1);
-            *reinterpret_cast<__half2*>(qdl + c) = __floats2half2_rn(x0 - f0.x, x1 - f0.y);
-            *reinterpret_cast<__half2*>(qdl + c + 2) = __floats2half2_rn(x2 - f1.x, x3 - f1.y);
+            if constexpr (!kQhOnly) {
+                const float2 f0 = __half22float2(hi0), f1 = __half22float2(hi1);
+                *reinterpret_cast<__half2*>(qdl + c) = __floats2half2_rn(x0 - f0.x, x1 - f0.y);
+                *reinterpret_cast<__half2*>(qdl + c + 2) = __floats2half2_rn(x2 - f1.x, x3 - f1.y);
+            }
         }
     }
 
@@ -10902,7 +11025,7 @@ sparse_attn_v8_h8_kernel(const float* __restrict__ q, const uint16_t* __restrict
         {
             M8N8K4Acc sh, sl_acc;
             sh.zero();
-            sl_acc.zero();
+            if constexpr (!kQhOnly) sl_acc.zero();
             const __half* qha = Qh + j * kV8Ld + qk_d0;
             const __half* qla = Ql + j * kV8Ld + qk_d0;
             const __half* kb = KVs + (qk_k0 + j) * kV8Ld + qk_d0;
@@ -10910,16 +11033,18 @@ sparse_attn_v8_h8_kernel(const float* __restrict__ q, const uint16_t* __restrict
             for (int kk = 0; kk < 32; kk += 8) {
                 const uint4 kv = *reinterpret_cast<const uint4*>(kb + kk);
                 const uint4 qhv = *reinterpret_cast<const uint4*>(qha + kk);
-                const uint4 qlv = *reinterpret_cast<const uint4*>(qla + kk);
                 sh.mma_rc(qhv.x, qhv.y, kv.x, kv.y);
-                sl_acc.mma_rc(qlv.x, qlv.y, kv.x, kv.y);
                 sh.mma_rc(qhv.z, qhv.w, kv.z, kv.w);
-                sl_acc.mma_rc(qlv.z, qlv.w, kv.z, kv.w);
+                if constexpr (!kQhOnly) {
+                    const uint4 qlv = *reinterpret_cast<const uint4*>(qla + kk);
+                    sl_acc.mma_rc(qlv.x, qlv.y, kv.x, kv.y);
+                    sl_acc.mma_rc(qlv.z, qlv.w, kv.z, kv.w);
+                }
             }
-            float v0 = sh.v0 + sl_acc.v0, v1 = sh.v1 + sl_acc.v1;
-            float v2 = sh.v2 + sl_acc.v2, v3 = sh.v3 + sl_acc.v3;
-            float v4 = sh.v4 + sl_acc.v4, v5 = sh.v5 + sl_acc.v5;
-            float v6 = sh.v6 + sl_acc.v6, v7 = sh.v7 + sl_acc.v7;
+            float v0 = kQhOnly ? sh.v0 : (sh.v0 + sl_acc.v0), v1 = kQhOnly ? sh.v1 : (sh.v1 + sl_acc.v1);
+            float v2 = kQhOnly ? sh.v2 : (sh.v2 + sl_acc.v2), v3 = kQhOnly ? sh.v3 : (sh.v3 + sl_acc.v3);
+            float v4 = kQhOnly ? sh.v4 : (sh.v4 + sl_acc.v4), v5 = kQhOnly ? sh.v5 : (sh.v5 + sl_acc.v5);
+            float v6 = kQhOnly ? sh.v6 : (sh.v6 + sl_acc.v6), v7 = kQhOnly ? sh.v7 : (sh.v7 + sl_acc.v7);
             v0 += __shfl_xor_sync(0xffffffffu, v0, 8); v0 += __shfl_xor_sync(0xffffffffu, v0, 4);
             v1 += __shfl_xor_sync(0xffffffffu, v1, 8); v1 += __shfl_xor_sync(0xffffffffu, v1, 4);
             v2 += __shfl_xor_sync(0xffffffffu, v2, 8); v2 += __shfl_xor_sync(0xffffffffu, v2, 4);
@@ -11029,10 +11154,15 @@ sparse_attn_v8_h8_kernel(const float* __restrict__ q, const uint16_t* __restrict
             part_ml[ml_idx + 1] = den[tid];
         }
     }
+    }
+    if (n_splits > 1 && split_done != nullptr) {
+        v8_fused_split_reduce<8, 256>(reinterpret_cast<float*>(smem_raw), part_o, part_ml, sink, split_done, out,
+                                      heads, hb, t, n_splits);
+    }
 #else
     (void) q; (void) win; (void) ckv_arg; (void) ckv_pfx_arg; (void) ckv_pfx_n_arg; (void) ckv_rows;
     (void) sel; (void) sel_stride; (void) ar; (void) sink; (void) heads; (void) scale; (void) n_splits;
-    (void) out; (void) part_o; (void) part_ml;
+    (void) out; (void) part_o; (void) part_ml; (void) split_done;
 #endif
 }
 
@@ -11046,23 +11176,39 @@ static bool attn_v8_now() {
     if (v == 0) {
         cudaDeviceProp p{};
         const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.major == 7 &&
-            cudaFuncSetAttribute(sparse_attn_v8_h32_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV8H32Smem) == cudaSuccess &&
-            cudaFuncSetAttribute(sparse_attn_v8_h32_kernel<true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV8H32Smem) == cudaSuccess &&
-            cudaFuncSetAttribute(sparse_attn_v8_h16_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV8H16Smem) == cudaSuccess &&
-            cudaFuncSetAttribute(sparse_attn_v8_h16_kernel<true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV8H16Smem) == cudaSuccess &&
-            cudaFuncSetAttribute(sparse_attn_v8_h8_kernel<false>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV8H8Smem) == cudaSuccess &&
-            cudaFuncSetAttribute(sparse_attn_v8_h8_kernel<true>,   cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV8H8Smem) == cudaSuccess;
+            cudaFuncSetAttribute(sparse_attn_v8_h32_kernel<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV8H32Smem) == cudaSuccess &&
+            cudaFuncSetAttribute(sparse_attn_v8_h32_kernel<true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV8H32Smem) == cudaSuccess &&
+            cudaFuncSetAttribute(sparse_attn_v8_h16_kernel<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV8H16Smem) == cudaSuccess &&
+            cudaFuncSetAttribute(sparse_attn_v8_h16_kernel<true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV8H16Smem) == cudaSuccess &&
+            cudaFuncSetAttribute(sparse_attn_v8_h8_kernel<false,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV8H8Smem) == cudaSuccess &&
+            cudaFuncSetAttribute(sparse_attn_v8_h8_kernel<true,   false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV8H8Smem) == cudaSuccess &&
+            cudaFuncSetAttribute(sparse_attn_v8_h32_kernel<false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV8H32QhSmem) == cudaSuccess &&
+            cudaFuncSetAttribute(sparse_attn_v8_h32_kernel<true,  true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV8H32QhSmem) == cudaSuccess &&
+            cudaFuncSetAttribute(sparse_attn_v8_h16_kernel<false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV8H16QhSmem) == cudaSuccess &&
+            cudaFuncSetAttribute(sparse_attn_v8_h16_kernel<true,  true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV8H16QhSmem) == cudaSuccess &&
+            cudaFuncSetAttribute(sparse_attn_v8_h8_kernel<false,  true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV8H8QhSmem) == cudaSuccess &&
+            cudaFuncSetAttribute(sparse_attn_v8_h8_kernel<true,   true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kV8H8QhSmem) == cudaSuccess;
         if (ok) {
-            (void) cudaFuncSetAttribute(sparse_attn_v8_h32_kernel<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            (void) cudaFuncSetAttribute(sparse_attn_v8_h32_kernel<true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            (void) cudaFuncSetAttribute(sparse_attn_v8_h16_kernel<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            (void) cudaFuncSetAttribute(sparse_attn_v8_h16_kernel<true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            (void) cudaFuncSetAttribute(sparse_attn_v8_h8_kernel<false>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            (void) cudaFuncSetAttribute(sparse_attn_v8_h8_kernel<true>,   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaFuncSetAttribute(sparse_attn_v8_h32_kernel<false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaFuncSetAttribute(sparse_attn_v8_h32_kernel<true,  false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaFuncSetAttribute(sparse_attn_v8_h16_kernel<false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaFuncSetAttribute(sparse_attn_v8_h16_kernel<true,  false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaFuncSetAttribute(sparse_attn_v8_h8_kernel<false,  false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaFuncSetAttribute(sparse_attn_v8_h8_kernel<true,   false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaFuncSetAttribute(sparse_attn_v8_h32_kernel<false, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaFuncSetAttribute(sparse_attn_v8_h32_kernel<true,  true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaFuncSetAttribute(sparse_attn_v8_h16_kernel<false, true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaFuncSetAttribute(sparse_attn_v8_h16_kernel<true,  true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaFuncSetAttribute(sparse_attn_v8_h8_kernel<false,  true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            (void) cudaFuncSetAttribute(sparse_attn_v8_h8_kernel<true,   true>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         }
         (void) cudaGetLastError();
         v = ok ? 2 : 1;
-        if (v == 2) std::fprintf(stderr, "ds4: CUDA%d sparse MLA online-softmax m8n8k4 attention v8 (sm_%d%d, h32/h16/h8)\n", dev, p.major, p.minor);
+        if (v == 2) std::fprintf(stderr, "ds4: CUDA%d sparse MLA online-softmax m8n8k4 attention v8 (sm_%d%d, h32/h16/h8, qh_only=%d, h8_dec=%d, fused_reduce=%d)\n",
+                                 dev, p.major, p.minor,
+                                 strata::ds4::mla_s20::attn_v8_qh_only_enabled() ? 1 : 0,
+                                 strata::ds4::mla_s20::attn_v8_h8_dec_enabled() ? 1 : 0,
+                                 strata::ds4::mla_s20::attn_v8_fused_reduce_enabled() ? 1 : 0);
         known[dev].store(v, std::memory_order_relaxed);
     }
     return v == 2;
@@ -11074,42 +11220,49 @@ static bool attn_v8_split_run(const float* q, const uint16_t* win, const AttnCkv
     const bool graphed_gen = (a.gen != 0 && a.pos_ptr != nullptr && T <= 16);
     if (d != 512 || (a.gen != 0 && !graphed_gen) || heads <= 0 || (heads % 8) != 0 || T < 1 || T > kWin || !attn_v8_now())
         return false;
-    const bool use_h32 = (heads % 32 == 0) && (T >= 16);
-    const bool use_h16 = !use_h32 && (heads % 16 == 0);
-    const int hb = use_h32 ? (heads / 32) : (use_h16 ? (heads / 16) : (heads / 8));
-    const int bk = use_h16 ? 32 : 16;
     int total_max = 0;
     if (graphed_gen) {
         total_max = a.win + a.kcap;
     } else {
         for (int t = 0; t < T; ++t) total_max = std::max(total_max, a.nwin[t] + a.nsel[t]);
     }
-    int S = std::max(1, sm_count() / (hb * T));
-    S = std::min(S, kV8MaxSplits);
-    if (total_max > 0) S = std::min(S, std::max(1, (total_max + bk - 1) / bk));
-    if (S > 1) {
-        if (scr == nullptr || scr->rows == nullptr) {
-            S = 1;
-        } else {
-            const size_t avail_f = ((size_t) scr->max_t * (size_t) scr->cap * (size_t) d) / 2;
-            const size_t per_s_f = (size_t) T * (size_t) heads * (size_t) (d + 2);
-            const int max_s = per_s_f > 0 ? (int) (avail_f / per_s_f) : 1;
-            S = std::min(S, std::max(1, max_s));
-        }
-    }
+    const bool has_scr = (scr != nullptr && scr->rows != nullptr);
+    const size_t avail_f = has_scr ? (((size_t) scr->max_t * (size_t) scr->cap * (size_t) d) / 2) : 0u;
+    const bool has_done = (scr != nullptr && scr->split_done != nullptr);
+    const strata::ds4::mla_s20::V8DispatchPlan plan = strata::ds4::mla_s20::plan_v8_dispatch(
+        heads, T, total_max, sm_count(), avail_f, has_scr, has_done,
+        strata::ds4::mla_s20::attn_v8_h8_dec_enabled(),
+        strata::ds4::mla_s20::attn_v8_fused_reduce_enabled());
+    const int hb = plan.hb;
+    const int S = plan.n_splits;
     float* part_o = S > 1 ? (float*) scr->rows : nullptr;
     float* part_ml = S > 1 ? part_o + (size_t) T * (size_t) S * (size_t) heads * (size_t) d : nullptr;
-    if (use_h32) {
-        strata_ds4_launch(sparse_attn_v8_h32_kernel<true>, dim3(hb, T, S), 512, kV8H32Smem, s, q, win,
-                          nullptr, nullptr, 0, c, sel, sel_stride, a, sink, heads, scale, S, out, part_o, part_ml);
-    } else if (use_h16) {
-        strata_ds4_launch(sparse_attn_v8_h16_kernel<true>, dim3(hb, T, S), 512, kV8H16Smem, s, q, win,
-                          nullptr, nullptr, 0, c, sel, sel_stride, a, sink, heads, scale, S, out, part_o, part_ml);
+    unsigned* done_ptr = plan.fused_reduce ? scr->split_done : nullptr;
+    const bool qh_only = strata::ds4::mla_s20::attn_v8_qh_only_enabled();
+    if (plan.variant == 32) {
+        if (qh_only)
+            strata_ds4_launch((sparse_attn_v8_h32_kernel<true, true>), dim3(hb, T, S), 512, kV8H32QhSmem, s, q, win,
+                              nullptr, nullptr, 0, c, sel, sel_stride, a, sink, heads, scale, S, out, part_o, part_ml, done_ptr);
+        else
+            strata_ds4_launch((sparse_attn_v8_h32_kernel<true, false>), dim3(hb, T, S), 512, kV8H32Smem, s, q, win,
+                              nullptr, nullptr, 0, c, sel, sel_stride, a, sink, heads, scale, S, out, part_o, part_ml, done_ptr);
+    } else if (plan.variant == 16) {
+        if (qh_only)
+            strata_ds4_launch((sparse_attn_v8_h16_kernel<true, true>), dim3(hb, T, S), 512, kV8H16QhSmem, s, q, win,
+                              nullptr, nullptr, 0, c, sel, sel_stride, a, sink, heads, scale, S, out, part_o, part_ml, done_ptr);
+        else
+            strata_ds4_launch((sparse_attn_v8_h16_kernel<true, false>), dim3(hb, T, S), 512, kV8H16Smem, s, q, win,
+                              nullptr, nullptr, 0, c, sel, sel_stride, a, sink, heads, scale, S, out, part_o, part_ml, done_ptr);
     } else {
-        strata_ds4_launch(sparse_attn_v8_h8_kernel<true>, dim3(hb, T, S), 256, kV8H8Smem, s, q, win,
-                          nullptr, nullptr, 0, c, sel, sel_stride, a, sink, heads, scale, S, out, part_o, part_ml);
+        if (qh_only)
+            strata_ds4_launch((sparse_attn_v8_h8_kernel<true, true>), dim3(hb, T, S), 256, kV8H8QhSmem, s, q, win,
+                              nullptr, nullptr, 0, c, sel, sel_stride, a, sink, heads, scale, S, out, part_o, part_ml, done_ptr);
+        else
+            strata_ds4_launch((sparse_attn_v8_h8_kernel<true, false>), dim3(hb, T, S), 256, kV8H8Smem, s, q, win,
+                              nullptr, nullptr, 0, c, sel, sel_stride, a, sink, heads, scale, S, out, part_o, part_ml, done_ptr);
     }
-    if (S > 1) strata_ds4_launch(reduce_v7_split_kernel, dim3(heads, T), kThreads, 0, s, part_o, part_ml, sink, heads, S, out);
+    if (S > 1 && !plan.fused_reduce)
+        strata_ds4_launch(reduce_v7_split_kernel, dim3(heads, T), kThreads, 0, s, part_o, part_ml, sink, heads, S, out);
     return true;
 }
 #endif
@@ -11216,18 +11369,35 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
     }
     if (ckv_fmt == kKvFp4 && a.gen != 0 && (heads % 8) == 0 && attn_v8_now()) {
         const AttnCkv dummy_c{};
-        if ((heads % 32) == 0 && T >= 16)
-            strata_ds4_launch(sparse_attn_v8_h32_kernel<false>, dim3(heads / 32, T, 1), 512, kV8H32Smem, s, q, win,
-                              (const uint8_t*) ckv, cp, ckv_pfx_n, dummy_c, sel, sel_stride, a, sink, heads, scale, 1,
-                              out, nullptr, nullptr);
-        else if ((heads % 16) == 0)
-            strata_ds4_launch(sparse_attn_v8_h16_kernel<false>, dim3(heads / 16, T, 1), 512, kV8H16Smem, s, q, win,
-                              (const uint8_t*) ckv, cp, ckv_pfx_n, dummy_c, sel, sel_stride, a, sink, heads, scale, 1,
-                              out, nullptr, nullptr);
-        else
-            strata_ds4_launch(sparse_attn_v8_h8_kernel<false>, dim3(heads / 8, T, 1), 256, kV8H8Smem, s, q, win,
-                              (const uint8_t*) ckv, cp, ckv_pfx_n, dummy_c, sel, sel_stride, a, sink, heads, scale, 1,
-                              out, nullptr, nullptr);
+        const bool qh_only = strata::ds4::mla_s20::attn_v8_qh_only_enabled();
+        if ((heads % 32) == 0 && T >= 16) {
+            if (qh_only)
+                strata_ds4_launch((sparse_attn_v8_h32_kernel<false, true>), dim3(heads / 32, T, 1), 512, kV8H32QhSmem, s, q, win,
+                                  (const uint8_t*) ckv, cp, ckv_pfx_n, dummy_c, sel, sel_stride, a, sink, heads, scale, 1,
+                                  out, nullptr, nullptr, nullptr);
+            else
+                strata_ds4_launch((sparse_attn_v8_h32_kernel<false, false>), dim3(heads / 32, T, 1), 512, kV8H32Smem, s, q, win,
+                                  (const uint8_t*) ckv, cp, ckv_pfx_n, dummy_c, sel, sel_stride, a, sink, heads, scale, 1,
+                                  out, nullptr, nullptr, nullptr);
+        } else if ((heads % 16) == 0) {
+            if (qh_only)
+                strata_ds4_launch((sparse_attn_v8_h16_kernel<false, true>), dim3(heads / 16, T, 1), 512, kV8H16QhSmem, s, q, win,
+                                  (const uint8_t*) ckv, cp, ckv_pfx_n, dummy_c, sel, sel_stride, a, sink, heads, scale, 1,
+                                  out, nullptr, nullptr, nullptr);
+            else
+                strata_ds4_launch((sparse_attn_v8_h16_kernel<false, false>), dim3(heads / 16, T, 1), 512, kV8H16Smem, s, q, win,
+                                  (const uint8_t*) ckv, cp, ckv_pfx_n, dummy_c, sel, sel_stride, a, sink, heads, scale, 1,
+                                  out, nullptr, nullptr, nullptr);
+        } else {
+            if (qh_only)
+                strata_ds4_launch((sparse_attn_v8_h8_kernel<false, true>), dim3(heads / 8, T, 1), 256, kV8H8QhSmem, s, q, win,
+                                  (const uint8_t*) ckv, cp, ckv_pfx_n, dummy_c, sel, sel_stride, a, sink, heads, scale, 1,
+                                  out, nullptr, nullptr, nullptr);
+            else
+                strata_ds4_launch((sparse_attn_v8_h8_kernel<false, false>), dim3(heads / 8, T, 1), 256, kV8H8Smem, s, q, win,
+                                  (const uint8_t*) ckv, cp, ckv_pfx_n, dummy_c, sel, sel_stride, a, sink, heads, scale, 1,
+                                  out, nullptr, nullptr, nullptr);
+        }
         return;
     }
     if (ckv_fmt == kKvFp4 && a.gen != 0 && a.kcap + a.win <= kV7Max && (heads % 16) == 0 && attn_v7_now()) {
