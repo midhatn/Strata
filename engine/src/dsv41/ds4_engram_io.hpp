@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -39,8 +40,21 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <xmmintrin.h>
+#endif
 
 namespace strata::ds4 {
+
+inline void eg_prefetch_t0(const void* p) {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(p, 0, 3);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T0);
+#else
+    (void) p;
+#endif
+}
 
 inline int64_t now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -636,7 +650,7 @@ public:
             b.left.store(0, std::memory_order_release);
             return;
         }
-        if (th_.empty()) {
+        if (th_.empty() || n <= 256) {
             exec_ram_slice(b, 0, n);
             b.t1.store(now_ns(), std::memory_order_relaxed);
             b.left.store(0, std::memory_order_release);
@@ -942,18 +956,38 @@ public:
     std::mutex mu_;
     std::condition_variable cv_;
     static void exec_ram_slice(EgBatch& b, int i0, int i1) {
+        if (i0 >= i1) return;
         const EgRamLayer& lay = *b.ram_layer;
         const int cols = b.ram_cols;
         const size_t sc_stride = (size_t) b.ram_hd / 32;
         const size_t sc_off = (size_t) cols * b.ram_eg_rb;
+        const bool can_pf = lay.w_ptr != nullptr && lay.w_row_bytes > 0;
+        const bool can_pf_s = lay.fmt == 3 && lay.s_ptr != nullptr && lay.s_row_bytes > 0;
+        constexpr int kPrefetchDist = 16;
+        int t = i0 / cols;
+        int c = i0 % cols;
         for (int idx = i0; idx < i1; ++idx) {
+            if (can_pf && idx + kPrefetchDist < i1) {
+                const int64_t pid = b.ram_ids[(size_t) (idx + kPrefetchDist)];
+                if (pid >= 0 && (uint64_t) pid < lay.n_rows) {
+                    const uint8_t* wp = lay.w_ptr + (uint64_t) pid * (uint64_t) lay.w_row_bytes;
+                    eg_prefetch_t0(wp);
+                    if (lay.w_row_bytes > 64) eg_prefetch_t0(wp + 64);
+                    if (lay.w_row_bytes > 128) eg_prefetch_t0(wp + 128);
+                    if (lay.w_row_bytes > 192) eg_prefetch_t0(wp + 192);
+                    if (can_pf_s) eg_prefetch_t0(lay.s_ptr + (uint64_t) pid * (uint64_t) lay.s_row_bytes);
+                }
+            }
             const int64_t id = b.ram_ids[(size_t) idx];
-            if (id < 0) continue;
-            const int t = idx / cols;
-            const int c = idx % cols;
-            uint8_t* rd0 = b.ram_dst + (size_t) t * b.ram_per;
-            eg_ram_copy_row(lay, id, rd0 + (size_t) c * b.ram_eg_rb, rd0 + sc_off + (size_t) c * sc_stride,
-                            b.ram_eg_rb, b.ram_hd);
+            if (id >= 0) {
+                uint8_t* rd0 = b.ram_dst + (size_t) t * b.ram_per;
+                eg_ram_copy_row(lay, id, rd0 + (size_t) c * b.ram_eg_rb, rd0 + sc_off + (size_t) c * sc_stride,
+                                b.ram_eg_rb, b.ram_hd);
+            }
+            if (++c == cols) {
+                c = 0;
+                ++t;
+            }
         }
     }
     struct Job {
@@ -965,6 +999,82 @@ public:
     bool quit_ = false;
     std::mutex done_mu_;
     std::condition_variable done_cv_;
+};
+
+/// Persistent 1-slot background Engram prefetch worker for chunked prefill (replaces per-chunk std::async
+/// OS thread create/join churn). Safe RAII destructor finishes any in-flight job before joining.
+class EgPrefetcher {
+public:
+    EgPrefetcher() = default;
+    EgPrefetcher(const EgPrefetcher&) = delete;
+    EgPrefetcher& operator=(const EgPrefetcher&) = delete;
+    ~EgPrefetcher() { stop(); }
+
+    void start() {
+        if (th_.joinable()) return;
+        stop_ = false;
+        has_job_ = false;
+        done_ = true;
+        th_ = std::thread([this] { loop(); });
+    }
+
+    void stop() {
+        if (!th_.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_one();
+        th_.join();
+        has_job_ = false;
+        done_ = true;
+    }
+
+    void submit(std::function<void()> fn) {
+        if (!th_.joinable()) start();
+        wait();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            job_ = std::move(fn);
+            done_ = false;
+            has_job_ = true;
+        }
+        cv_.notify_one();
+    }
+
+    void wait() {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&] { return done_; });
+    }
+
+private:
+    void loop() {
+        for (;;) {
+            std::function<void()> fn;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return stop_ || has_job_; });
+                if (stop_ && !has_job_) return;
+                fn = std::move(job_);
+                job_ = nullptr;
+                has_job_ = false;
+            }
+            if (fn) fn();
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                done_ = true;
+            }
+            cv_.notify_one();
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::thread th_;
+    std::function<void()> job_;
+    bool stop_ = false;
+    bool has_job_ = false;
+    bool done_ = true;
 };
 
 }  // namespace strata::ds4

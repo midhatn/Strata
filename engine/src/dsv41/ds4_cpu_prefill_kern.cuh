@@ -41,6 +41,43 @@ inline int lookup_prefill_stage_val(const int vals[8], int n, int grp, int fallb
     return fallback;
 }
 
+/// Resolve global light-expert CPU prefill threshold: DS4_PREFILL_CPU_MAX takes precedence over alias DS4_PROMPT_CPU_LIGHT.
+inline int parse_prefill_cpu_max_env(const char* primary_val, const char* alias_val) {
+    if (primary_val != nullptr && *primary_val != '\0') return std::max(0, std::atoi(primary_val));
+    if (alias_val != nullptr && *alias_val != '\0') return std::max(0, std::atoi(alias_val));
+    return 0;
+}
+
+inline int prefill_cpu_env_max() {
+    return parse_prefill_cpu_max_env(std::getenv("DS4_PREFILL_CPU_MAX"), std::getenv("DS4_PROMPT_CPU_LIGHT"));
+}
+
+/// Minimum host-resident cold experts a layer must carry before activating CPU prefill D2H (DS4_PREFILL_CPU_MIN_HOST;
+/// default 0 honors explicit opt-in on all host-bearing layers; setting e.g. 24 targets only heavy cold-tail stages).
+inline int prefill_cpu_env_min_host() {
+    const char* v = std::getenv("DS4_PREFILL_CPU_MIN_HOST");
+    return v != nullptr ? std::max(0, std::atoi(v)) : 0;
+}
+
+/// Dispatch weighted reduction for one touched prefill token row using caller's SIMD reducer
+/// (e.g. gg::iq_cpu_reduce_weighted) with zero heap allocations for count <= 32.
+template <class ReduceFn>
+inline void prefill_cpu_reduce_row(float* dst, const float* yd_base, int dim, const int* row_slot,
+                                   const float* row_wt, int a, int b, const ReduceFn& reduce_fn) {
+    const int n = b - a;
+    if (n <= 0 || dim <= 0) return;
+    constexpr int kStack = 32;
+    if (n <= kStack) {
+        const float* ys[kStack];
+        for (int k = 0; k < n; ++k) ys[k] = yd_base + (size_t) row_slot[(size_t) (a + k)] * (size_t) dim;
+        reduce_fn(dst, ys, row_wt + a, n, dim);
+        return;
+    }
+    std::vector<const float*> ys((size_t) n);
+    for (int k = 0; k < n; ++k) ys[(size_t) k] = yd_base + (size_t) row_slot[(size_t) (a + k)] * (size_t) dim;
+    reduce_fn(dst, ys.data(), row_wt + a, n, dim);
+}
+
 /// 3-level priority mutex (0 = highest, 2 = lowest) serializing CPU pool bursts across PP stages.
 struct PrefillPrioMutex {
     std::mutex mu;

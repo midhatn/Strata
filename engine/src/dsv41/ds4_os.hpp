@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -934,6 +935,27 @@ inline void* huge_alloc(size_t bytes, size_t* got = nullptr) {
 #endif
 }
 
+/// Whether Linux MADV_HUGEPAGE is safe to issue (skips when THP defrag is [madvise]/[always]/[defer+madvise]
+/// to prevent synchronous kernel compaction stalls on fragmented RAM; STRATA_DS4_THP=1/0 overrides).
+inline bool thp_madvise_allowed() {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    static const bool ok = [] {
+        if (const char* e = std::getenv("STRATA_DS4_THP")) return std::atoi(e) != 0;
+        std::FILE* f = std::fopen("/sys/kernel/mm/transparent_hugepage/defrag", "r");
+        if (!f) return true;
+        char buf[128] = {};
+        const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+        std::fclose(f);
+        const std::string s(buf, n);
+        return s.find("[madvise]") == std::string::npos && s.find("[always]") == std::string::npos &&
+               s.find("[defer+madvise]") == std::string::npos;
+    }();
+    return ok;
+#else
+    return false;
+#endif
+}
+
 /// Anonymous memory on NUMA node `node` of `nodes` (node < 0 or nodes < 2: wherever the first touch puts it), on huge
 /// pages where the OS gives them; nullptr if it cannot be had.
 inline void* anon_alloc(size_t bytes, int node, int nodes) {
@@ -946,21 +968,7 @@ inline void* anon_alloc(size_t bytes, int node, int nodes) {
     void* m = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (m == MAP_FAILED) return nullptr;
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-    // Skip MADV_HUGEPAGE when Linux THP defrag is [madvise]/[always]/[defer+madvise]: on long-uptime servers
-    // with fragmented RAM, MADV_HUGEPAGE triggers synchronous kernel compaction across all copy threads
-    // (dropping 80 GB load from ~5 GB/s down to ~40 MB/s). Allow opt-in via STRATA_DS4_THP=1.
-    static const bool thp_madvise_ok = [] {
-        if (const char* e = std::getenv("STRATA_DS4_THP")) return std::atoi(e) != 0;
-        std::FILE* f = std::fopen("/sys/kernel/mm/transparent_hugepage/defrag", "r");
-        if (!f) return true;
-        char buf[128] = {};
-        const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
-        std::fclose(f);
-        const std::string s(buf, n);
-        return s.find("[madvise]") == std::string::npos && s.find("[always]") == std::string::npos &&
-               s.find("[defer+madvise]") == std::string::npos;
-    }();
-    if (thp_madvise_ok) madvise(m, bytes, MADV_HUGEPAGE);
+    if (thp_madvise_allowed()) madvise(m, bytes, MADV_HUGEPAGE);
 #elif defined(MADV_HUGEPAGE)
     madvise(m, bytes, MADV_HUGEPAGE);
 #endif
@@ -1017,6 +1025,62 @@ inline void anon_free(void* p, size_t bytes) {
 #endif
 }
 
+/// 2 MiB-aligned anonymous host buffer backed by Linux Transparent Huge Pages (MADV_HUGEPAGE) and pre-faulted
+/// BEFORE cudaHostRegister so GPU sysmem / IOMMU PTEs keep 2 MiB compound pages (512x fewer TLB entries) and
+/// multi-GB pinned buffers fit in CPU 2 MiB STLB. Returns ptr == nullptr when < 2 MiB, non-Linux, or disabled.
+struct ThpBuf {
+    void* raw = nullptr;
+    size_t raw_bytes = 0;
+    void* ptr = nullptr;
+    size_t pin_bytes = 0;
+};
+
+/// Whether THP-backed pinned host allocation is enabled (DS4_PIN_THP=0 disables; =1 forces; default: thp_madvise_allowed()).
+inline bool pin_thp_enabled() {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    static const bool on = [] {
+        if (const char* e = std::getenv("DS4_PIN_THP")) return std::atoi(e) != 0;
+        return thp_madvise_allowed();
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
+inline ThpBuf thp_alloc(size_t bytes, bool force = false) {
+    ThpBuf b;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    constexpr size_t kHp = (size_t) 2 << 20;
+    if (bytes < kHp || (!force && !pin_thp_enabled())) return b;
+    if (bytes > std::numeric_limits<size_t>::max() - 2 * kHp) return b;
+    const size_t pin_len = (bytes + kHp - 1) & ~(kHp - 1);
+    const size_t raw_len = pin_len + kHp;
+    void* raw = ::mmap(nullptr, raw_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) return b;
+    const uintptr_t aligned = ((uintptr_t) raw + (kHp - 1)) & ~(uintptr_t) (kHp - 1);
+    uint8_t* p = reinterpret_cast<uint8_t*>(aligned);
+    (void) ::madvise(p, pin_len, MADV_HUGEPAGE);
+    // Fault every 2 MiB compound page BEFORE cudaHostRegister pins the range.
+    for (size_t off = 0; off < pin_len; off += kHp) p[off] = 0;
+    b.raw = raw;
+    b.raw_bytes = raw_len;
+    b.ptr = p;
+    b.pin_bytes = pin_len;
+#else
+    (void) bytes;
+    (void) force;
+#endif
+    return b;
+}
+
+inline void thp_free(ThpBuf& b) {
+#if !defined(_WIN32)
+    if (b.raw != nullptr && b.raw_bytes > 0) ::munmap(b.raw, b.raw_bytes);
+#endif
+    b = ThpBuf{};
+}
+
 /// The calling thread, or `t`, on logical CPU `cpu` (Windows: the first 64 CPUs, processor group 0).
 inline void pin_self(int cpu) {
 #if defined(_WIN32)
@@ -1036,6 +1100,51 @@ inline void pin_thread(std::thread& t, int cpu) {
     CPU_ZERO(&set);
     CPU_SET(cpu, &set);
     pthread_setaffinity_np(t.native_handle(), sizeof(set), &set);
+#endif
+}
+
+/// Restrict the calling thread (or `t`) to a set of logical CPUs (e.g. a NUMA socket's L0-isolated dispatch cores).
+inline void pin_self_mask(const std::vector<int>& cpus) {
+    if (cpus.empty()) return;
+#if defined(_WIN32)
+    DWORD_PTR mask = 0;
+    for (int cpu : cpus)
+        if (cpu >= 0 && cpu < 64) mask |= (DWORD_PTR) 1 << cpu;
+    if (mask != 0) SetThreadAffinityMask(GetCurrentThread(), mask);
+#elif defined(__APPLE__)
+    (void) cpus;
+#else
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    int n = 0;
+    for (int cpu : cpus)
+        if (cpu >= 0 && cpu < CPU_SETSIZE) {
+            CPU_SET(cpu, &set);
+            ++n;
+        }
+    if (n > 0) sched_setaffinity(0, sizeof set, &set);
+#endif
+}
+inline void pin_thread_mask(std::thread& t, const std::vector<int>& cpus) {
+    if (cpus.empty()) return;
+#if defined(_WIN32)
+    DWORD_PTR mask = 0;
+    for (int cpu : cpus)
+        if (cpu >= 0 && cpu < 64) mask |= (DWORD_PTR) 1 << cpu;
+    if (mask != 0) SetThreadAffinityMask((HANDLE) t.native_handle(), mask);
+#elif defined(__APPLE__)
+    (void) t;
+    (void) cpus;
+#else
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    int n = 0;
+    for (int cpu : cpus)
+        if (cpu >= 0 && cpu < CPU_SETSIZE) {
+            CPU_SET(cpu, &set);
+            ++n;
+        }
+    if (n > 0) pthread_setaffinity_np(t.native_handle(), sizeof(set), &set);
 #endif
 }
 
@@ -1129,6 +1238,110 @@ inline Commit commit() {
     }
 #endif
     return c;
+}
+
+/// NUMA node owning a PCI device (Linux: `/sys/bus/pci/devices/<bdf>/numa_node`; returns -1 if unknown or non-Linux).
+/// Accepts standard `cudaDeviceGetPCIBusId` strings (`0000:18:00.0` or `18:00.0`, case-insensitive).
+inline int pci_numa_node(const char* pci_bus_id) {
+#if defined(__linux__)
+    if (pci_bus_id == nullptr || pci_bus_id[0] == '\0') return -1;
+    std::string bdf;
+    bdf.reserve(16);
+    for (const char* p = pci_bus_id; *p != '\0'; ++p) {
+        const unsigned char ch = (unsigned char) *p;
+        if (ch == '/' || ch == '\\') return -1;
+        bdf.push_back((ch >= 'A' && ch <= 'Z') ? (char) (ch + ('a' - 'A')) : (char) ch);
+    }
+    if (bdf.find("..") != std::string::npos) return -1;
+    if (bdf.size() == 7 && bdf[2] == ':' && bdf[5] == '.') bdf = "0000:" + bdf;
+    const std::string path = "/sys/bus/pci/devices/" + bdf + "/numa_node";
+    std::FILE* f = std::fopen(path.c_str(), "r");
+    if (f == nullptr) return -1;
+    int node = -1;
+    const int ok = std::fscanf(f, "%d", &node);
+    std::fclose(f);
+    return (ok == 1 && node >= 0) ? node : -1;
+#else
+    (void) pci_bus_id;
+    return -1;
+#endif
+}
+
+/// Per-socket physical-core isolation plan keeping reserved cores (and all of their SMT/HT siblings) strictly out
+/// of AVX-512 CPU-expert pools & serve_lane so GPU host dispatch and server threads remain at L0 turbo frequency.
+struct L0IsolationPlan {
+    std::vector<std::vector<Core>> worker_nodes;   // non-reserved physical cores per NUMA node
+    std::vector<std::vector<int>> reserved_cpus;   // reserved L0 logical CPUs (incl. HT siblings) per NUMA node
+    int svc_cpu = -1;                              // first worker core on node 0 (NEVER an L0 reserved core)
+    int reserved_phys_cores = 0;                   // total physical cores reserved across all NUMA nodes
+    int worker_phys_cores = 0;                     // total physical cores kept for worker pools
+};
+
+/// Physical cores reserved per NUMA socket for L0 host dispatch (STRATA_DS4_LANE_FREE; default 2, 0 disables).
+inline int l0_lane_free_setting() {
+    const char* e = std::getenv("STRATA_DS4_LANE_FREE");
+    return e != nullptr ? std::max(0, std::atoi(e)) : 2;
+}
+
+/// Whether GPU host-dispatch Worker threads pin to their local NUMA socket's reserved L0 CPUs (DS4_PIN_DISPATCH=0 disables).
+inline bool l0_pin_dispatch_enabled() {
+    const char* e = std::getenv("DS4_PIN_DISPATCH");
+    return e == nullptr || std::atoi(e) != 0;
+}
+
+/// Partition each NUMA socket's physical cores into [0..take_res) reserved L0 cores (all HT siblings kept off
+/// AVX-512 pools) and [take_res..N) worker cores. Preserves >= 4 worker physical cores per socket (0 reserved
+/// on <= 4-core sockets, when free_per_node <= 0, or when cpu_threads_opt > 0 overrides worker topology).
+inline L0IsolationPlan plan_l0_isolation(const std::vector<std::vector<Core>>& nodes, int free_per_node,
+                                         int cpu_threads_opt = 0) {
+    L0IsolationPlan plan;
+    plan.worker_nodes.resize(nodes.size());
+    plan.reserved_cpus.resize(nodes.size());
+    const bool enable = free_per_node > 0 && cpu_threads_opt <= 0;
+    for (size_t ni = 0; ni < nodes.size(); ++ni) {
+        const auto& nd = nodes[ni];
+        const int n_phys = (int) nd.size();
+        const int take_res = enable ? std::min(free_per_node, std::max(0, n_phys - 4)) : 0;
+        for (int i = 0; i < n_phys; ++i) {
+            if (i < take_res) {
+                for (int c : nd[(size_t) i].cpus) plan.reserved_cpus[ni].push_back(c);
+                ++plan.reserved_phys_cores;
+            } else {
+                plan.worker_nodes[ni].push_back(nd[(size_t) i]);
+                ++plan.worker_phys_cores;
+            }
+        }
+    }
+    for (const auto& wn : plan.worker_nodes) {
+        for (const Core& co : wn) {
+            if (!co.cpus.empty()) {
+                plan.svc_cpu = co.cpus[0];
+                return plan;
+            }
+        }
+    }
+    for (const auto& nd : nodes) {
+        for (const Core& co : nd) {
+            if (!co.cpus.empty()) {
+                plan.svc_cpu = co.cpus[0];
+                return plan;
+            }
+        }
+    }
+    return plan;
+}
+
+/// Select the local NUMA socket's reserved L0 dispatch CPUs for a GPU (falling back to the first non-empty node).
+inline const std::vector<int>& l0_dispatch_cpus(const L0IsolationPlan& plan, int pci_node) {
+    static const std::vector<int> kEmpty;
+    if (plan.reserved_cpus.empty()) return kEmpty;
+    if (pci_node >= 0 && (size_t) pci_node < plan.reserved_cpus.size() &&
+        !plan.reserved_cpus[(size_t) pci_node].empty()) {
+        return plan.reserved_cpus[(size_t) pci_node];
+    }
+    for (const auto& v : plan.reserved_cpus)
+        if (!v.empty()) return v;
+    return kEmpty;
 }
 
 }  // namespace strata::ds4::os

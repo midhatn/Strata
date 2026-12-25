@@ -36,6 +36,9 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
                     float* const* ff, int r0, int r1, float limit);
 /// out[t][r] = down_r . hq[t] for rows [r0, r1).
 void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1);
+/// Weighted expert-output reduction: dst[e] = sum_{k=0..n-1} ws[k] * ys[k][e] for e in [0, dim) (zeroes dst if n <= 0).
+/// Uses AVX-512F+FMA on capable x86-64 CPUs with portable scalar fallback.
+void iq_cpu_reduce_weighted(float* dst, const float* const* ys, const float* ws, int n, int dim);
 /// The trellis types (ds4_iq.cuh's is_tq; ds4_tq_cpu.cpp, Strata's tq_cpu kernels): the same four calls, reached from the
 /// iq_cpu_* ones above for those types (their activations: F32 scale a 32 values, then the int8 values).
 bool tq_cpu_type(int type);

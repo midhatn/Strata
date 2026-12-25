@@ -7,10 +7,10 @@
 namespace strata::ds4 {
 
 inline constexpr int kLaneWaveDefaultRows = 64;
-inline constexpr int kLaneWaveMaxNe = 2;
+inline constexpr int kLaneWaveMaxNe = 4;
 
 inline bool lane_wave_enabled(const char* env_val) {
-    return env_val != nullptr && std::strcmp(env_val, "1") == 0;
+    return env_val == nullptr || std::strcmp(env_val, "0") != 0;
 }
 
 /// Choose a row-block size r (a multiple of `unit` in [unit, max_r]) minimizing the parallel wave critical path

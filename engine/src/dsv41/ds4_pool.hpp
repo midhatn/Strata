@@ -6,6 +6,7 @@
 // of the current one; idle workers spin for a while, then sleep on a condition variable.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -13,6 +14,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -80,36 +82,44 @@ public:
     }
     void wait() {
         if (n_ <= 0) return;
-        for (int sp = 0; done_.load(std::memory_order_acquire) < n_; ++sp) { if (sp < 2048) cpu_relax(); else std::this_thread::yield(); }
+        for (int sp = 0; done_.load(std::memory_order_acquire) < n_; ++sp) {
+            if (sp < 16384) cpu_relax();
+            else std::this_thread::yield();
+        }
         n_ = 0;
     }
 
 private:
     void work(uint64_t g) {
+        int local_done = 0;
         for (;;) {
             uint64_t t = ticket_.load(std::memory_order_acquire);
-            if ((t >> 32) != g) return;
+            if ((t >> 32) != g) break;
             const int n = total_.load(std::memory_order_acquire);
-            if ((int) (t & 0xffffffffu) >= n) return;
+            if ((int) (t & 0xffffffffu) >= n) break;
             if (!ticket_.compare_exchange_weak(t, t + 1, std::memory_order_acq_rel)) continue;
             (*fn_)((int) (t & 0xffffffffu));
-            done_.fetch_add(1, std::memory_order_acq_rel);
+            ++local_done;
         }
+        if (local_done > 0) done_.fetch_add(local_done, std::memory_order_release);
     }
     void loop() {
         uint64_t seen = 0;   // (gen_ at construction: a batch start()ed before this thread first ran is still new)
         for (;;) {
             const auto t0 = std::chrono::steady_clock::now();
             uint64_t g;
+            uint32_t spins = 0;
             for (;;) {
                 g = gen_.load(std::memory_order_acquire);
                 if (g != seen || quit_.load(std::memory_order_relaxed)) break;
                 cpu_relax();
-                if (std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(spin_us_)) {
+                if ((++spins & 0xffu) == 0u &&
+                    std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(spin_us_)) {
                     std::unique_lock<std::mutex> lk(mu_);
                     sleeping_.fetch_add(1);
                     cv_.wait(lk, [&] { return gen_.load() != seen || quit_.load(); });
                     sleeping_.fetch_sub(1);
+                    spins = 0;
                 }
             }
             if (quit_.load()) return;
@@ -131,6 +141,47 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
 };
+
+/// Execute fn(0..n-1) across all NUMA pools proportionally by active worker count (calling thread helps pools[0]).
+/// Falls back to pools[0]->run() when single-pool, when secondary pools have 0 workers, or when n is small enough
+/// that one socket finishes faster than cross-socket wakeup overhead.
+template <class Fn>
+inline void run_all_pools(const std::vector<std::unique_ptr<Pool>>& pools, int n, const Fn& fn) {
+    if (n <= 0 || pools.empty()) return;
+    const size_t np = pools.size();
+    if (np == 1 || n < pools[0]->size() * 2) {
+        pools[0]->run(n, fn);
+        return;
+    }
+    int total_w = 0;
+    std::vector<int> w(np, 0);
+    for (size_t i = 0; i < np; ++i) {
+        w[i] = (i == 0) ? std::max(1, pools[i]->size()) : std::max(0, pools[i]->size() - 1);
+        total_w += w[i];
+    }
+    if (total_w <= w[0]) {
+        pools[0]->run(n, fn);
+        return;
+    }
+    std::vector<int> off(np + 1, 0);
+    int acc_w = 0;
+    for (size_t i = 0; i < np; ++i) {
+        acc_w += w[i];
+        off[i + 1] = (i + 1 == np) ? n : (int) (((int64_t) n * acc_w) / total_w);
+    }
+    std::vector<std::function<void(int)>> funcs(np);
+    for (size_t i = 0; i < np; ++i) {
+        const int base = off[i];
+        const int cnt = off[i + 1] - base;
+        if (cnt > 0) {
+            funcs[i] = [&fn, base](int j) { fn(base + j); };
+            pools[i]->start(cnt, funcs[i]);
+        }
+    }
+    if (off[1] > off[0]) pools[0]->help();
+    for (size_t i = 0; i < np; ++i)
+        if (off[i + 1] > off[i]) pools[i]->wait();
+}
 
 /// (DS4_FLOW_DOWN_PART) rows [0, rows) of a matrix `pitch` bytes a row: each row's bytes [off, off + len) moved to the
 /// front of the same buffer, side by side (row r to r * len). Safe in place because len <= pitch.
@@ -190,14 +241,27 @@ public:
     }
     void wait_any(int us) {
         std::unique_lock<std::mutex> lk(done_mu_);
-        const uint64_t seen = done_;
-        done_cv_.wait_for(lk, std::chrono::microseconds(us), [&] { return done_ != seen; });
+        const uint64_t seen = done_.load(std::memory_order_acquire);
+        waiters_.fetch_add(1, std::memory_order_seq_cst);
+        done_cv_.wait_for(lk, std::chrono::microseconds(us), [&] {
+            return done_.load(std::memory_order_seq_cst) != seen;
+        });
+        waiters_.fetch_sub(1, std::memory_order_relaxed);
     }
     double busy_ms() const { return busy_us_.load(std::memory_order_relaxed) / 1000.0; }
     uint64_t direct_bytes() const { return direct_.load(std::memory_order_relaxed); }
     uint64_t buffered_bytes() const { return buffered_.load(std::memory_order_relaxed); }
 
 private:
+    void notify_done() {
+        done_.fetch_add(1, std::memory_order_seq_cst);
+        if (waiters_.load(std::memory_order_seq_cst) > 0) {
+            {
+                std::lock_guard<std::mutex> lk(done_mu_);
+            }
+            done_cv_.notify_all();
+        }
+    }
     void loop() {
 #if defined(_WIN32)
         if (std::getenv("DS4_IO_PRIO") != nullptr) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);   // (a read in flight is the lane's critical path)
@@ -215,18 +279,22 @@ private:
             if (j.cancel != nullptr && j.cancel->load(std::memory_order_acquire)) {   // (dropped unread)
                 if (j.bad != nullptr) j.bad->store(true, std::memory_order_release);
                 if (j.left != nullptr) j.left->fetch_sub(1, std::memory_order_acq_rel);
-                {
-                    std::lock_guard<std::mutex> lk(done_mu_);
-                    ++done_;
-                }
-                done_cv_.notify_all();
+                notify_done();
                 continue;
             }
             const auto t0 = std::chrono::steady_clock::now();
             const uint64_t lead = j.off % os::kDirectAlign;
             bool ok = false;
+            bool compacted_in_copy = false;
             if (j.mem != nullptr) {
-                std::memcpy(j.dst, j.mem, (size_t) j.len);
+                if (j.crows > 0 && j.mem != j.dst) {
+                    // Single-pass strided row compaction directly from RAM into staging (avoids full copy + in-place memmove).
+                    for (size_t r = 0; r < j.crows; ++r)
+                        std::memcpy(j.dst + r * j.clen, j.mem + r * j.cpitch + j.coff, j.clen);
+                    compacted_in_copy = true;
+                } else {
+                    std::memcpy(j.dst, j.mem, (size_t) j.len);
+                }
                 ok = true;
             } else if (j.exact) {
                 // unbuffered through a bounce buffer (the disk reads aligned spans), then the bytes to where they belong
@@ -253,7 +321,7 @@ private:
             }
             const auto t_rd = std::chrono::steady_clock::now();
             if (ok && j.keep != nullptr && j.mem == nullptr) std::memmove(j.keep, j.exact ? j.dst : j.dst + lead, (size_t) j.len);   // (keep may overlap dst: the store reads in place and moves up)
-            if (ok && j.crows > 0) compact_rows((j.mem != nullptr || j.exact) ? j.dst : j.dst + lead, j.crows, j.cpitch, j.coff, j.clen);
+            if (ok && j.crows > 0 && !compacted_in_copy) compact_rows((j.mem != nullptr || j.exact) ? j.dst : j.dst + lead, j.crows, j.cpitch, j.coff, j.clen);
             {
                 static const bool stats = std::getenv("DS4_IO_STATS") != nullptr;
                 if (stats && j.mem == nullptr && j.cancel == nullptr) {   // (demand reads only)
@@ -271,18 +339,15 @@ private:
                                std::memory_order_relaxed);
             if (!ok && j.bad != nullptr) j.bad->store(true, std::memory_order_release);
             if (j.left != nullptr) j.left->fetch_sub(1, std::memory_order_acq_rel);
-            {
-                std::lock_guard<std::mutex> lk(done_mu_);
-                ++done_;
-            }
-            done_cv_.notify_all();
+            notify_done();
         }
     }
     std::vector<std::thread> th_;
     std::mutex mu_, done_mu_;
     std::condition_variable cv_, done_cv_;
     std::deque<Job> q_, ql_;
-    uint64_t done_ = 0;
+    std::atomic<uint64_t> done_{0};
+    std::atomic<int> waiters_{0};
     bool quit_ = false;
     std::atomic<uint64_t> busy_us_{0}, direct_{0}, buffered_{0};
     std::atomic<uint64_t> st_n_{0}, st_q_{0}, st_r_{0}, st_m_{0}, st_b_{0};   // DS4_IO_STATS: jobs, queue wait / read / copy us, bytes
