@@ -4,9 +4,12 @@
 //            wp.nrow > 0 stage-graph replay policy (DS4_FSG_MULTI)
 //   - S20-C: Yield-safe long-prefill marks guard & short-prefill cut-through
 //            (DS4_INTERLEAVE_YIELD_MARKS, DS4_INTERLEAVE_ALONE_PIECE)
+//   - S21-A: Restore-point-safe YOCO `after` forwarding & interleaved piece promotion
+//            (DS4_INTERLEAVE_YOCO_AFTER, DS4_INTERLEAVE_YOCO_PIECE, DS4_INTERLEAVE_YOCO_MIN_REM)
 #pragma once
 
 #include <algorithm>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -266,11 +269,18 @@ inline int safe_perturb_token_id(int base_tok, int k, int special_floor = 128000
 struct PrefillCutCfg {
     bool yield_over_marks = true;   // DS4_INTERLEAVE_YIELD_MARKS (1: keep yield_fn armed on long prefills)
     int alone_piece_cap = 0;        // DS4_INTERLEAVE_ALONE_PIECE (0: full prompt w/ yield_fn; >0 caps alone piece)
+    bool yoco_after = true;         // DS4_INTERLEAVE_YOCO_AFTER (1: pass remaining `after` to Model::feed & promote YOCO piece)
+    int yoco_piece_tok = 2048;      // DS4_INTERLEAVE_YOCO_PIECE (min interleaved piece > kYocoMin=1024 so YOCO skip activates; 0=off)
+    int yoco_min_rem = 4096;        // DS4_INTERLEAVE_YOCO_MIN_REM (min remaining tokens to next mark/end for YOCO piece promotion)
 
     static PrefillCutCfg from_env() {
         PrefillCutCfg c;
         c.yield_over_marks = env_int("DS4_INTERLEAVE_YIELD_MARKS", 1) != 0;
         c.alone_piece_cap = std::max(0, env_int("DS4_INTERLEAVE_ALONE_PIECE", 0));
+        c.yoco_after = env_int("DS4_INTERLEAVE_YOCO_AFTER", 1) != 0;
+        const int yp = env_int("DS4_INTERLEAVE_YOCO_PIECE", 2048);
+        c.yoco_piece_tok = (yp <= 0) ? 0 : std::clamp(yp, 1025, 16384);
+        c.yoco_min_rem = std::clamp(env_int("DS4_INTERLEAVE_YOCO_MIN_REM", 4096), 2048, 65536);
         return c;
     }
 
@@ -279,6 +289,21 @@ struct PrefillCutCfg {
         return cfg;
     }
 };
+
+// Compute restore-point-safe `after` count for Model::feed(..., after):
+// tokens still remaining after [done, done + n) before the next restore-point cut (or prompt end).
+// Returning 0 whenever done + n reaches `stop_pos` preserves bit-exact 40-layer sliding-window state
+// at every m.mark() and at prompt end, while enabling YOCO skip on interior interleaved chunks.
+inline int compute_feed_after(size_t done,
+                              size_t n,
+                              size_t stop_pos,
+                              bool yoco_after_enabled = PrefillCutCfg::get().yoco_after) {
+    if (!yoco_after_enabled) return 0;
+    const size_t end_pos = done + n;
+    if (stop_pos <= end_pos) return 0;
+    const size_t rem = stop_pos - end_pos;
+    return static_cast<int>(std::min<size_t>(rem, static_cast<size_t>(INT_MAX)));
+}
 
 // Decide whether prompt_piece() may coalesce interior cuts into an unyielding feed_marks()
 // call. Because prompt_piece() clears yield_to=nullptr when inner marks are non-empty,
@@ -304,8 +329,11 @@ struct ReadTurnPlan {
 // Compute effective (piece, yield) for read_turn_next():
 // - Alone: run full prompt (or alone_piece_cap when explicitly configured) with yield=true
 //   so solo YOCO prefill throughput is preserved while newly arriving short prompts cut in.
-// - Non-alone: run read_piece, and also arm yield=true whenever read_piece spans >1 prompt
-//   chunk on a long prefill so short prompts arriving mid-piece cut through immediately.
+// - Non-alone: when a long prefill has enough tokens before the next restore point/end
+//   (seg_rem >= max(yoco_min_rem, yoco_piece_tok)), promote read_piece (e.g. 1024 <= kYocoMin)
+//   to yoco_piece_tok (default 2048) so forward_chunks() activates YOCO skip (n-1 >= kYocoMin=1024),
+//   pipelines 2 subchunks under DS4_2PASS_SUBCHUNK=1024, and halves borrow_begin/borrow_end H2D
+//   restores. Arm yield=true on promoted/multi-chunk pieces so new short SSE prompts still cut in.
 inline ReadTurnPlan plan_read_turn(size_t prompt_len,
                                    size_t rem_toks,
                                    size_t read_piece,
@@ -313,7 +341,8 @@ inline ReadTurnPlan plan_read_turn(size_t prompt_len,
                                    bool alone,
                                    bool interleave_enabled,
                                    int interleave_min_rem,
-                                   const PrefillCutCfg& cfg = PrefillCutCfg::get()) {
+                                   const PrefillCutCfg& cfg = PrefillCutCfg::get(),
+                                   size_t rem_to_stop = 0) {
     ReadTurnPlan p;
     if (alone) {
         p.piece = (interleave_enabled && cfg.alone_piece_cap > 0 &&
@@ -324,10 +353,20 @@ inline ReadTurnPlan plan_read_turn(size_t prompt_len,
         return p;
     }
     p.piece = read_piece;
-    const bool multi_chunk = prompt_chunk > 0 && read_piece > static_cast<size_t>(prompt_chunk);
+    const size_t seg_rem = (rem_to_stop > 0) ? std::min(rem_toks, rem_to_stop) : rem_toks;
+    bool promoted_yoco = false;
+    if (interleave_enabled && cfg.yoco_after && cfg.yoco_piece_tok > 1024 && prompt_chunk > 0) {
+        const size_t target = static_cast<size_t>(cfg.yoco_piece_tok);
+        const size_t yoco_floor = std::max(static_cast<size_t>(cfg.yoco_min_rem), target);
+        if (seg_rem >= yoco_floor && target > p.piece) {
+            p.piece = target;
+            promoted_yoco = true;
+        }
+    }
+    const bool multi_chunk = prompt_chunk > 0 && p.piece > static_cast<size_t>(prompt_chunk);
     const bool long_rem = interleave_enabled && interleave_min_rem > 0 &&
                           rem_toks >= static_cast<size_t>(interleave_min_rem);
-    p.yield = cfg.yield_over_marks && multi_chunk && long_rem;
+    p.yield = cfg.yield_over_marks && ((multi_chunk && long_rem) || promoted_yoco);
     return p;
 }
 

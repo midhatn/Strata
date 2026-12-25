@@ -1806,15 +1806,20 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     if (!pic) prefix_keep((size_t) cuts[0].pos);
                 }
             } else if (fin && last_window) {
-                ok = (n < 2 || m.feed(r.ids.data() + done, (int) n - 1, 0, err));
+                const int lw_after = strata::ds4::s20::compute_feed_after(done, n > 0 ? n - 1 : 0u, total);
+                ok = (n < 2 || m.feed(r.ids.data() + done, (int) n - 1, 0, err, lw_after));
                 if (ok && n >= 2 && (size_t) m.fed() < n - 1) took = (size_t) m.fed();
                 else {
                     if (ok) m.checkpoint(1);
                     ok = ok && m.feed(r.ids.data() + done + n - 1, 1, 1, err);
                 }
             } else {
+                const size_t stop_pos = (next_cut < cuts.size() && (size_t) cuts[next_cut].pos < total)
+                                            ? (size_t) cuts[next_cut].pos
+                                            : total;
+                const int feed_after = strata::ds4::s20::compute_feed_after(done, n, stop_pos);
                 ok = fin ? m.feed_mark(r.ids.data() + done, (int) n, 1, 1, err)
-                         : m.feed(r.ids.data() + done, (int) n, 0, err);
+                         : m.feed(r.ids.data() + done, (int) n, 0, err, feed_after);
                 if (ok) took = (size_t) m.fed();
             }
             m.set_yield(nullptr);
@@ -3646,10 +3651,17 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 read_line.pop_front();
             }
             const bool alone = read_line.empty() && !answering;
+            while (a->P.next_cut < a->P.cuts.size() && (size_t) a->P.cuts[a->P.next_cut].pos <= a->P.done)
+                ++a->P.next_cut;
             const size_t a_rem = a->r.ids.size() > a->P.done ? a->r.ids.size() - a->P.done : 0u;
+            const size_t a_stop = (a->P.next_cut < a->P.cuts.size() && (size_t) a->P.cuts[a->P.next_cut].pos < a->r.ids.size())
+                                      ? (size_t) a->P.cuts[a->P.next_cut].pos
+                                      : a->r.ids.size();
+            const size_t a_rem_stop = a_stop > a->P.done ? a_stop - a->P.done : 0u;
             const auto rt_plan = strata::ds4::s20::plan_read_turn(
                 a->r.ids.size(), a_rem, read_piece, m.prompt_chunk(), alone,
-                interleave.cfg.enabled(), interleave.cfg.min_rem);
+                interleave.cfg.enabled(), interleave.cfg.min_rem,
+                strata::ds4::s20::PrefillCutCfg::get(), a_rem_stop);
             if (!a->done) read_turn(*a, rt_plan.piece, rt_plan.yield);
             if (a->reading && !a->done) read_line.push_back(a);
         };

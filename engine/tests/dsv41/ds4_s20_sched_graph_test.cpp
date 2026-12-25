@@ -181,14 +181,41 @@ void test_s20_c_prefill_cut_through() {
         const auto ps = plan_read_turn(2941, 23, 1024, 2048, true, true, 8192, cap_cfg);
         CHECK(ps.piece == 2941 && ps.yield, "alone_piece_cap does not shrink short prompt");
     }
-    // Non-alone: single-chunk read_piece=1024 <= chunk=2048 keeps yield=false; multi-chunk read_piece=8192 arms yield=true
+    // Non-alone: S21-A promotes read_piece=1024 -> 2048 (> kYocoMin=1024) on long YOCO-eligible segments
+    // with yield=true so new short prompts cut in; tail (< yoco_min_rem=4096) or yoco_after=false keeps 1024.
     {
         const auto p1 = plan_read_turn(64215, 50000, 1024, 2048, false, true, 8192, def_cfg);
-        CHECK(p1.piece == 1024 && !p1.yield, "single-chunk read_piece=1024 needs no mid-piece yield");
+        CHECK(p1.piece == 2048 && p1.yield, "long YOCO segment promotes read_piece 1024 -> 2048 with yield=true");
+        const auto p1_tail = plan_read_turn(64215, 3000, 1024, 2048, false, true, 8192, def_cfg);
+        CHECK(p1_tail.piece == 1024 && !p1_tail.yield, "final tail < 4096 keeps read_piece=1024 and yield=false");
+        PrefillCutCfg no_yoco = def_cfg;
+        no_yoco.yoco_after = false;
+        const auto p1_rb = plan_read_turn(64215, 50000, 1024, 2048, false, true, 8192, no_yoco);
+        CHECK(p1_rb.piece == 1024 && !p1_rb.yield, "DS4_INTERLEAVE_YOCO_AFTER=0 restores legacy 1024 piece");
         const auto p2 = plan_read_turn(64215, 50000, 8192, 2048, false, true, 8192, def_cfg);
         CHECK(p2.piece == 8192 && p2.yield, "multi-chunk read_piece=8192 arms yield for short cut-through");
         const auto p3 = plan_read_turn(64215, 50000, 8192, 2048, false, true, 8192, off_cfg);
         CHECK(p3.piece == 8192 && !p3.yield, "rollback disables non-alone multi-chunk yield");
+    }
+
+    // S21-A: Restore-point-safe `after` forwarding and interior cut clamping
+    {
+        // Interior chunk of 64K prompt with no upcoming cut (stop_pos = 64215)
+        const int a1 = compute_feed_after(10240, 2048, 64215, true);
+        CHECK(a1 == 51927, "interior 64K piece forwards exact remaining tokens (51927)");
+        // Verify forward_chunks() YOCO skip activates: min(n-1, n + after - keep) >= kYocoMin(1024)
+        const int keep = 2668;
+        const int skip_2048 = std::min(2048 - 1, 2048 + a1 - keep);
+        CHECK(skip_2048 == 2047 && skip_2048 >= 1024, "promoted n=2048 activates 2047/2048 YOCO skip");
+        // Reaching a restore point cut (stop_pos = 30000) MUST pass after=0 for exact 40-layer mark()
+        CHECK(compute_feed_after(28976, 1024, 30000, true) == 0, "reaching restore-point cut passes after=0");
+        // Ahead of a restore point cut at 30000: passes distance to cut (not total!)
+        CHECK(compute_feed_after(10000, 2048, 30000, true) == 17952, "ahead of cut passes remaining to cut");
+        // Approaching cut at 30000 (rem_to_stop = 2500 < 4096): does NOT promote 1024 -> 2048
+        const auto p_cut = plan_read_turn(64215, 36715, 1024, 2048, false, true, 8192, def_cfg, 2500);
+        CHECK(p_cut.piece == 1024 && !p_cut.yield, "near upcoming restore-point cut (<4096) keeps 1024 piece");
+        // Rollback DS4_INTERLEAVE_YOCO_AFTER=0 forces after=0
+        CHECK(compute_feed_after(10240, 2048, 64215, false) == 0, "yoco_after=false forces after=0 rollback");
     }
 
     // Verify S19 short-prompt cut-through works alongside S20-C once 64K yields
