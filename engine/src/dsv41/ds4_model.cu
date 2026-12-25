@@ -28,6 +28,7 @@
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_host_s16.cuh"
 #include "ds4_sync_s17.cuh"
+#include "ds4_handoff_s21.hpp"
 #include "ds4_model.hpp"
 #include "ds4_lane_wave.hpp"
 #include "ds4_pctree.hpp"
@@ -1095,6 +1096,8 @@ struct Chunk {
     cudaEvent_t ev_kv_go = nullptr, ev_kv_in = nullptr;
     cudaEvent_t ev_h_free = nullptr, ev_tbo_a = nullptr, ev_tbo_b = nullptr;
     cudaEvent_t ev_put_a = nullptr, ev_put_b = nullptr, ev_put_done = nullptr;
+    uint8_t* put_stage = nullptr;      // S21 opt-in borrowed HBM2 staging for MemOps=0 async D2H put
+    size_t put_stage_bytes = 0;
     unsigned* nv6_flag = nullptr;      // host-mapped [32]: intra-pair NV6 slice flags (lead member 0)
     unsigned* nv6_ack = nullptr;       // host-mapped [32]: intra-pair NV6 rank-1 ack (lead member 0)
     uint32_t nv6_seq = 0;              // monotonic intra-pair NV6 handoff seq (lockstep across TP=2)
@@ -7585,8 +7588,11 @@ struct Model::Impl {
     }
     // ---- the chunked prompt path
     size_t x_cap() const { return (size_t) std::max<int>(kWin, chunk + 2); }   // a window's / chunk's new source rows
+    size_t chunk_hand_bytes_for(int C) const {
+        return (size_t) C * ((size_t) g.hc * g.dim * 4 + 8 * 4 + topk_stride() * 4 + cand_stride() * 4);
+    }
     size_t chunk_hand_bytes() const {
-        return (size_t) chunk * ((size_t) g.hc * g.dim * 4 + 8 * 4 + topk_stride() * 4 + cand_stride() * 4);
+        return chunk_hand_bytes_for(chunk);
     }
 
     // the staging ring's size (MB) for the experts a chunk streams from the CPU lane: 400 where a good part of them are
@@ -7810,11 +7816,23 @@ struct Model::Impl {
         return gg::iq::light_scratch_bytes(g.dim);
 #endif
     }
+    size_t handoff_put_stage_bytes(const Chunk& c, int C) const {
+#if defined(STRATA_USE_HIP) || defined(STRATA_METAL)
+        (void) c; (void) C;
+        return 0;
+#else
+        const bool is_r0 = c.dev >= 0 && (size_t) c.dev < devs.size() && devs[(size_t) c.dev].mi == 0;
+        return strata::ds4::handoff_s21::put_stage_need_bytes(
+            strata::ds4::handoff_s21::put_async_env_enabled(), stream_memops_active,
+            is_r0, c.n_exits, chunk_hand_bytes_for(C));
+#endif
+    }
     size_t borrow_need(const Chunk& c, int C) const {
         if (borrow_all_on())
             return align256(lay_chunk(const_cast<Chunk&>(c), C, nullptr, 3)) +
-                   align256((size_t) c.ring_n * c.ring_stride) + p2p_arb_bytes(c, C) + fat_bytes(c) + iq_light_bytes();
-        return lay_chunk(const_cast<Chunk&>(c), C, nullptr, 2);
+                   align256((size_t) c.ring_n * c.ring_stride) + p2p_arb_bytes(c, C) + fat_bytes(c) + iq_light_bytes() +
+                   handoff_put_stage_bytes(c, C);
+        return align256(lay_chunk(const_cast<Chunk&>(c), C, nullptr, 2)) + handoff_put_stage_bytes(c, C);
     }
     void borrow_bind(Chunk& c, int C, uint8_t* base) {
         if (borrow_all_on()) {
@@ -7850,8 +7868,21 @@ struct Model::Impl {
                 off += lb;
             }
 #endif
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            const size_t psb = handoff_put_stage_bytes(c, C);
+            c.put_stage = psb > 0 ? (base + off) : nullptr;
+            c.put_stage_bytes = psb;
+            off += psb;
+#endif
         } else {
-            lay_chunk(c, C, base, 2);
+            const size_t off2 = align256(lay_chunk(c, C, base, 2));
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            const size_t psb = handoff_put_stage_bytes(c, C);
+            c.put_stage = psb > 0 ? (base + off2) : nullptr;
+            c.put_stage_bytes = psb;
+#else
+            (void) off2;
+#endif
         }
     }
 
@@ -8108,6 +8139,14 @@ struct Model::Impl {
             // (the hand-offs between groups: one 2-slot ping-pong pair per pass exit on lead member 0)
             const int nex = (d.mi == 0 && groups.size() > 1 && d.grp < (int) grp_exits.size()) ? grp_exits[(size_t) d.grp] : 0;
             c.n_exits = nex;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            if (di == 0 && !stream_memops_active && groups.size() > 1 &&
+                (strata::ds4::handoff_s21::nv6_get_env_enabled() || strata::ds4::handoff_s21::put_async_env_enabled())) {
+                std::fprintf(stderr, "ds4: S21 MemOps=0 CE handoff active (DS4_HANDOFF_NV6_GET=%d, DS4_HANDOFF_PUT_ASYNC=%d)\n",
+                             strata::ds4::handoff_s21::nv6_get_env_enabled() ? 1 : 0,
+                             strata::ds4::handoff_s21::put_async_env_enabled() ? 1 : 0);
+            }
+#endif
             if (nex > 0) {
                 const int nslots = nex * 2;
                 c.hand.assign((size_t) nslots, nullptr);
@@ -22356,7 +22395,7 @@ struct Model::Impl {
             const CachedMat* eg_w16_p = eg_w16.n_slices > 0 ? &eg_w16 : nullptr;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
             if (c.nv6_pending_seq != 0u && c.nv6_ack != nullptr) {
-                if (tbo != nullptr && tbo->host_wait_only) {
+                if (!stream_memops_active || (tbo != nullptr && tbo->host_wait_only)) {
                     if (!s17_host_wait(c.nv6_ack, c.nv6_pending_seq, err)) return false;
                 } else if (!strata::ds4::sync_s17::stream_wait_ge_u32(s, c.nv6_ack, c.nv6_pending_seq)) {
                     err = "s17 engram nv6_ack wait failed";
@@ -22754,7 +22793,7 @@ struct Model::Impl {
                     const CachedMat* iq_w16_p = iq_w16.n_slices > 0 ? &iq_w16 : nullptr;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
                     if (c.nv6_pending_seq != 0u && c.nv6_ack != nullptr) {
-                        if (tbo != nullptr && tbo->host_wait_only) {
+                        if (!stream_memops_active || (tbo != nullptr && tbo->host_wait_only)) {
                             if (!s17_host_wait(c.nv6_ack, c.nv6_pending_seq, err)) return false;
                         } else if (!strata::ds4::sync_s17::stream_wait_ge_u32(s, c.nv6_ack, c.nv6_pending_seq)) {
                             err = "s17 indexer topk/cand nv6_ack wait failed";
@@ -22917,8 +22956,8 @@ struct Model::Impl {
             }
             ckv = sr.ckv[(size_t) l.dev];
         }
-        if (kv_only) return true;
         prof_mark(d, 7);
+        if (kv_only) return true;
         // the attention in slabs: q, the sparse attention, wo_a, wo_b (this member's share) into acc
         if (NHL == 0) CK(cudaMemsetAsync(c.acc, 0, (size_t) T * D * sizeof(*c.acc), s));   // (no heads)
         CachedMat wqb_w16, wob_w16, woa_w16[64];
@@ -23032,7 +23071,7 @@ struct Model::Impl {
         if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
         if (c.nv6_pending_seq != 0u && c.nv6_ack != nullptr) {
-            if (tbo != nullptr && tbo->host_wait_only) {
+            if (!stream_memops_active || (tbo != nullptr && tbo->host_wait_only)) {
                 if (!s17_host_wait(c.nv6_ack, c.nv6_pending_seq, err)) return false;
             } else if (!strata::ds4::sync_s17::stream_wait_ge_u32(s, c.nv6_ack, c.nv6_pending_seq)) {
                 err = "s17 attn hc_post nv6_ack wait failed";
@@ -24175,7 +24214,9 @@ struct Model::Impl {
                 c.peer_pending_ack = nullptr;
             }
             if (c.nv6_pending_seq != 0u && c.nv6_ack != nullptr) {
-                if (!strata::ds4::sync_s17::stream_wait_ge_u32(s, c.nv6_ack, c.nv6_pending_seq)) {
+                if (!stream_memops_active) {
+                    if (!s17_host_wait(c.nv6_ack, c.nv6_pending_seq, err)) return false;
+                } else if (!strata::ds4::sync_s17::stream_wait_ge_u32(s, c.nv6_ack, c.nv6_pending_seq)) {
                     err = "s17 final nv6_ack wait failed";
                     return false;
                 }
@@ -24289,7 +24330,7 @@ struct Model::Impl {
                         CK(cudaMemcpyAsync(c.emb, c.emb_host[slot], (size_t) T * D * 2, cudaMemcpyHostToDevice, s));
                         CK(cudaEventRecord(c.emb_ev[slot], s));
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-                        if (c.dma_put_pending) {
+                        if (c.dma_put_pending && stream_memops_active) {
                             if (!s17_stage_warmed && c.dma_st != nullptr) CK(cudaStreamSynchronize(c.dma_st));
                             else CK(cudaStreamWaitEvent(s, c.ev_put_done, 0));
                             c.dma_put_pending = false;
@@ -24306,7 +24347,7 @@ struct Model::Impl {
                             c.peer_pending_ack = nullptr;
                         }
                         if (c.nv6_pending_seq != 0u && c.nv6_ack != nullptr) {
-                            if (!s17_stage_warmed) {
+                            if (!stream_memops_active || !s17_stage_warmed) {
                                 if (!s17_host_wait(c.nv6_ack, c.nv6_pending_seq, err)) return false;
                             } else if (!strata::ds4::sync_s17::stream_wait_ge_u32(s, c.nv6_ack, c.nv6_pending_seq)) {
                                 err = "s17 il0 nv6_ack wait failed";
@@ -24471,6 +24512,40 @@ struct Model::Impl {
                                     }
                                 }
                                 if (use_nv6 && mi == 0) c.nv6_pending_seq = nv6_sq_b;
+                            }
+                        } else if (strata::ds4::handoff_s21::nv6_get_env_enabled()) {
+                            // S21 opt-in MemOps=0 Copy-Engine H2D + NVLink NV6 peer broadcast (0% SM cycles).
+                            const int d0_di = groups[(size_t) L0.grp].mem[0];
+                            Chunk& c0 = *chunks[(size_t) d0_di];
+                            const int d0_id = devs[(size_t) d0_di].id;
+                            const strata::ds4::handoff_s21::HandoffCeConfig gcfg{
+                                false, true, false, c.dma_st != nullptr, groups[(size_t) L0.grp].p2p_ok,
+                                c0.nv6_flag != nullptr && c0.nv6_ack != nullptr, L0.nm, 0u};
+                            const bool use_nv6 = strata::ds4::handoff_s21::use_nv6_broadcast_get(gcfg);
+                            if (c.nv6_pending_seq != 0u && c.nv6_ack != nullptr) {
+                                if (!s17_host_wait(c.nv6_ack, c.nv6_pending_seq, err)) return false;
+                                c.nv6_pending_seq = 0u;
+                            }
+                            const Xfer gx = chunk_xfer(a.hand[(size_t) hidx], c, T, false, il);
+                            if (use_nv6 && mi == 1) {
+                                const uint32_t nv6_sq = ++c.nv6_seq;
+                                const Xfer sx = chunk_xfer(a.hand[(size_t) hidx], c0, T, true, il);
+                                if (!s17_host_wait(c0.nv6_flag, nv6_sq, err)) return false;
+                                for (int xi = 0; xi < gx.n; ++xi)
+                                    if (gx.bytes[xi] > 0)
+                                        CK(cudaMemcpyPeerAsync(gx.dst[xi], d.id, sx.src[xi], d0_id, gx.bytes[xi], s));
+                                set_flag(c0.nv6_ack, nv6_sq, s);
+                            } else {
+                                if (!s17_host_wait(a.hand_flag[(size_t) hidx], wp.win, err)) return false;
+                                for (int xi = 0; xi < gx.n; ++xi)
+                                    if (gx.bytes[xi] > 0)
+                                        CK(cudaMemcpyAsync(gx.dst[xi], gx.src[xi], gx.bytes[xi], cudaMemcpyHostToDevice, s));
+                                set_flag(a.hand_ack + ((size_t) hidx * 8 + mi) * 32, wp.win, s);
+                                if (use_nv6 && mi == 0) {
+                                    const uint32_t nv6_sq = ++c.nv6_seq;
+                                    set_flag(c.nv6_flag, nv6_sq, s);
+                                    c.nv6_pending_seq = nv6_sq;
+                                }
                             }
                         } else
 #endif
@@ -24662,13 +24737,60 @@ struct Model::Impl {
                     } else
 #endif
                     {
+                        int eff_nnext = nnext;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                        {
+                            const int ngrp = L[(size_t) il + 1].grp;
+                            const Chunk* nc0 = chunks[(size_t) groups[(size_t) ngrp].mem[0]].get();
+                            const strata::ds4::handoff_s21::HandoffCeConfig ncfg{
+                                false, strata::ds4::handoff_s21::nv6_get_env_enabled(), false, false,
+                                groups[(size_t) ngrp].p2p_ok,
+                                nc0 != nullptr && nc0->nv6_flag != nullptr && nc0->nv6_ack != nullptr, nnext, 0u};
+                            eff_nnext = strata::ds4::handoff_s21::effective_consumer_acks(ncfg);
+                        }
+#endif
                         if (k >= 2 && run.runs(k - 2, il + 1)) {
                             const unsigned prev_win = run.seq[(size_t) (k - 2)];
-                            for (int m = 0; m < nnext; ++m)
+                            for (int m = 0; m < eff_nnext; ++m)
                                 if (!s17_host_wait(c.hand_ack + ((size_t) hidx * 8 + m) * 32, prev_win, err)) return false;
-                            wait_flags(c.hand_ack + (size_t) hidx * 8 * 32, nnext, 32, prev_win, s);
+                            wait_flags(c.hand_ack + (size_t) hidx * 8 * 32, eff_nnext, 32, prev_win, s);
                         }
-                        if (!xfer_put_dma(chunk_xfer(c.hand[(size_t) hidx], c, T, true, il + 1), c.hand_flag[(size_t) hidx], wp.win, d.xcnt, s, err)) return false;
+                        const Xfer px = chunk_xfer(c.hand[(size_t) hidx], c, T, true, il + 1);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                        size_t px_total = 0u;
+                        for (int xi = 0; xi < px.n; ++xi) px_total += px.bytes[xi];
+                        const strata::ds4::handoff_s21::HandoffCeConfig pcfg{
+                            false, false, strata::ds4::handoff_s21::put_async_env_enabled(),
+                            c.dma_st != nullptr, false, false, 1, c.put_stage_bytes};
+                        if (c.put_stage != nullptr && strata::ds4::handoff_s21::can_use_async_put(pcfg, px_total)) {
+                            // S21 opt-in MemOps=0 async stage-exit D2H: wait prior dma_st put, fast ~0.2 ms D2D
+                            // into borrowed c.put_stage on `s`, then ~27 ms PCIe D2H + flag on c.dma_st!
+                            if (c.dma_put_pending) {
+                                CK(cudaStreamWaitEvent(s, c.ev_put_done, 0));
+                                c.dma_put_pending = false;
+                            }
+                            size_t soff = 0u;
+                            for (int xi = 0; xi < px.n; ++xi) {
+                                if (px.bytes[xi] == 0u) continue;
+                                CK(cudaMemcpyAsync(c.put_stage + soff, px.src[xi], px.bytes[xi], cudaMemcpyDeviceToDevice, s));
+                                soff += px.bytes[xi];
+                            }
+                            CK(cudaEventRecord(c.ev_put_a, s));
+                            CK(cudaStreamWaitEvent(c.dma_st, c.ev_put_a, 0));
+                            soff = 0u;
+                            for (int xi = 0; xi < px.n; ++xi) {
+                                if (px.bytes[xi] == 0u) continue;
+                                CK(cudaMemcpyAsync(px.dst[xi], c.put_stage + soff, px.bytes[xi], cudaMemcpyDeviceToHost, c.dma_st));
+                                soff += px.bytes[xi];
+                            }
+                            set_flag(c.hand_flag[(size_t) hidx], wp.win, c.dma_st);
+                            CK(cudaEventRecord(c.ev_put_done, c.dma_st));
+                            c.dma_put_pending = true;
+                        } else
+#endif
+                        {
+                            if (!xfer_put_dma(px, c.hand_flag[(size_t) hidx], wp.win, d.xcnt, s, err)) return false;
+                        }
                     }
                 }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
@@ -25229,6 +25351,16 @@ struct Model::Impl {
             cudaSetDevice(devs[di].id);
             cudaStreamSynchronize(devs[di].st);
             if (di < chunks.size() && chunks[di] != nullptr && chunks[di]->cs != nullptr) cudaStreamSynchronize(chunks[di]->cs);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            if (di < chunks.size() && chunks[di] != nullptr) {
+                if (chunks[di]->dma_st != nullptr) cudaStreamSynchronize(chunks[di]->dma_st);
+                chunks[di]->dma_put_pending = false;
+                if (chunks[di]->borrow) {
+                    chunks[di]->put_stage = nullptr;
+                    chunks[di]->put_stage_bytes = 0;
+                }
+            }
+#endif
             if (borrow_all_on() && di < chunks.size() && chunks[di] != nullptr && chunks[di]->borrow) {
                 Chunk& c = *chunks[di];
                 ArGroup& ab = groups[(size_t) devs[di].grp].arb;
