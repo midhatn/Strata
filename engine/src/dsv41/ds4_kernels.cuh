@@ -167,9 +167,9 @@ void swiglu(const float* g, const float* u, int n, float lim, float* h, cudaStre
 
 /// The ratio-r compressor over a window: token t (position p0 + t) takes slot (p0 + t) % r of the state; each token that
 /// completes a group writes the group's pooled latent (softmax over the slots, per value, then rmsnorm(w)) to the next
-/// row of latent.
+/// row of latent. Optional pos_ptr overrides p0 on the device for predicated CUDA-graph replay.
 void compress_win(const float* kv, const float* score, float* kv_state, float* score_state, int ratio, int p0, int T,
-                  int d, const float* w, float eps, float* latent, cudaStream_t s);
+                  int d, const float* w, float eps, float* latent, cudaStream_t s, const int* pos_ptr = nullptr);
 
 /// Per-query sizes, by value - or (gen > 0, a chunk of any length) made on the device from the query's position: query
 /// t at position p0 + t has nn = (p0 + t + 1) / R compressed positions and cb = min(ccap, ceil(nn / blk)) candidate
@@ -177,11 +177,15 @@ void compress_win(const float* kv, const float* score, float* kv_state, float* s
 ///          gen 2: n = nn, k = cb             (index_score over the candidates)
 ///          gen 3: n = cb * blk, k = min(kcap, nn)   (the top-k of the candidates' scores)
 ///          gen 4: n = ceil(nn / blk), k = kcap      (the candidate blocks' top-k)
+/// Optional pos_ptr (with gen > 0) overrides p0 on the device for CUDA-graph replay (host p0 acts as grid upper bound);
+/// pos_per_row != 0 indexes pos_ptr[t] per query, else (*pos_ptr + t).
 struct Rows {
     int n[kWin];
     int k[kWin];
     int gen = 0, R = 1, kcap = 0, ccap = 0, blk = 1;
     long long p0 = 0;
+    const int* pos_ptr = nullptr;
+    int pos_per_row = 0;
 };
 
 /// The indexer's scores, row t: out[t][i] = sum_h relu(q[t][h] . k[p]) w[t][h] for i < n (the widest query's), p = i, or
@@ -191,6 +195,14 @@ struct Rows {
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
                  int kfmt = kKvFp4p, const void* k_pfx = nullptr, int k_pfx_n = 0);
+/// (DS4_TP_IDX_SPLIT) Score sub-range [pos_beg, pos_end) into out[t][0 .. (pos_end - pos_beg) - 1] so TP ranks score
+/// their local HBM2 key slice in parallel before 4 KB Top-K merge.
+void index_score_slice(const float* q, const float* w, const void* k, int heads, int hd, int T, int pos_beg,
+                       int pos_end, const int* cand, int cand_stride, int blk, const Rows& lim, float* out,
+                       long long out_stride, cudaStream_t s, int kfmt = kKvFp4p, const void* k_pfx = nullptr,
+                       int k_pfx_n = 0);
+/// Pre-allocate opt-in shared-prefix candidate-union scratch (~2.5 MiB/dev when DS4_INDEX_CAND_UNION=1; 0 B default).
+bool init_index_cand_union(cudaStream_t s, size_t* bytes_out = nullptr);
 /// (DS4_MULTI_ATTN) Per-row key cache pointers passed by value with the launch.
 struct KeyRows {
     const void* p[kWin] = {};
@@ -204,6 +216,14 @@ bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int
 /// cand[t][i / blk] * blk + i % blk) into out[t][0, k).  r.k[t] >= r.n[t] takes them all.
 void topk(const float* vals, long long stride, int T, const Rows& r, const int* cand, int cand_stride, int blk,
           int* out, int out_stride, cudaStream_t s);
+/// (DS4_TP_IDX_SPLIT) Top-K extracting BOTH global indices (index + idx_bias when cand == nullptr) and float values.
+void topk_vals(const float* vals, long long stride, int T, const Rows& r, int idx_bias, const int* cand,
+               int cand_stride, int blk, int* out_idx, float* out_val, int out_stride, cudaStream_t s);
+/// (DS4_TP_IDX_SPLIT) Exact 2-way merge of two top-K (idx, val) halves (n0, n1 <= 2048 each) -> global top-K indices
+/// with 0-ULP lowest-global-index tie-breaking (optional ascending index sort when sort_idx is true).
+void topk_merge2(const int* idx0, const float* val0, int n0_stride, const int* idx1, const float* val1, int n1_stride,
+                 int T, const Rows& r0, const Rows& r1, int kcap, int* out_idx, int out_stride, cudaStream_t s,
+                 bool sort_idx = false);
 /// Level one of the candidate pre-filter, row t: block b's score = the max over its blk positions of the r.n[t] the
 /// query sees; the block of its newest position is pinned; the top r.k[t] blocks -> out[t] (bm: scratch rows bm_stride).
 void cand_blocks(const float* score, long long stride, int T, const Rows& r, int blk, float* bm, long long bm_stride,
@@ -223,9 +243,12 @@ constexpr int kAttnScratchT = 7;   // (the staged kernel wins from 8 queries: V1
 struct AttnRows {
     int win0[kWin], nwin[kWin], nsel[kWin];
     // gen: query t is a chunk's row t0 + t at position p0 + t0 + t (the window buffer: the ring's win rows before p0,
-    // then the chunk's), selecting min(kcap, (its position + 1) / R) compressed rows when R > 0
+    // then the chunk's), selecting min(kcap, (its position + 1) / R) compressed rows when R > 0.
+    // Optional pos_ptr overrides p0 on the device for CUDA-graph replay (pos_per_row != 0 uses pos_ptr[t]).
     int gen = 0, t0 = 0, win = 0, R = 0, kcap = 0;
     long long p0 = 0;
+    const int* pos_ptr = nullptr;
+    int pos_per_row = 0;
 };
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
@@ -250,13 +273,14 @@ bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, con
 /// ring[(p0 + t) % n] = ext[n + t] for t < T.  The ring's rows kKvFp8 (each group of 32 at the smallest power-of-two
 /// scale its BF16 values fit under: exact for values on the FP8 grid, the window's), the window buffer's BF16 (p0 = n:
 /// the ring's rows as they lie).
-void ring_to_ext(const uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, cudaStream_t s);
+void ring_to_ext(const uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, cudaStream_t s,
+                 const int* pos_ptr = nullptr);
 void ext_to_ring(const uint16_t* ext, uint8_t* ring, int64_t p0, int n, int T, int d, cudaStream_t s,
-                 uint8_t* backup = nullptr);
+                 uint8_t* backup = nullptr, const int* pos_ptr = nullptr);
 /// (DS4_KV_ONE + DS4_FIN_FOLD) Fused ring_to_ext + finish(kvr -> ext[n..]) + ext_to_ring (+ optional finish(qx)) in 1 launch.
 void kv_rows(uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, float* x, int len, long long stride,
              const Finish& f, int T, uint8_t* backup, cudaStream_t s, float* qx = nullptr, int nq = 0,
-             long long qstride = 0, const Finish* fq = nullptr);
+             long long qstride = 0, const Finish* fq = nullptr, const int* pos_ptr = nullptr);
 /// (DS4_MULTI_ATTN) Batched per-run ring <-> shared ext buffer transfers, per-row finish, and per-row iota.
 struct RingRuns {
     uint8_t* ring[kWin] = {};
@@ -278,7 +302,8 @@ struct IotaRows {
 };
 void iota_rows_at(int* out, int T, const IotaRows& r, int stride, cudaStream_t s);
 /// A speculative window's rollback: ring[(p0 + t) % n] = backup[t] for keep <= t < T (the rows ext_to_ring replaced).
-void ring_restore(uint8_t* ring, const uint8_t* backup, int64_t p0, int n, int keep, int T, int d, cudaStream_t s);
+void ring_restore(uint8_t* ring, const uint8_t* backup, int64_t p0, int n, int keep, int T, int d, cudaStream_t s,
+                  const int* pos_ptr = nullptr);
 /// The same for up to kMaxRingBatch layers' rings at once (one launch).
 constexpr int kMaxRingBatch = 64;
 struct RingBatch {
@@ -286,7 +311,8 @@ struct RingBatch {
     const uint8_t* bak[kMaxRingBatch] = {};
     int n = 0;
 };
-void ring_restore_batch(const RingBatch& b, int64_t p0, int n, int keep, int T, int d, cudaStream_t s);
+void ring_restore_batch(const RingBatch& b, int64_t p0, int n, int keep, int T, int d, cudaStream_t s,
+                        const int* pos_ptr = nullptr);
 
 /// Engram.  rows: n rows of hd values (row_stride bytes apart; 0 => hd) -> out F32 [n * hd].
 /// fmt: 0 FP8 E4M3 + E8M0 scales; 1 Q6_K (210 B / 256); 2 IQ4_NL (18 B / 32); 3 split FP8 + E8M0;
@@ -357,6 +383,8 @@ void wait_seq(const unsigned* seq_ptr, unsigned seq, cudaStream_t s);
 /// given NaN (a non-finite gate input) - and clears it; it took a stand-in expert so nothing read out of bounds, but the layer's
 /// output is garbage.  Waits for the stream: call it where the host has the stream's results anyway, not per kernel.
 bool router_nonfinite_take(cudaStream_t s);
+/// Pre-allocate 3-pass O(T*k) prefill moe_sort scratch (~1 MiB/dev) before experts are placed.
+bool init_moe_sort(cudaStream_t s, size_t* bytes_out = nullptr);
 /// A chunk's routed experts as sorted rows: the picks (t, i < k) of T tokens (idx rows kPicks apart) by the virtual
 /// slot vs[expert] (n_vs of them: the VRAM slots, then the experts streamed in), each slot's rows in token order:
 /// bounds[n_vs + 1], row_tok[r], pos[t][i] (the pick's sorted row, rows kPicks apart).

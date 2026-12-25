@@ -72,6 +72,20 @@ public:
     /// [n_h * n_w][out] in reading order (n_h x n_w: the patch grid over 3, rounded up).
     bool encode(const uint8_t* rgb, int width, int height, std::vector<uint16_t>& rows, int& n_h, int& n_w,
                 std::string& err);
+    struct BatchImage {
+        const uint8_t* rgb = nullptr;
+        int width = 0;
+        int height = 0;
+    };
+    struct BatchOut {
+        std::vector<uint16_t> rows;
+        int n_h = 0;
+        int n_w = 0;
+    };
+    /// Multi-image batched encode: packs images into super-batches (sum(N_i) <= max_n_, sum(L_i) <= cells_, 0 B extra
+    /// VRAM) to stream the 969 MB vision weights over PCIe once per super-batch while keeping per-image 2D RoPE,
+    /// bidirectional FlashAttention, and 3x3 aligner unfold completely isolated.
+    bool encode_batch(const std::vector<BatchImage>& imgs, std::vector<BatchOut>& outs, std::string& err);
 
 private:
     struct Piece {             // a weight the encode streams in: host bits, its size
