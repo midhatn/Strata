@@ -5566,6 +5566,25 @@ FILES_STORE_MAX_BYTES = 1024 * 1024 * 1024
 FILES_STORE_MAX_COUNT = 2048
 _FILE_ID_RE = re.compile(r"^file_[0-9a-f]{32}$")
 _STRATA_FILE_PREFIX = "strata-file://"
+_FILES_ROOT_PATHS = ("/v1/files", "/files", "/v1/v1/files")
+_FILES_ITEM_PREFIXES = ("/v1/files/", "/files/", "/v1/v1/files/")
+
+
+def _is_files_path(path: str) -> bool:
+    return path in _FILES_ROOT_PATHS or path.startswith(_FILES_ITEM_PREFIXES)
+
+
+def _extract_file_id(path: str) -> str | None:
+    for prefix in _FILES_ITEM_PREFIXES:
+        if path.startswith(prefix):
+            rest = path[len(prefix):]
+            if not rest or "/" in rest:
+                return None
+            decoded = unquote(rest)
+            if not decoded or "/" in decoded:
+                return None
+            return decoded
+    return None
 
 
 def _parse_multipart_file(content_type: str, body: bytes) -> tuple[bytes, str, str]:
@@ -5640,7 +5659,8 @@ class _FileStore:
 
     def __init__(self, root: Path | str | None = None, *,
                  max_bytes: int = FILES_STORE_MAX_BYTES,
-                 max_files: int = FILES_STORE_MAX_COUNT):
+                 max_files: int = FILES_STORE_MAX_COUNT,
+                 on_evict=None):
         env_dir = os.environ.get("STRATA_FILES_DIR", "").strip()
         base = Path(root) if root is not None else (
             Path(env_dir) if env_dir else Path(tempfile.gettempdir()) / "strata-files"
@@ -5648,6 +5668,7 @@ class _FileStore:
         self.root = base
         self.max_bytes = max(1, int(max_bytes))
         self.max_files = max(1, int(max_files))
+        self._on_evict = on_evict
         self._lock = threading.Lock()
         self._meta: OrderedDict[str, dict] = OrderedDict()
         self._total_bytes = 0
@@ -5682,7 +5703,8 @@ class _FileStore:
                 self._total_bytes += int(meta.get("size_bytes", 0))
             self._evict_locked()
 
-    def _evict_locked(self) -> None:
+    def _evict_locked(self) -> list[str]:
+        evicted: list[str] = []
         while len(self._meta) > self.max_files or (self._total_bytes > self.max_bytes and len(self._meta) > 1):
             fid, meta = self._meta.popitem(last=False)
             self._total_bytes = max(0, self._total_bytes - int(meta.get("size_bytes", 0)))
@@ -5691,6 +5713,8 @@ class _FileStore:
                     (self.root / f"{fid}{ext}").unlink(missing_ok=True)
                 except OSError:
                     pass
+            evicted.append(fid)
+        return evicted
 
     @staticmethod
     def _atomic_write(path: Path, data: bytes) -> None:
@@ -5735,8 +5759,11 @@ class _FileStore:
             self._meta[fid] = meta
             self._meta.move_to_end(fid)
             self._total_bytes += len(data)
-            self._evict_locked()
-            return dict(meta)
+            evicted = self._evict_locked()
+        if evicted and self._on_evict is not None:
+            for old_fid in evicted:
+                self._on_evict(old_fid)
+        return dict(meta)
 
     def get(self, file_id: str) -> dict | None:
         if not isinstance(file_id, str) or not _FILE_ID_RE.fullmatch(file_id):
@@ -5808,7 +5835,7 @@ class Service:
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = True):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
-        self.file_store = _FileStore()
+        self.file_store = _FileStore(on_evict=self._invalidate_file_source)
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
         # Exact matches only (#11459). A conflicting write poisons the turn key to None until it ages out.
         self.turn_reasoning: collections.OrderedDict[bytes, str | None] = collections.OrderedDict()
@@ -7376,6 +7403,10 @@ class Service:
                 return fetched[src] if fetched is not None and src in fetched else Vision.download(src)
             return src
         return [fetch(src) for src in images]
+
+    def _invalidate_file_source(self, file_id: str) -> None:
+        if hasattr(self.vision, "invalidate_source"):
+            self.vision.invalidate_source(f"{_STRATA_FILE_PREFIX}{file_id}")
 
     def _load_image(self, source: str) -> bytes:
         if isinstance(source, str) and source.startswith(_STRATA_FILE_PREFIX):
@@ -9788,7 +9819,7 @@ def make_handler(svc: Service):
 
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
-            if path.startswith("/v1/") and self._foreign_page(body=False):
+            if (path.startswith("/v1/") or _is_files_path(path)) and self._foreign_page(body=False):
                 return
             if path.startswith("/tool-media/"):
                 if not self._authorized():
@@ -10201,23 +10232,30 @@ def make_handler(svc: Service):
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
-            elif path in ("/v1/files", "/files", "/v1/v1/files"):
+            elif path in _FILES_ROOT_PATHS:
                 if self._authorized():
                     self._files_list()
-            elif path.startswith(("/v1/files/", "/files/", "/v1/v1/files/")):
-                if self._authorized():
-                    self._files_get(unquote(path.rsplit("/", 1)[-1]))
+            elif path.startswith(_FILES_ITEM_PREFIXES):
+                fid = _extract_file_id(path)
+                if fid is None:
+                    self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": "file not found"}})
+                elif self._authorized():
+                    self._files_get(fid)
             else:
                 self._json(404, {"error": {"message": "not found"}})
 
         def do_DELETE(self):
             path = self.path.split("?")[0].rstrip("/")
-            if path.startswith("/v1/") and self._foreign_page(body=False):
+            if (path.startswith("/v1/") or _is_files_path(path)) and self._foreign_page(body=False):
                 return
             if not self._authorized():
                 return
-            if path.startswith(("/v1/files/", "/files/", "/v1/v1/files/")):
-                self._files_delete(unquote(path.rsplit("/", 1)[-1]))
+            if path.startswith(_FILES_ITEM_PREFIXES):
+                fid = _extract_file_id(path)
+                if fid is None:
+                    self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": "file not found"}})
+                    return
+                self._files_delete(fid)
                 return
             self._json(404, {"error": {"message": "not found"}})
 
@@ -10256,8 +10294,7 @@ def make_handler(svc: Service):
             if not svc.file_store.delete(file_id):
                 self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": f"file not found: {file_id}"}})
                 return
-            if hasattr(svc.vision, "invalidate_source"):
-                svc.vision.invalidate_source(f"{_STRATA_FILE_PREFIX}{file_id}")
+            svc._invalidate_file_source(file_id)
             self._json(200, {"id": file_id, "type": "file_deleted"})
 
         def do_POST(self):
@@ -10271,7 +10308,10 @@ def make_handler(svc: Service):
                 return
             path = self.path.split("?")[0].rstrip("/")   # issue #55: Claude Code posts /v1/messages?beta=true
             path = V1_V1_ALIASES.get(path, path)         # an Anthropic client given ".../v1" as its base posts /v1/v1/messages
-            if (path.startswith("/v1/") or path == "/completion") and self._foreign_page():
+            if _is_files_path(path):
+                if self._foreign_page(body=False):
+                    return
+            elif (path.startswith("/v1/") or path == "/completion") and self._foreign_page():
                 return
             if path == "/settings":
                 self._settings()

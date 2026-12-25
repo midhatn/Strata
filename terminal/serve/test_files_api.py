@@ -130,7 +130,7 @@ class FilesHttpAndVisionParityTests(unittest.TestCase):
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
         self.svc = srv.Service(_FakeEngine(), _FakeTokenizer(), _FakeTemplate(), "deepseek-v4.1-flash")
-        self.svc.file_store = srv._FileStore(Path(self.td.name) / "files")
+        self.svc.file_store = srv._FileStore(Path(self.td.name) / "files", on_evict=self.svc._invalidate_file_source)
         self.svc.vision = ds_pictures.DsPictures(image_token=999)
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), srv.make_handler(self.svc))
         self.port = self.httpd.server_address[1]
@@ -250,6 +250,63 @@ class FilesHttpAndVisionParityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "uploaded file not found"):
             self.svc._load_image("strata-file://file_" + "0" * 32)
 
+
+    def test_csrf_origin_guard_and_allowed_browser_multipart_upload(self):
+        png = _make_png(42, 42, (33, 66, 99))
+        ct, body = _multipart([("file", png, "csrf.png", "image/png")])
+
+        # Foreign origin MUST be rejected on BOTH /v1/files and unprefixed /files (GET, POST, DELETE)
+        st, _ = self._req("POST", "/files", body, {"Content-Type": ct, "Origin": "https://evil.example"})
+        self.assertEqual(st, 403)
+        st, _ = self._req("POST", "/v1/files", body, {"Content-Type": ct, "Origin": "https://evil.example"})
+        self.assertEqual(st, 403)
+        st, _ = self._req("GET", "/files", headers={"Origin": "https://evil.example"})
+        self.assertEqual(st, 403)
+
+        # Allowed browser origin MUST succeed on multipart POST /v1/files (no 415 application/json error!)
+        self.svc.cors_origins = {"https://app.example"}
+        st, uploaded = self._req("POST", "/v1/files", body, {"Content-Type": ct, "Origin": "https://app.example"})
+        self.assertEqual(st, 200)
+        fid = uploaded["id"]
+
+        # Foreign origin still blocked on DELETE /files/{id}
+        st, _ = self._req("DELETE", f"/files/{fid}", headers={"Origin": "https://evil.example"})
+        self.assertEqual(st, 403)
+
+        # Multi-segment paths MUST NOT match or delete a valid file_id
+        st, _ = self._req("GET", f"/v1/files/extra/{fid}")
+        self.assertEqual(st, 404)
+        st, _ = self._req("DELETE", f"/v1/files/extra/{fid}")
+        self.assertEqual(st, 404)
+        st, _ = self._req("DELETE", f"/files/nested/dir/{fid}")
+        self.assertEqual(st, 404)
+        # Original file still intact
+        st, still = self._req("GET", f"/v1/files/{fid}")
+        self.assertEqual(st, 200)
+        self.assertEqual(still["id"], fid)
+
+    def test_lru_eviction_invalidates_ds_pictures_src_cache(self):
+        self.svc.file_store = srv._FileStore(
+            Path(self.td.name) / "files_lru", max_files=1, on_evict=self.svc._invalidate_file_source,
+        )
+        p1 = _make_png(42, 42, (10, 20, 30))
+        p2 = _make_png(42, 42, (40, 50, 60))
+        ct1, b1 = _multipart([("file", p1, "p1.png", "image/png")])
+        ct2, b2 = _multipart([("file", p2, "p2.png", "image/png")])
+        st, f1 = self._req("POST", "/v1/files", b1, {"Content-Type": ct1})
+        self.assertEqual(st, 200)
+        uri1 = f"strata-file://{f1['id']}"
+
+        # Populate DsPictures._src_cache with f1
+        self.svc.vision.build_sources([10, 999, 20], [uri1], self.svc._load_image)
+
+        # Upload f2 -> evicts f1 (max_files=1) and must invalidate DsPictures._src_cache
+        st, f2 = self._req("POST", "/v1/files", b2, {"Content-Type": ct2})
+        self.assertEqual(st, 200)
+        st, _ = self._req("GET", f"/v1/files/{f1['id']}")
+        self.assertEqual(st, 404)
+        with self.assertRaisesRegex(ValueError, "uploaded file not found"):
+            self.svc.vision.build_sources([10, 999, 20], [uri1], self.svc._load_image)
 
 if __name__ == "__main__":
     unittest.main()
