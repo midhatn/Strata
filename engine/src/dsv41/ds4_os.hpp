@@ -1131,4 +1131,31 @@ inline Commit commit() {
     return c;
 }
 
+/// NUMA node owning a PCI device (Linux: `/sys/bus/pci/devices/<bdf>/numa_node`; returns -1 if unknown or non-Linux).
+/// Accepts standard `cudaDeviceGetPCIBusId` strings (`0000:18:00.0` or `18:00.0`, case-insensitive).
+inline int pci_numa_node(const char* pci_bus_id) {
+#if defined(__linux__)
+    if (pci_bus_id == nullptr || pci_bus_id[0] == '\0') return -1;
+    std::string bdf;
+    bdf.reserve(16);
+    for (const char* p = pci_bus_id; *p != '\0'; ++p) {
+        const unsigned char ch = (unsigned char) *p;
+        if (ch == '/' || ch == '\\') return -1;
+        bdf.push_back((ch >= 'A' && ch <= 'Z') ? (char) (ch + ('a' - 'A')) : (char) ch);
+    }
+    if (bdf.find("..") != std::string::npos) return -1;
+    if (bdf.size() == 7 && bdf[2] == ':' && bdf[5] == '.') bdf = "0000:" + bdf;
+    const std::string path = "/sys/bus/pci/devices/" + bdf + "/numa_node";
+    std::FILE* f = std::fopen(path.c_str(), "r");
+    if (f == nullptr) return -1;
+    int node = -1;
+    const int ok = std::fscanf(f, "%d", &node);
+    std::fclose(f);
+    return (ok == 1 && node >= 0) ? node : -1;
+#else
+    (void) pci_bus_id;
+    return -1;
+#endif
+}
+
 }  // namespace strata::ds4::os
