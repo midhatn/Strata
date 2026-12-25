@@ -2406,6 +2406,7 @@ struct Model::Impl {
         float* h_rw = nullptr;
         int* h_idx = nullptr;
         float* d_h_x = nullptr;
+        float* d_h_out = nullptr;
         int* d_h_idx = nullptr;
         bool h_x_mapped = false;
         bool h_x_packed = false;
@@ -2467,7 +2468,19 @@ struct Model::Impl {
             }
             free_thp(cp.h_x, cp.h_x_thp); free_thp(cp.h_out, cp.h_out_thp);
             free_p(cp.h_ridx); free_p(cp.h_rw); free_p(cp.h_idx);
-            cp.d_h_x = nullptr; cp.d_h_idx = nullptr; cp.h_x_mapped = false; cp.h_x_packed = false;
+            cp.d_h_x = nullptr; cp.d_h_out = nullptr; cp.d_h_idx = nullptr; cp.h_x_mapped = false; cp.h_x_packed = false;
+#if !defined(STRATA_USE_HIP)
+            cudaSetDevice(d.id);
+            {
+                char bus_id[32] = {};
+                if (cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), d.id) == cudaSuccess) {
+                    const int nn_pci = os::pci_numa_node(bus_id);
+                    cp.numa_node = (nn_pci >= 0) ? nn_pci : 0;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+#endif
             const size_t D = (size_t) g.dim;
             auto alloc_p = [&](auto*& p, size_t count, bool mapped = false) -> bool {
                 void* v = nullptr;
@@ -2487,6 +2500,9 @@ struct Model::Impl {
                 if (bytes >= ((size_t) 2 << 20)) {
                     os::ThpBuf cand = os::thp_alloc(bytes);
                     if (cand.ptr != nullptr) {
+#if !defined(STRATA_USE_HIP)
+                        (void) strata::ds4::bind_host_numa(cand.ptr, cand.pin_bytes, cp.numa_node, true);
+#endif
                         const unsigned rflags = mapped ? (cudaHostRegisterPortable | cudaHostRegisterMapped) : cudaHostRegisterPortable;
                         if (cudaHostRegister(cand.ptr, cand.pin_bytes, rflags) == cudaSuccess ||
                             (mapped && ((void) cudaGetLastError(), cudaHostRegister(cand.ptr, cand.pin_bytes, cudaHostRegisterPortable) == cudaSuccess))) {
@@ -2501,7 +2517,7 @@ struct Model::Impl {
                 return alloc_p(p, count, mapped);
             };
             if (!alloc_thp(cp.h_x, cp.h_x_thp, (size_t) want * D, true) ||
-                !alloc_thp(cp.h_out, cp.h_out_thp, (size_t) want * D, false) ||
+                !alloc_thp(cp.h_out, cp.h_out_thp, (size_t) want * D, true) ||
                 !alloc_p(cp.h_ridx, (size_t) want * kPicks, false) ||
                 !alloc_p(cp.h_rw, (size_t) want * kPicks, false) ||
                 !alloc_p(cp.h_idx, (size_t) want, true)) {
@@ -2513,13 +2529,6 @@ struct Model::Impl {
             }
 #if !defined(STRATA_USE_HIP)
             cudaSetDevice(d.id);
-            char bus_id[32] = {};
-            if (cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), d.id) == cudaSuccess) {
-                const int nn_pci = os::pci_numa_node(bus_id);
-                cp.numa_node = (nn_pci >= 0) ? nn_pci : 0;
-            } else {
-                (void) cudaGetLastError();
-            }
             if (cudaHostGetDevicePointer(&cp.d_h_x, cp.h_x, 0) == cudaSuccess &&
                 cudaHostGetDevicePointer(&cp.d_h_idx, cp.h_idx, 0) == cudaSuccess &&
                 cp.d_h_x != nullptr && cp.d_h_idx != nullptr) {
@@ -2527,6 +2536,10 @@ struct Model::Impl {
             } else {
                 (void) cudaGetLastError();
                 cp.d_h_x = nullptr; cp.d_h_idx = nullptr; cp.h_x_mapped = false;
+            }
+            if (cudaHostGetDevicePointer(&cp.d_h_out, cp.h_out, 0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                cp.d_h_out = nullptr;
             }
 #endif
             cp.cap = want;
@@ -21708,6 +21721,11 @@ struct Model::Impl {
                 cp_d2h_guard.active = false;
                 if (!join_ok) return false;
                 if (n_touched > 0) {
+#if !defined(STRATA_USE_HIP)
+                    if (strata::ds4::prefill_cpu_mapped_out_on() && cp_st->d_h_out != nullptr && cp_st->d_h_idx != nullptr) {
+                        strata::ds4::launch_scatter_add_touched_out(c.acc, cp_st->d_h_out, cp_st->d_h_idx, n_touched, T, D, s);
+                    } else
+#endif
                     for (int off = 0; off < n_touched; off += c.C) {
                         const int sl = std::min(c.C, n_touched - off);
                         CK(cudaMemcpyAsync(c.pos, cp_st->h_idx + off, (size_t) sl * 4, cudaMemcpyHostToDevice, s));
