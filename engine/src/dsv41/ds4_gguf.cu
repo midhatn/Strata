@@ -328,8 +328,11 @@ __device__ __forceinline__ void q8_block(const uint8_t* __restrict__ p, float* w
 // rows of k F32 values (row r at x + r ldx; k % 32 == 0) -> q[r][k] int8 and d[r][k / 32] = max|x| / 127 per 32
 __global__ void __launch_bounds__(kThreads) q8_quant_kernel(const float* __restrict__ x, size_t ldx, int k,
                                                             int8_t* __restrict__ q, float* __restrict__ d,
-                                                            float2* __restrict__ ds) {
-    const int r = blockIdx.y, b = blockIdx.x * kWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+                                                            float2* __restrict__ ds,
+                                                            int k_picks, const unsigned long long* plan_ptr) {
+    const int r = k_picks < 8 ? ((int) blockIdx.y / k_picks) * 8 + ((int) blockIdx.y % k_picks) : (int) blockIdx.y;
+    if (plan_ptr != nullptr && plan_ptr[r] == 0ull) return;
+    const int b = blockIdx.x * kWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (b * 32 >= k) return;
     const float v = x[(size_t) r * ldx + (size_t) b * 32 + lane];
     float am = fabsf(v);
@@ -356,7 +359,7 @@ void q8_quant_ds(const float* x, size_t ldx, int rows, int k, int8_t* q, float* 
 #if defined(STRATA_METAL)
     if (ds == nullptr && ::strata::dsv41::metal_host::q8_quant_rows(x, ldx, rows, k, (int8_t*) q, d)) return;
 #endif
-    strata_ds4_launch(q8_quant_kernel, grid, kThreads, 0, s, x, ldx, k, q, d, ds);
+    strata_ds4_launch(q8_quant_kernel, grid, kThreads, 0, s, x, ldx, k, q, d, ds, 8, (const unsigned long long*) nullptr);
 }
 void q8_quant(const float* x, size_t ldx, int rows, int k, int8_t* q, float* d, cudaStream_t s) {
     q8_quant_ds(x, ldx, rows, k, q, d, nullptr, s);
@@ -378,10 +381,13 @@ __device__ __forceinline__ int q8k_nearest(float fval) {   // ggml's nearest_int
     return (i & 0x007fffff) - 0x00400000;
 }
 __global__ void __launch_bounds__(256) q8k_quant_kernel(const float* __restrict__ x, size_t ldx, int k,
-                                                        int8_t* __restrict__ q, float* __restrict__ d) {
+                                                        int8_t* __restrict__ q, float* __restrict__ d,
+                                                        int k_picks, const unsigned long long* plan_ptr) {
     __shared__ float s_am[8];
     __shared__ int s_at[8];
-    const int r = blockIdx.y, j = (int) threadIdx.x, lane = j & 31, w = j >> 5;
+    const int r = k_picks < 8 ? ((int) blockIdx.y / k_picks) * 8 + ((int) blockIdx.y % k_picks) : (int) blockIdx.y;
+    if (plan_ptr != nullptr && plan_ptr[r] == 0ull) return;
+    const int j = (int) threadIdx.x, lane = j & 31, w = j >> 5;
     const size_t at = (size_t) blockIdx.x * 256 + (size_t) j;
     const float v = x[(size_t) r * ldx + at];
     float am = fabsf(v);
@@ -412,7 +418,8 @@ __global__ void __launch_bounds__(256) q8k_quant_kernel(const float* __restrict_
     if (lane == 0) d[(size_t) r * (k / 32) + at / 32] = dv;
 }
 void q8k_quant(const float* x, size_t ldx, int rows, int k, int8_t* q, float* d, cudaStream_t s) {
-    strata_ds4_launch(q8k_quant_kernel, dim3((unsigned) (k / 256), (unsigned) rows), 256, 0, s, x, ldx, k, q, d);
+    strata_ds4_launch(q8k_quant_kernel, dim3((unsigned) (k / 256), (unsigned) rows), 256, 0, s, x, ldx, k, q, d, 8,
+                      (const unsigned long long*) nullptr);
 }
 // the low-bit experts' activations: Q8_K's rounding (the CPU lane's; DS4_IQ_Q8K=1 turns it on; off: q8_1's, per 32)
 bool iq_q8k() {
@@ -425,6 +432,20 @@ bool iq_q8k() {
 void iq_act_quant(const float* x, size_t ldx, int rows, int k, int8_t* q, float* d, cudaStream_t s) {
     if (iq_q8k() && k % 256 == 0) q8k_quant(x, ldx, rows, k, q, d, s);
     else q8_quant(x, ldx, rows, k, q, d, s);
+}
+// Quantize only active on-device expert picks (rows t * 8 + j for j < k_picks with plan_ptr[r] != 0).
+void win_act_quant(bool mx, const float* x, int T, int k_picks, int n_ff, int8_t* q, float* d,
+                   const unsigned long long* plan_ptr, cudaStream_t s) {
+#if defined(STRATA_METAL)
+    if (::strata::dsv41::metal_host::q8_quant_rows(x, (size_t) n_ff, T * 8, n_ff, q, d)) return;
+#endif
+    const int rows = T * k_picks;
+    if (!mx && iq_q8k() && n_ff % 256 == 0)
+        strata_ds4_launch(q8k_quant_kernel, dim3((unsigned) (n_ff / 256), (unsigned) rows), 256, 0, s, x, (size_t) n_ff,
+                          n_ff, q, d, k_picks, plan_ptr);
+    else
+        strata_ds4_launch(q8_quant_kernel, dim3((unsigned) ((n_ff / 32 + kWarps - 1) / kWarps), (unsigned) rows),
+                          kThreads, 0, s, x, (size_t) n_ff, n_ff, q, d, (float2*) nullptr, k_picks, plan_ptr);
 }
 
 // Several activations' rounding in one launch (a GEMV call's jobs: wo_a's eight groups, the shared expert's two, ...): item z is
@@ -1171,64 +1192,97 @@ __device__ __forceinline__ bool mx_group(const MxArgs& a, int grp, const uint8_t
 template <int NE, bool ST>
 __global__ void __launch_bounds__(kThreads) mx_gate_up_kernel(const MxArgs a) {
     __shared__ __align__(16) uint32_t stage[kWarps][2][32 * kMxBytes / 4];
-    __shared__ int es[NE], xr[NE];
     const uint8_t* blob;
     int m0, m1;
     if (!mx_group(a, blockIdx.y, blob, m0, m1)) return;   // (uniform)
     const int row = blockIdx.x * kWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    if (row >= a.n_ff) return;
     const size_t rb = mx_row_bytes(a.n_embd);
     const uint8_t* g = blob + a.tr[0] + (size_t) row * rb;
     const uint8_t* u = blob + a.tr[1] + (size_t) row * rb;
     const int nb = a.n_embd / kMxBlock;
     for (int mm = m0; mm < m1; mm += NE) {
         const int ne = min(NE, m1 - mm);
-        __syncthreads();
-        if ((int) threadIdx.x < ne) {
-            const int e = a.grp_ptr != nullptr ? a.grp_ent[mm + threadIdx.x] : mm + threadIdx.x;
-            es[threadIdx.x] = e;
-            xr[threadIdx.x] = a.grp_ptr != nullptr ? e >> 3 : 0;
-        }
-        __syncthreads();
-        if (row >= a.n_ff) continue;
-        float ag[NE], au[NE];
-#pragma unroll
-        for (int i = 0; i < NE; ++i) ag[i] = au[i] = 0.0f;
-        Fetch<kMxBytes> FG, FU;
-        if (ST) {
-            FG.load(g, 0, min(32, nb));
-            FU.load(u, 0, min(32, nb));
-        }
-        for (int b0 = 0; b0 < nb; b0 += 32) {
-            const int nbk = min(32, nb - b0), b = b0 + lane;
+        if (NE == 1 || ne == 1) {
+            const int e = a.grp_ptr != nullptr ? a.grp_ent[mm] : mm;
+            const int xr0 = a.grp_ptr != nullptr ? e >> 3 : 0;
+            float ag0 = 0.0f, au0 = 0.0f;
+            Fetch<kMxBytes> FG, FU;
             if (ST) {
-                FG.store(stage[wp][0]);
-                FU.store(stage[wp][1]);
-                if (b0 + 32 < nb) {
-                    FG.load(g, b0 + 32, min(32, nb - b0 - 32));
-                    FU.load(u, b0 + 32, min(32, nb - b0 - 32));
-                }
+                FG.load(g, 0, min(32, nb));
+                FU.load(u, 0, min(32, nb));
             }
-            if (lane >= nbk) continue;
-            uint4 qg, qu;
-            const uint32_t eg = ST ? mx_words_s(stage[wp][0], lane, qg) : mx_words_g(g + (size_t) b * kMxBytes, qg);
-            const uint32_t eu = ST ? mx_words_s(stage[wp][1], lane, qu) : mx_words_g(u + (size_t) b * kMxBytes, qu);
-            const float dg = e8m0_half(eg), du = e8m0_half(eu);
+            for (int b0 = 0; b0 < nb; b0 += 32) {
+                const int nbk = min(32, nb - b0), b = b0 + lane;
+                if (ST) {
+                    FG.store(stage[wp][0]);
+                    FU.store(stage[wp][1]);
+                    if (b0 + 32 < nb) {
+                        FG.load(g, b0 + 32, min(32, nb - b0 - 32));
+                        FU.load(u, b0 + 32, min(32, nb - b0 - 32));
+                    }
+                }
+                if (lane >= nbk) continue;
+                uint4 qg, qu;
+                const uint32_t eg = ST ? mx_words_s(stage[wp][0], lane, qg) : mx_words_g(g + (size_t) b * kMxBytes, qg);
+                const uint32_t eu = ST ? mx_words_s(stage[wp][1], lane, qu) : mx_words_g(u + (size_t) b * kMxBytes, qu);
+                const float dg = e8m0_half(eg), du = e8m0_half(eu);
+                const int4* xp = (const int4*) (a.xq + (size_t) xr0 * a.n_embd + (size_t) b * kMxBlock);
+                const int4 xa = xp[0], xb = xp[1];
+                const float dx = a.xd[(size_t) xr0 * nb + b];
+                ag0 = fmaf(dg * dx, (float) mx_dot(qg, xa, xb), ag0);
+                au0 = fmaf(du * dx, (float) mx_dot(qu, xa, xb), au0);
+            }
+            const float gv = warp_sum(ag0), uv = warp_sum(au0);
+            if (lane == 0) a.h[(size_t) e * a.n_ff + row] = swiglu(gv, uv, a.limit);
+            continue;
+        }
+        if constexpr (NE > 1) {
+            int es[NE];
+#pragma unroll
+            for (int i = 0; i < NE; ++i)
+                es[i] = i < ne ? (a.grp_ptr != nullptr ? a.grp_ent[mm + i] : mm + i) : 0;
+            float ag[NE], au[NE];
+#pragma unroll
+            for (int i = 0; i < NE; ++i) ag[i] = au[i] = 0.0f;
+            Fetch<kMxBytes> FG, FU;
+            if (ST) {
+                FG.load(g, 0, min(32, nb));
+                FU.load(u, 0, min(32, nb));
+            }
+            for (int b0 = 0; b0 < nb; b0 += 32) {
+                const int nbk = min(32, nb - b0), b = b0 + lane;
+                if (ST) {
+                    FG.store(stage[wp][0]);
+                    FU.store(stage[wp][1]);
+                    if (b0 + 32 < nb) {
+                        FG.load(g, b0 + 32, min(32, nb - b0 - 32));
+                        FU.load(u, b0 + 32, min(32, nb - b0 - 32));
+                    }
+                }
+                if (lane >= nbk) continue;
+                uint4 qg, qu;
+                const uint32_t eg = ST ? mx_words_s(stage[wp][0], lane, qg) : mx_words_g(g + (size_t) b * kMxBytes, qg);
+                const uint32_t eu = ST ? mx_words_s(stage[wp][1], lane, qu) : mx_words_g(u + (size_t) b * kMxBytes, qu);
+                const float dg = e8m0_half(eg), du = e8m0_half(eu);
+#pragma unroll
+                for (int i = 0; i < NE; ++i)
+                    if (i < ne) {
+                        const int xr = a.grp_ptr != nullptr ? es[i] >> 3 : 0;
+                        const int4* xp = (const int4*) (a.xq + (size_t) xr * a.n_embd + (size_t) b * kMxBlock);
+                        const int4 xa = xp[0], xb = xp[1];
+                        const float dx = a.xd[(size_t) xr * nb + b];
+                        ag[i] = fmaf(dg * dx, (float) mx_dot(qg, xa, xb), ag[i]);
+                        au[i] = fmaf(du * dx, (float) mx_dot(qu, xa, xb), au[i]);
+                    }
+            }
 #pragma unroll
             for (int i = 0; i < NE; ++i)
                 if (i < ne) {
-                    const int4* xp = (const int4*) (a.xq + (size_t) xr[i] * a.n_embd + (size_t) b * kMxBlock);
-                    const int4 xa = xp[0], xb = xp[1];
-                    const float dx = a.xd[(size_t) xr[i] * nb + b];
-                    ag[i] = fmaf(dg * dx, (float) mx_dot(qg, xa, xb), ag[i]);
-                    au[i] = fmaf(du * dx, (float) mx_dot(qu, xa, xb), au[i]);
+                    const float gv = warp_sum(ag[i]), uv = warp_sum(au[i]);
+                    if (lane == 0) a.h[(size_t) es[i] * a.n_ff + row] = swiglu(gv, uv, a.limit);
                 }
         }
-#pragma unroll
-        for (int i = 0; i < NE; ++i)
-            if (i < ne) {
-                const float gv = warp_sum(ag[i]), uv = warp_sum(au[i]);
-                if (lane == 0) a.h[(size_t) es[i] * a.n_ff + row] = swiglu(gv, uv, a.limit);
-            }
     }
 }
 
@@ -1236,47 +1290,71 @@ __global__ void __launch_bounds__(kThreads) mx_gate_up_kernel(const MxArgs a) {
 template <int NE, bool ST>
 __global__ void __launch_bounds__(kThreads, 2) mx_down_kernel(const MxArgs a) {
     __shared__ __align__(16) uint32_t stage[kWarps][32 * kMxBytes / 4];
-    __shared__ int es[NE];
     const uint8_t* blob;
     int m0, m1;
     if (!mx_group(a, blockIdx.y, blob, m0, m1)) return;
     const int row = blockIdx.x * kWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    if (row >= a.n_embd) return;
     const uint8_t* d = blob + a.tr[2] + (size_t) row * mx_row_bytes(a.n_ff);
     const int nb = a.n_ff / kMxBlock;
     for (int mm = m0; mm < m1; mm += NE) {
         const int ne = min(NE, m1 - mm);
-        __syncthreads();
-        if ((int) threadIdx.x < ne) es[threadIdx.x] = a.grp_ptr != nullptr ? a.grp_ent[mm + threadIdx.x] : mm + threadIdx.x;
-        __syncthreads();
-        if (row >= a.n_embd) continue;
-        float ad[NE];
-#pragma unroll
-        for (int i = 0; i < NE; ++i) ad[i] = 0.0f;
-        Fetch<kMxBytes> FD;
-        if (ST) FD.load(d, 0, min(32, nb));
-        for (int b0 = 0; b0 < nb; b0 += 32) {
-            const int nbk = min(32, nb - b0), b = b0 + lane;
-            if (ST) {
-                FD.store(stage[wp]);
-                if (b0 + 32 < nb) FD.load(d, b0 + 32, min(32, nb - b0 - 32));
+        if (NE == 1 || ne == 1) {
+            const int e = a.grp_ptr != nullptr ? a.grp_ent[mm] : mm;
+            float ad0 = 0.0f;
+            Fetch<kMxBytes> FD;
+            if (ST) FD.load(d, 0, min(32, nb));
+            for (int b0 = 0; b0 < nb; b0 += 32) {
+                const int nbk = min(32, nb - b0), b = b0 + lane;
+                if (ST) {
+                    FD.store(stage[wp]);
+                    if (b0 + 32 < nb) FD.load(d, b0 + 32, min(32, nb - b0 - 32));
+                }
+                if (lane >= nbk) continue;
+                uint4 q;
+                const float dd = e8m0_half(ST ? mx_words_s(stage[wp], lane, q) : mx_words_g(d + (size_t) b * kMxBytes, q));
+                const int4* hp = (const int4*) (a.hq + (size_t) e * a.n_ff + (size_t) b * kMxBlock);
+                const int4 ha = hp[0], hb = hp[1];
+                ad0 = fmaf(dd * a.hd[(size_t) e * nb + b], (float) mx_dot(q, ha, hb), ad0);
             }
-            if (lane >= nbk) continue;
-            uint4 q;
-            const float dd = e8m0_half(ST ? mx_words_s(stage[wp], lane, q) : mx_words_g(d + (size_t) b * kMxBytes, q));
+            const float v = warp_sum(ad0);
+            if (lane == 0) a.part[(size_t) e * a.n_embd + row] = v;
+            continue;
+        }
+        if constexpr (NE > 1) {
+            int es[NE];
+#pragma unroll
+            for (int i = 0; i < NE; ++i)
+                es[i] = i < ne ? (a.grp_ptr != nullptr ? a.grp_ent[mm + i] : mm + i) : 0;
+            float ad[NE];
+#pragma unroll
+            for (int i = 0; i < NE; ++i) ad[i] = 0.0f;
+            Fetch<kMxBytes> FD;
+            if (ST) FD.load(d, 0, min(32, nb));
+            for (int b0 = 0; b0 < nb; b0 += 32) {
+                const int nbk = min(32, nb - b0), b = b0 + lane;
+                if (ST) {
+                    FD.store(stage[wp]);
+                    if (b0 + 32 < nb) FD.load(d, b0 + 32, min(32, nb - b0 - 32));
+                }
+                if (lane >= nbk) continue;
+                uint4 q;
+                const float dd = e8m0_half(ST ? mx_words_s(stage[wp], lane, q) : mx_words_g(d + (size_t) b * kMxBytes, q));
+#pragma unroll
+                for (int i = 0; i < NE; ++i)
+                    if (i < ne) {
+                        const int4* hp = (const int4*) (a.hq + (size_t) es[i] * a.n_ff + (size_t) b * kMxBlock);
+                        const int4 ha = hp[0], hb = hp[1];
+                        ad[i] = fmaf(dd * a.hd[(size_t) es[i] * nb + b], (float) mx_dot(q, ha, hb), ad[i]);
+                    }
+            }
 #pragma unroll
             for (int i = 0; i < NE; ++i)
                 if (i < ne) {
-                    const int4* hp = (const int4*) (a.hq + (size_t) es[i] * a.n_ff + (size_t) b * kMxBlock);
-                    const int4 ha = hp[0], hb = hp[1];
-                    ad[i] = fmaf(dd * a.hd[(size_t) es[i] * nb + b], (float) mx_dot(q, ha, hb), ad[i]);
+                    const float v = warp_sum(ad[i]);
+                    if (lane == 0) a.part[(size_t) es[i] * a.n_embd + row] = v;
                 }
         }
-#pragma unroll
-        for (int i = 0; i < NE; ++i)
-            if (i < ne) {
-                const float v = warp_sum(ad[i]);
-                if (lane == 0) a.part[(size_t) es[i] * a.n_embd + row] = v;
-            }
     }
 }
 
@@ -1297,15 +1375,16 @@ struct CombArgs {
 __global__ void __launch_bounds__(128) mx_combine_kernel(const CombArgs a) {
     const int t = blockIdx.y, r = blockIdx.x * 128 + threadIdx.x;
     if (r >= a.n_embd) return;
-    float p[8];
+    float m = 0.0f;
+    const int base = t * 8;
     for (int i = 0; i < a.k; ++i) {
-        const int e = t * 8 + i;
-        p[i] = a.plan_ptr[e] != 0ull ? a.part[(size_t) e * a.n_embd + r] : 0.0f;
+        const int e = base + i;
+        const float pi = a.plan_ptr[e] != 0ull ? a.part[(size_t) e * a.n_embd + r] : 0.0f;
+        m = __fmaf_rn(a.plan_w[e], pi, m);
     }
-    a.out[(size_t) t * a.out_stride + r] =
-        combine(a.plan_w + t * 8, p, a.k,
-                a.cpu_flag != nullptr && a.cpu_flag[t] ? a.cpu_part + (size_t) t * a.cpu_stride + r : nullptr,
-                a.sh_out != nullptr ? a.sh_out[(size_t) t * a.n_embd + r] : 0.0f);
+    if (a.cpu_flag != nullptr && a.cpu_flag[t]) m = __fadd_rn(m, a.cpu_part[(size_t) t * a.cpu_stride + r]);
+    const float sh = a.sh_out != nullptr ? a.sh_out[(size_t) t * a.n_embd + r] : 0.0f;
+    a.out[(size_t) t * a.out_stride + r] = __fadd_rn(m, sh);
 }
 
 __global__ void mx_wait_kernel(const unsigned* p, unsigned v) {
@@ -2474,8 +2553,7 @@ void launch_groups(const MxArgs& m, int rows, int groups, int ne_max, cudaStream
     if (ne_max <= 1) Kern<1>::run(m, grid, s);
     else if (ne_max <= 2) Kern<2>::run(m, grid, s);
     else if (ne_max <= 4) Kern<4>::run(m, grid, s);
-    else if (ne_max <= 8) Kern<8>::run(m, grid, s);
-    else Kern<16>::run(m, grid, s);
+    else Kern<8>::run(m, grid, s);
 }
 
 // ---------------------------------------------------------------- 0-VRAM Block-Major [nb][N] SoA (Volta/Turing sm_70..75)
@@ -3691,7 +3769,7 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
                                                     a.lay.trellis, a.n_embd, a.n_ff, a.limit, xq_buf, xd_buf, a.h, groups))
 #endif
                 launch_groups<GateUpK>(m, a.n_ff, groups, a.T, s);
-            q8_quant(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, hq_buf, hd_buf, s);
+            win_act_quant(true, a.h, a.T, a.k, a.n_ff, hq_buf, hd_buf, a.plan_ptr, s);
 #if defined(STRATA_METAL)
             if (!::strata::dsv41::metal_host::mx_dn(a.plan_ptr, a.grp_ptr, a.grp_start, a.grp_ent, a.n_groups,
                                                     a.lay.trellis, a.n_embd, a.n_ff, hq_buf, hd_buf, a.part, groups))
@@ -3703,7 +3781,7 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
                 fail("win_experts: iq gate_up not covered");
                 return false;
             }
-            if (hq_buf != nullptr) iq_act_quant(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, hq_buf, hd_buf, s);
+            if (hq_buf != nullptr) win_act_quant(false, a.h, a.T, a.k, a.n_ff, hq_buf, hd_buf, a.plan_ptr, s);
             if (!iq::down(ia, groups, a.T, s)) {
                 fail("win_experts: iq down not covered");
                 return false;
