@@ -4064,11 +4064,11 @@ iq_bsoa_regdirect_kernel(const SetArgs a, const int2* __restrict__ tiles, int ch
     constexpr int kBK = 64;
     constexpr int LDX = kBK + 8;   // 72 halfs (16B aligned)
     constexpr int M_TILES = BM / 16;   // 1 (BM=16), 2 (BM=32), 4 (BM=64)
-    constexpr bool DOUBLE_BUF = (BM == 16);
+    constexpr bool DOUBLE_BUF = (BM <= 32);
     constexpr int EPI_M = (BM > 32) ? 32 : BM;
     constexpr int EPI_MT = EPI_M / 16;
     constexpr int EPI_PASSES = M_TILES / EPI_MT;
-    constexpr size_t LUT_BYTES = 16384u;
+    constexpr size_t LUT_BYTES = (TY == kIQ1_S) ? 4096u : 2048u;
     constexpr size_t SX_BYTES = (size_t) (DOUBLE_BUF ? 2 : 1) * BM * LDX * sizeof(__half);
     constexpr size_t SMEM_MAIN = LUT_BYTES + SX_BYTES;
     constexpr size_t SMEM_OUT = GU ? ((size_t) EPI_M * (kTileBN + 4) * sizeof(float)) : 0u;
@@ -4103,20 +4103,12 @@ iq_bsoa_regdirect_kernel(const SetArgs a, const int2* __restrict__ tiles, int ch
 
     if constexpr (TY == kIQ1_S) {
         const uint4* src = reinterpret_cast<const uint4*>(g_iq1s_u16);
-        for (int i = tid; i < 256; i += kT) {
-            const uint4 v = src[i];
-#pragma unroll
-            for (int d = 0; d < 4; ++d)
-                reinterpret_cast<uint4*>(sm_2b + d * 2048)[i] = v;
-        }
+        for (int i = tid; i < 256; i += kT)
+            reinterpret_cast<uint4*>(sm_2b)[i] = src[i];
     } else {
         const uint4* src = reinterpret_cast<const uint4*>(g_iq2xxs_u64);
-        for (int i = tid; i < 128; i += kT) {
-            const uint4 v = src[i];
-#pragma unroll
-            for (int d = 0; d < 8; ++d)
-                reinterpret_cast<uint4*>(sm_u64 + d * 256)[i] = v;
-        }
+        for (int i = tid; i < 128; i += kT)
+            reinterpret_cast<uint4*>(sm_u64)[i] = src[i];
     }
     if constexpr (GU) {
         if (tid < BM) s_idx[tid] = (tid < rows) ? a.idx[c0 + tid] : -1;
@@ -4142,8 +4134,8 @@ iq_bsoa_regdirect_kernel(const SetArgs a, const int2* __restrict__ tiles, int ch
     const uint8_t*  p_qh = (TY == kIQ1_S) ? (mat_base + nblk_tot * 32u + (size_t) nr * 16u) : nullptr;
     const uint16_t* p_d  = reinterpret_cast<const uint16_t*>(mat_base + nblk_tot * (TY == kIQ1_S ? 48u : 64u)) + (size_t) nr;
 
-    const uint16_t* my_2b  = (TY == kIQ1_S)   ? (sm_2b  + (lane & 3) * 2048) : nullptr;
-    const uint2*    my_u64 = (TY == kIQ2_XXS) ? (sm_u64 + (lane & 7) * 256)  : nullptr;
+    const uint16_t* my_2b  = sm_2b;
+    const uint2*    my_u64 = sm_u64;
 
     float acc[M_TILES][2][8];
 #pragma unroll
@@ -4232,81 +4224,104 @@ iq_bsoa_regdirect_kernel(const SetArgs a, const int2* __restrict__ tiles, int ch
     };
 
     const bool cache_w = (total_r > BM);
-#pragma unroll 1
-    for (int ibs = 0; ibs < nb; ++ibs) {
-        const float d_f = __half2float(__ushort_as_half(bsoa_ld_u16(p_d, cache_w)));
-        p_d += N_mat;
+    if (nb > 0) {
         if constexpr (TY == kIQ1_S) {
-            const uint4 qs0 = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16;
-            const uint4 qs1 = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16;
-            const uint4 qh4 = bsoa_ld_v4(p_qh, cache_w); p_qh += row_step16;
+            uint16_t d_u16 = bsoa_ld_u16(p_d, cache_w); p_d += N_mat;
+            uint4 qs0 = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16;
+            uint4 qs1 = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16;
+            uint4 qh4 = bsoa_ld_v4(p_qh, cache_w); p_qh += row_step16;
 #pragma unroll 1
-            for (int ch = 0; ch < 4; ++ch) {
-                const int k_base = ibs * 256 + ch * 64;
-                const int next_k = k_base + 64;
-                __half* sx_cur = DOUBLE_BUF ? (sx_all + buf * (BM * LDX)) : sx_all;
-                if (next_k < K) issue_sx(next_k, sx_pf);
-                const uint32_t qh_pair = bsoa_u4_word(qh4, ch);
-                const uint4 qs_half = (ch < 2) ? qs0 : qs1;
-#pragma unroll
-                for (int sub = 0; sub < 2; ++sub) {
-                    const uint32_t qh = (sub == 0) ? (qh_pair & 0xFFFFu) : (qh_pair >> 16);
-                    const uint32_t qs_w = bsoa_u4_word(qs_half, (ch & 1) * 2 + sub);
-                    const float d_sub = d_f * (float) (2 * (int) ((qh >> 12) & 7u) + 1);
-                    const bool neg = (qh & 0x8000u) != 0;
-                    const __half2 dh2 = __float2half2_rn(d_sub);
-#pragma unroll
-                    for (int il = 0; il < 4; ++il) {
-                        const uint32_t idx = ((qs_w >> (8 * il)) & 0xFFu) | (((qh >> (3 * il)) & 7u) << 8);
-                        const uint4 w = iq1_u16_to_u4(my_2b[idx], neg, dh2);
-                        step_mma_w4(w, sx_cur, sub * 32 + il * 8);
+            for (int ibs = 0; ibs < nb; ++ibs) {
+                const float d_f = __half2float(__ushort_as_half(d_u16));
+                const bool has_nxt = (ibs + 1 < nb);
+#pragma unroll 1
+                for (int ch = 0; ch < 4; ++ch) {
+                    const int k_base = ibs * 256 + ch * 64;
+                    const int next_k = k_base + 64;
+                    __half* sx_cur = DOUBLE_BUF ? (sx_all + buf * (BM * LDX)) : sx_all;
+                    if (next_k < K) issue_sx(next_k, sx_pf);
+                    const uint32_t qh_pair = bsoa_u4_word(qh4, ch);
+                    const uint4 qs_half = (ch < 2) ? qs0 : qs1;
+                    // In-place 1-step weight lookahead into dead registers (0 extra regs)
+                    if (ch == 2 && has_nxt) {
+                        d_u16 = bsoa_ld_u16(p_d, cache_w); p_d += N_mat;
+                        qs0   = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16;
+                    } else if (ch == 3 && has_nxt) {
+                        qs1   = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16;
+                        qh4   = bsoa_ld_v4(p_qh, cache_w); p_qh += row_step16;
                     }
-                }
-                if (next_k < K) {
-                    if constexpr (DOUBLE_BUF) {
-                        buf ^= 1;
-                        commit_sx(sx_all + buf * (BM * LDX), sx_pf);
-                        __syncthreads();
-                    } else {
-                        __syncthreads();
-                        commit_sx(sx_all, sx_pf);
-                        __syncthreads();
+#pragma unroll
+                    for (int sub = 0; sub < 2; ++sub) {
+                        const uint32_t qh = (sub == 0) ? (qh_pair & 0xFFFFu) : (qh_pair >> 16);
+                        const uint32_t qs_w = bsoa_u4_word(qs_half, (ch & 1) * 2 + sub);
+                        const float d_sub = d_f * (float) (2 * (int) ((qh >> 12) & 7u) + 1);
+                        const bool neg = (qh & 0x8000u) != 0;
+                        const __half2 dh2 = __float2half2_rn(d_sub);
+                        uint16_t code_cur = my_2b[(qs_w & 0xFFu) | ((qh & 7u) << 8)];
+#pragma unroll
+                        for (int il = 0; il < 4; ++il) {
+                            const uint4 w = iq1_u16_to_u4(code_cur, neg, dh2);
+                            if (il + 1 < 4) {
+                                const uint32_t idx_n = ((qs_w >> (8 * (il + 1))) & 0xFFu) | (((qh >> (3 * (il + 1))) & 7u) << 8);
+                                code_cur = my_2b[idx_n];
+                            }
+                            step_mma_w4(w, sx_cur, sub * 32 + il * 8);
+                        }
+                    }
+                    if (next_k < K) {
+                        if constexpr (DOUBLE_BUF) {
+                            buf ^= 1;
+                            commit_sx(sx_all + buf * (BM * LDX), sx_pf);
+                            __syncthreads();
+                        } else {
+                            __syncthreads();
+                            commit_sx(sx_all, sx_pf);
+                            __syncthreads();
+                        }
                     }
                 }
             }
-        } else {   // kIQ2_XXS: FLUTE8 2 KiB x 8 uint64 + 0x6400 PRMT+HSUB2 + hardware POPC sign
-            const float d_sc = d_f * 0.25f;
+        } else {   // kIQ2_XXS: single-copy 2 KiB uint64 LUT + 0x6400 PRMT+HSUB2 + 1-step q16/d lookahead
+            uint16_t d_u16 = bsoa_ld_u16(p_d, cache_w); p_d += N_mat;
+            uint4 q16 = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16;
 #pragma unroll 1
-            for (int ch = 0; ch < 4; ++ch) {
-                const int k_base = ibs * 256 + ch * 64;
-                const int next_k = k_base + 64;
-                __half* sx_cur = DOUBLE_BUF ? (sx_all + buf * (BM * LDX)) : sx_all;
-                if (next_k < K) issue_sx(next_k, sx_pf);
-                const uint4 q16 = bsoa_ld_v4(p_qs, cache_w);
-                p_qs += row_step16;
+            for (int ibs = 0; ibs < nb; ++ibs) {
+                const float d_sc = __half2float(__ushort_as_half(d_u16)) * 0.25f;
+                const bool has_nxt = (ibs + 1 < nb);
+                if (has_nxt) { d_u16 = bsoa_ld_u16(p_d, cache_w); p_d += N_mat; }
+#pragma unroll 1
+                for (int ch = 0; ch < 4; ++ch) {
+                    const int k_base = ibs * 256 + ch * 64;
+                    const int next_k = k_base + 64;
+                    __half* sx_cur = DOUBLE_BUF ? (sx_all + buf * (BM * LDX)) : sx_all;
+                    if (next_k < K) issue_sx(next_k, sx_pf);
+                    const uint4 q_cur = q16;
+                    if (ch < 3 || has_nxt) { q16 = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16; }
 #pragma unroll
-                for (int sub = 0; sub < 2; ++sub) {
-                    const uint32_t q4 = (sub == 0) ? q16.x : q16.z;
-                    const uint32_t aux32 = (sub == 0) ? q16.y : q16.w;
-                    const float sc = __uint_as_float(0x4b000000u | (aux32 >> 28)) - 8388607.5f;
-                    const __half2 dh2 = __float2half2_rn(d_sc * sc);
+                    for (int sub = 0; sub < 2; ++sub) {
+                        const uint32_t q4 = (sub == 0) ? q_cur.x : q_cur.z;
+                        const uint32_t aux32 = (sub == 0) ? q_cur.y : q_cur.w;
+                        const float sc = __uint_as_float(0x4b000000u | (aux32 >> 28)) - 8388607.5f;
+                        const __half2 dh2 = __float2half2_rn(d_sc * sc);
+                        uint2 g_cur = my_u64[q4 & 0xFFu];
 #pragma unroll
-                    for (int il = 0; il < 4; ++il) {
-                        const uint32_t gidx = (q4 >> (8 * il)) & 0xFFu;
-                        const uint32_t idx7 = (aux32 >> (7 * il)) & 127u;
-                        const uint4 w = bsoa_apply_iq2_popc_scale(bsoa_unpack_iq2_0x6400(my_u64[gidx]), idx7, dh2);
-                        step_mma_w4(w, sx_cur, sub * 32 + il * 8);
+                        for (int il = 0; il < 4; ++il) {
+                            const uint32_t idx7 = (aux32 >> (7 * il)) & 127u;
+                            const uint4 w = bsoa_apply_iq2_popc_scale(bsoa_unpack_iq2_0x6400(g_cur), idx7, dh2);
+                            if (il + 1 < 4) g_cur = my_u64[(q4 >> (8 * (il + 1))) & 0xFFu];
+                            step_mma_w4(w, sx_cur, sub * 32 + il * 8);
+                        }
                     }
-                }
-                if (next_k < K) {
-                    if constexpr (DOUBLE_BUF) {
-                        buf ^= 1;
-                        commit_sx(sx_all + buf * (BM * LDX), sx_pf);
-                        __syncthreads();
-                    } else {
-                        __syncthreads();
-                        commit_sx(sx_all, sx_pf);
-                        __syncthreads();
+                    if (next_k < K) {
+                        if constexpr (DOUBLE_BUF) {
+                            buf ^= 1;
+                            commit_sx(sx_all + buf * (BM * LDX), sx_pf);
+                            __syncthreads();
+                        } else {
+                            __syncthreads();
+                            commit_sx(sx_all, sx_pf);
+                            __syncthreads();
+                        }
                     }
                 }
             }
@@ -4344,6 +4359,7 @@ iq_bsoa_regdirect_kernel(const SetArgs a, const int2* __restrict__ tiles, int ch
             }
             __syncthreads();
             const int r_cnt = min(EPI_M, rows - m_base);
+#pragma unroll 1
             for (int i = tid; i < r_cnt * 16; i += kT) {
                 const int r = i >> 4, c = (i & 15) * 4;
                 const float4 gv = *reinterpret_cast<const float4*>(so + r * LDO + c);
@@ -5605,15 +5621,19 @@ flute_bsoa_dp4a_kernel(const Args a, const int* __restrict__ bkt_list,
 
 template <int TY, bool GU>
 static void cfg_bsoa_one() {
-    auto carve = [](auto k) {
-        (void) cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    static const int carve_reg = [] {
+        const char* e = std::getenv("DS4_IQ_SMEM_64K");
+        return (e != nullptr && std::atoi(e) != 0) ? 50 : cudaSharedmemCarveoutMaxShared;
+    }();
+    auto carve = [](auto k, int pct = cudaSharedmemCarveoutMaxShared) {
+        (void) cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, pct);
     };
     auto cfg_dyn = [](auto k, size_t sm) {
         (void) cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
         (void) cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     };
-    carve(iq_bsoa_regdirect_kernel<TY, GU, 16, 4>);
-    carve(iq_bsoa_regdirect_kernel<TY, GU, 32, 4>);
+    carve(iq_bsoa_regdirect_kernel<TY, GU, 16, 4>, carve_reg);
+    carve(iq_bsoa_regdirect_kernel<TY, GU, 32, 4>, carve_reg);
     carve(iq_bsoa_skinny_m8_set_kernel<TY, GU>);
     carve(iq_bsoa_skinny_m8_win_kernel<TY, GU, false>);
     carve(iq_bsoa_skinny_m8_win_kernel<TY, GU, true>);
