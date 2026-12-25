@@ -3034,6 +3034,7 @@ __device__ uint16_t g_iq1s_u16[2048];
 __device__ uint4 g_iq2xxs_h2[256];
 __device__ uint2 g_iq2xxs_u64[256];
 __device__ uint4 g_iq2s_h2[1024];
+__device__ uint2 g_iq2s_u64[1024];
 __device__ uint4 g_sgn128_xor[128];
 __device__ uint4 g_sgn256_xor[256];
 
@@ -3056,6 +3057,16 @@ __device__ __forceinline__ uint32_t lop3_ea(uint32_t a, uint32_t b, uint32_t c) 
     return d;
 #else
     return (a & b) | c;
+#endif
+}
+
+__device__ __forceinline__ uint32_t lop3_78(uint32_t a, uint32_t b, uint32_t c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint32_t d;
+    asm("lop3.b32 %0, %1, %2, %3, 0x78;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+#else
+    return a ^ (b & c);
 #endif
 }
 
@@ -3125,6 +3136,7 @@ __global__ void init_luts_kernel() {
             h[j] = __floats2half2_rn((float) ((g64 >> (16 * j)) & 0xffu) * 0.25f,
                                      (float) ((g64 >> (16 * j + 8)) & 0xffu) * 0.25f);
         g_iq2s_h2[i] = *reinterpret_cast<const uint4*>(h);
+        g_iq2s_u64[i] = make_uint2((uint32_t) (g64 & 0xffffffffull), (uint32_t) (g64 >> 32));
     }
 #endif
 }
@@ -3152,7 +3164,8 @@ __global__ void build_v100_tiles_kernel(const int* __restrict__ bounds, int n_ex
 
 template <int TY>
 __device__ __forceinline__ void dq_sub_h2(const uint8_t* __restrict__ wr, int ibs, int ib, int il, __half* dst,
-                                          const uint4* sm_g16, const uint4* sm_sgn, const uint16_t* sm_iq1) {
+                                          const uint4* sm_g16, const uint4* sm_sgn, const uint16_t* sm_iq1,
+                                          const uint2* sm_iq2s) {
     if constexpr (TY == kIQ1_S) {
         const uint8_t* b = wr + (size_t) ibs * 50;
         const uint16_t qh = ld_cs_u16(b + 34 + 2 * ib);
@@ -3176,10 +3189,10 @@ __device__ __forceinline__ void dq_sub_h2(const uint8_t* __restrict__ wr, int ib
     } else if constexpr (TY == kIQ2_XXS) {
         const uint8_t* b = wr + (size_t) ibs * 66;
         const uint8_t* q = b + 2 + 8 * ib;
-        const uint32_t aux32 = ld2(q + 4);
+        const uint32_t aux32 = ld2_cs(q + 4);
         const float sc = __uint_as_float(0x4b000000u | (aux32 >> 28)) - 8388607.5f;
-        const __half2 dh2 = __float2half2_rn(h2f(b) * sc);
-        const uint4 g = sm_g16[q[il]];
+        const __half2 dh2 = __float2half2_rn(h2f_cs(b) * sc);
+        const uint4 g = sm_g16[ld_cs_u8(q + il)];
         const uint4 s = sm_sgn[(aux32 >> (7 * il)) & 127u];
         uint4 o;
         o.x = h2mul_u(g.x ^ s.x, dh2);
@@ -3187,27 +3200,42 @@ __device__ __forceinline__ void dq_sub_h2(const uint8_t* __restrict__ wr, int ib
         o.z = h2mul_u(g.z ^ s.z, dh2);
         o.w = h2mul_u(g.w ^ s.w, dh2);
         *reinterpret_cast<uint4*>(dst) = o;
-    } else {   // kIQ2_S
+    } else {   // kIQ2_S: 8 KiB SMEM uint64 LUT + 0x6400 PRMT/HSUB2 + in-reg sign mask + ld_cs weight loads
         const uint8_t* b = wr + (size_t) ibs * 82;
         const uint8_t* qs = b + 2;
-        const uint32_t idx = (uint32_t) qs[4 * ib + il] | ((((uint32_t) b[66 + ib]) << (8 - 2 * il)) & 0x300u);
-        const uint32_t sc_u = (b[74 + ib] >> (4 * (il >> 1))) & 15u;
+        const uint32_t idx = (uint32_t) ld_cs_u8(qs + 4 * ib + il) |
+                             ((((uint32_t) ld_cs_u8(b + 66 + ib)) << (8 - 2 * il)) & 0x300u);
+        const uint32_t sc_u = (ld_cs_u8(b + 74 + ib) >> (4 * (il >> 1))) & 15u;
         const float sc = __uint_as_float(0x4b000000u | sc_u) - 8388607.5f;
-        const __half2 dh2 = __float2half2_rn(h2f(b) * sc);
-        const uint4 g = __ldg(&g_iq2s_h2[idx]);
-        const uint4 s = sm_sgn[qs[32 + 4 * ib + il]];
+        const __half2 dh2 = __float2half2_rn(h2f_cs(b) * (0.25f * sc));
+        const uint2 g64 = sm_iq2s[idx];
+        const uint32_t c64 = 0x64006400u;
+        const __half2 h64 = *reinterpret_cast<const __half2*>(&c64);
+        const uint32_t u0 = __byte_perm(g64.x, c64, 0x5150u);
+        const uint32_t u1 = __byte_perm(g64.x, c64, 0x5352u);
+        const uint32_t u2 = __byte_perm(g64.y, c64, 0x5150u);
+        const uint32_t u3 = __byte_perm(g64.y, c64, 0x5352u);
+        const __half2 g0 = __hsub2(*reinterpret_cast<const __half2*>(&u0), h64);
+        const __half2 g1 = __hsub2(*reinterpret_cast<const __half2*>(&u1), h64);
+        const __half2 g2 = __hsub2(*reinterpret_cast<const __half2*>(&u2), h64);
+        const __half2 g3 = __hsub2(*reinterpret_cast<const __half2*>(&u3), h64);
+        const uint32_t s8 = ld_cs_u8(qs + 32 + 4 * ib + il);
+        const uint32_t m0 = (s8 & 3u) * 0x40008000u;
+        const uint32_t m1 = ((s8 >> 2) & 3u) * 0x40008000u;
+        const uint32_t m2 = ((s8 >> 4) & 3u) * 0x40008000u;
+        const uint32_t m3 = ((s8 >> 6) & 3u) * 0x40008000u;
         uint4 o;
-        o.x = h2mul_u(g.x ^ s.x, dh2);
-        o.y = h2mul_u(g.y ^ s.y, dh2);
-        o.z = h2mul_u(g.z ^ s.z, dh2);
-        o.w = h2mul_u(g.w ^ s.w, dh2);
+        o.x = h2mul_u(lop3_78(*reinterpret_cast<const uint32_t*>(&g0), m0, 0x80008000u), dh2);
+        o.y = h2mul_u(lop3_78(*reinterpret_cast<const uint32_t*>(&g1), m1, 0x80008000u), dh2);
+        o.z = h2mul_u(lop3_78(*reinterpret_cast<const uint32_t*>(&g2), m2, 0x80008000u), dh2);
+        o.w = h2mul_u(lop3_78(*reinterpret_cast<const uint32_t*>(&g3), m3, 0x80008000u), dh2);
         *reinterpret_cast<uint4*>(dst) = o;
     }
 }
 
 template <int TY>
 __host__ __device__ constexpr size_t smem_bytes_t(int bm, int wk, int xk) {
-    constexpr size_t lut = (TY == kIQ1_S || TY == kIQ1_M) ? 4096u : 0u;
+    constexpr size_t lut = (TY == kIQ1_S || TY == kIQ1_M) ? 4096u : (TY == kIQ2_S ? 8192u : 0u);
     const size_t tile = lut + (size_t) kBN * (wk + 8) * sizeof(__half) + (size_t) bm * (xk + 8) * sizeof(__half);
     const size_t out = (size_t) bm * (kBN + 4) * sizeof(float);
     return tile > out ? tile : out;
@@ -3228,8 +3256,11 @@ __global__ void __launch_bounds__(kThreads, OCC) set_v100_kernel(const SetArgs a
 
     extern __shared__ __align__(16) unsigned char sm_raw[];
     constexpr bool kHasIq1Lut = (TY == kIQ1_S || TY == kIQ1_M);
+    constexpr bool kHasIq2sLut = (TY == kIQ2_S);
+    constexpr size_t kLutBytes = kHasIq1Lut ? 4096u : (kHasIq2sLut ? 8192u : 0u);
     uint16_t* sm_iq1 = kHasIq1Lut ? reinterpret_cast<uint16_t*>(sm_raw) : nullptr;
-    __half* sw = reinterpret_cast<__half*>(kHasIq1Lut ? (sm_raw + 4096) : sm_raw);
+    uint2* sm_iq2s = kHasIq2sLut ? reinterpret_cast<uint2*>(sm_raw) : nullptr;
+    __half* sw = reinterpret_cast<__half*>(sm_raw + kLutBytes);
     __half* sx = sw + kBN * LDW;
 
     int e, row_off;
@@ -3265,16 +3296,17 @@ __global__ void __launch_bounds__(kThreads, OCC) set_v100_kernel(const SetArgs a
     const int wn_col = wn_id * (N_FRAGS * 16);
 
     __shared__ __align__(16) uint4 sm_g16[TY == kIQ2_XXS ? 256 : 1];
-    __shared__ __align__(16) uint4 sm_sgn[(TY == kIQ2_S) ? 256 : (TY == kIQ2_XXS ? 128 : 1)];
+    __shared__ __align__(16) uint4 sm_sgn[(TY == kIQ2_XXS) ? 128 : 1];
     __shared__ int s_idx[GU ? (MT * BM) : 1];
 
     if constexpr (kHasIq1Lut) {
         reinterpret_cast<uint4*>(sm_iq1)[tid] = reinterpret_cast<const uint4*>(g_iq1s_u16)[tid];
+    } else if constexpr (kHasIq2sLut) {
+        reinterpret_cast<uint4*>(sm_iq2s)[tid] = reinterpret_cast<const uint4*>(g_iq2s_u64)[tid];
+        reinterpret_cast<uint4*>(sm_iq2s)[tid + kThreads] = reinterpret_cast<const uint4*>(g_iq2s_u64)[tid + kThreads];
     } else if constexpr (TY == kIQ2_XXS) {
         sm_g16[tid] = g_iq2xxs_h2[tid];
         if (tid < 128) sm_sgn[tid] = g_sgn128_xor[tid];
-    } else if constexpr (TY == kIQ2_S) {
-        sm_sgn[tid] = g_sgn256_xor[tid];
     }
     if constexpr (GU) {
         for (int i = tid; i < MT * BM; i += kThreads)
@@ -3312,14 +3344,14 @@ __global__ void __launch_bounds__(kThreads, OCC) set_v100_kernel(const SetArgs a
                 const int ib = 2 * qh + (sub & 1), il = sub >> 1;
                 const int col_off = 32 * (sub & 1) + 8 * il;
                 for (int r = 4 * warp + rr; r < kBN; r += 32)
-                    dq_sub_h2<TY>(wrow_ptr(r), ibs, ib, il, sw + r * LDW + col_off, sm_g16, sm_sgn, sm_iq1);
+                    dq_sub_h2<TY>(wrow_ptr(r), ibs, ib, il, sw + r * LDW + col_off, sm_g16, sm_sgn, sm_iq1, sm_iq2s);
             } else {
                 const int kh = (k0 >> 7) & 1;
                 const int sub = lane & 15, rr = lane >> 4;
                 const int ib = 4 * kh + (sub & 3), il = sub >> 2;
                 const int col_off = 32 * (sub & 3) + 8 * il;
                 for (int r = 2 * warp + rr; r < kBN; r += 16)
-                    dq_sub_h2<TY>(wrow_ptr(r), ibs, ib, il, sw + r * LDW + col_off, sm_g16, sm_sgn, sm_iq1);
+                    dq_sub_h2<TY>(wrow_ptr(r), ibs, ib, il, sw + r * LDW + col_off, sm_g16, sm_sgn, sm_iq1, sm_iq2s);
             }
 #pragma unroll
             for (int t = 0; t < MT; ++t) {
@@ -3375,13 +3407,13 @@ __global__ void __launch_bounds__(kThreads, OCC) set_v100_kernel(const SetArgs a
                 const int ib = 4 * kh + (sub & 3), il = sub >> 2;
                 const int col_off = 32 * (sub & 3) + 8 * il;
                 for (int r = 2 * warp + rr; r < kBN; r += 16)
-                    dq_sub_h2<TY>(wrow_ptr(r), ibs, ib, il, sw + r * LDW + col_off, sm_g16, sm_sgn, sm_iq1);
+                    dq_sub_h2<TY>(wrow_ptr(r), ibs, ib, il, sw + r * LDW + col_off, sm_g16, sm_sgn, sm_iq1, sm_iq2s);
             } else {
                 const int ib = lane & 7, il = lane >> 3;
                 const int col_off = 32 * ib + 8 * il;
 #pragma unroll 1
                 for (int r = warp; r < kBN; r += 8)
-                    dq_sub_h2<TY>(wrow_ptr(r), ibs, ib, il, sw + r * LDW + col_off, sm_g16, sm_sgn, sm_iq1);
+                    dq_sub_h2<TY>(wrow_ptr(r), ibs, ib, il, sw + r * LDW + col_off, sm_g16, sm_sgn, sm_iq1, sm_iq2s);
             }
 #pragma unroll
             for (int t = 0; t < MT; ++t) {
