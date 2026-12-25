@@ -367,7 +367,8 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
     if (spec && room > 2 && g_rest.cfg.enabled) {
         std::vector<int> rdrafts;
         const int seq_id = m.seq_count() > 0 ? m.seq_bound() : 0;
-        if (g_rest.propose(m.tokens(), tok, room, rdrafts) > 0) {
+        const int rest_room = std::min(room, std::max(1, m.verify_max()));
+        if (g_rest.propose(m.tokens(), tok, rest_room, rdrafts, nullptr, true) > 0) {
             int acc = 0, next = -1;
             m.clear_draft_q();
             const double rt1 = rt_now();
@@ -2296,11 +2297,17 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     hin[(size_t) i].has_probed = (a.d_off > 0);
                     if (!want_s || raw_room <= 1) continue;
                     if (g_rest.cfg.enabled && raw_room > 2) {
-                        const int rmax = std::min(raw_room, 1 + std::max(sp_s20.rest_k, g_rest.cfg.max_draft));
-                        const int rlen = g_rest.propose(m.seq_tokens(a.seq), a.tok, rmax, pg.drafts[(size_t) i]);
-                        if (rlen > 0) {
+                        const bool cw_ok = (nn == 1) && g_rest.cfg.copy_window;
+                        const int max_rk = cw_ok
+                            ? std::max({sp_s20.rest_k_hi, sp_s20.rest_k, g_rest.cfg.copy_window_max})
+                            : std::max({sp_s20.rest_k_hi, sp_s20.rest_k, g_rest.cfg.max_draft});
+                        const int rmax = std::min({raw_room, vmax, 1 + max_rk});
+                        int rmatch = 0;
+                        const int rtier = g_rest.propose(m.seq_tokens(a.seq), a.tok, rmax, pg.drafts[(size_t) i], &rmatch, cw_ok);
+                        if (rtier > 0) {
                             rest_hit[(size_t) i] = 1;
-                            hin[(size_t) i].rest_draft_len = rlen;
+                            hin[(size_t) i].rest_draft_len = (int) pg.drafts[(size_t) i].size();
+                            hin[(size_t) i].rest_copy_win = cw_ok && (rmatch >= g_rest.cfg.copy_window_min_match);
                         }
                     }
                 }
@@ -2335,9 +2342,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     const bool want_s = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
                     if (!want_s || raw_room <= 1) continue;
                     if (g_rest.cfg.enabled && raw_room > 2) {
-                        const int rmax = (sp_s17.fixed_k > 0) ? std::min(raw_room, 1 + std::max(sp_s17.fixed_k, 4))
-                                                              : std::min(raw_room, 1 + g_rest.cfg.max_draft);
-                        if (g_rest.propose(m.seq_tokens(a.seq), a.tok, rmax, pg.drafts[(size_t) i]) > 0) {
+                        const bool cw_ok = (nn == 1) && g_rest.cfg.copy_window && (sp_s17.fixed_k <= 0);
+                        const int rmax = (sp_s17.fixed_k > 0)
+                            ? std::min(raw_room, 1 + std::max(sp_s17.fixed_k, 4))
+                            : std::min({raw_room, vmax, 1 + (cw_ok ? std::max(g_rest.cfg.max_draft, g_rest.cfg.copy_window_max) : g_rest.cfg.max_draft)});
+                        if (g_rest.propose(m.seq_tokens(a.seq), a.tok, rmax, pg.drafts[(size_t) i], nullptr, cw_ok) > 0) {
                             rest_hit[(size_t) i] = 1;
                             tin[(size_t) i] = {(int) pg.drafts[(size_t) i].size(), 0.92f, true};
                             continue;

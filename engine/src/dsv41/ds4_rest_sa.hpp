@@ -27,6 +27,9 @@ struct RestConfig {
     int ring_cap = 262144;     // 256K tokens (~4 MB host RAM for Tier-2 cross-agent ring)
     bool cross_agent = true;   // Enable Tier-2 shared cross-agent rolling pool
     bool self_history = true;  // Enable Tier-3 per-conversation dynamic suffix match
+    bool copy_window = false;       // DS4_REST_COPY_WINDOW (opt-in 0 default; 1 widens single-slot K on long matches)
+    int copy_window_min_match = 32; // DS4_REST_COPY_WINDOW_MIN_MATCH (>= 32-tok suffix match triggers wide copy window)
+    int copy_window_max = 48;       // DS4_REST_COPY_WINDOW_MAX (bounded by room-1 and verify_max()-1)
     std::string corpus_path;   // Optional binary int32 token corpus path (DS4_REST_CORPUS)
 
     static RestConfig from_env() {
@@ -43,6 +46,9 @@ struct RestConfig {
         c.ring_cap = std::clamp(env_int("DS4_REST_RING_CAP", 262144), 4096, 4194304);
         c.cross_agent = env_int("DS4_REST_CROSS_AGENT", 1) != 0;
         c.self_history = env_int("DS4_REST_SELF", 1) != 0;
+        c.copy_window = env_int("DS4_REST_COPY_WINDOW", 0) != 0;
+        c.copy_window_min_match = std::clamp(env_int("DS4_REST_COPY_WINDOW_MIN_MATCH", 32), c.min_match, 64);
+        c.copy_window_max = std::clamp(env_int("DS4_REST_COPY_WINDOW_MAX", 48), c.max_draft, 63);
         if (const char* p = std::getenv("DS4_REST_CORPUS"); p != nullptr && *p) {
             c.corpus_path = p;
             if (std::getenv("DS4_REST") == nullptr) c.enabled = true;
@@ -341,8 +347,13 @@ public:
                 std::fprintf(stderr, "ds4: DS4_REST: failed to load corpus '%s'\n", cfg.corpus_path.c_str());
             }
         } else if (cfg.enabled) {
-            std::fprintf(stderr, "ds4: DS4_REST=1 active (Tier-2 cross-agent ring=%d, Tier-3 self-history, min_match=%d, K=%d..%d)\n",
-                         cfg.ring_cap, cfg.min_match, cfg.min_draft, cfg.max_draft);
+            if (cfg.copy_window) {
+                std::fprintf(stderr, "ds4: DS4_REST=1 active (Tier-2 cross-agent ring=%d, Tier-3 self-history, min_match=%d, K=%d..%d, copy_window>=%d->K=%d)\n",
+                             cfg.ring_cap, cfg.min_match, cfg.min_draft, cfg.max_draft, cfg.copy_window_min_match, cfg.copy_window_max);
+            } else {
+                std::fprintf(stderr, "ds4: DS4_REST=1 active (Tier-2 cross-agent ring=%d, Tier-3 self-history, min_match=%d, K=%d..%d)\n",
+                             cfg.ring_cap, cfg.min_match, cfg.min_draft, cfg.max_draft);
+            }
         }
     }
 
@@ -365,13 +376,16 @@ public:
     // Propose lossless continuation drafts for conversation ending at (hist, last_tok).
     // Returns matched tier (1, 2, or 3) and populates `out` (>= min_draft tokens), or 0 on miss.
     int propose(const std::vector<int32_t>& hist, int32_t last_tok, int room, std::vector<int>& out,
-                int* out_match_len = nullptr) {
+                int* out_match_len = nullptr, bool allow_copy_window = false) {
         out.clear();
         if (out_match_len != nullptr) *out_match_len = 0;
         if (!cfg.enabled || room <= 2 || hist.size() < (size_t) std::max(3, cfg.min_match - 1)) return 0;
         ++queries;
-        const int cap = std::min(room - 1, cfg.max_draft);
-        if (cap < cfg.min_draft) return 0;
+        const int base_cap = std::min(room - 1, cfg.max_draft);
+        if (base_cap < cfg.min_draft) return 0;
+        const bool cw_active = allow_copy_window && cfg.copy_window;
+        const int cap = cw_active ? std::min(room - 1, std::max(cfg.max_draft, cfg.copy_window_max)) : base_cap;
+        const int early_match = std::max(32, cw_active ? cfg.copy_window_min_match : 32);
 
         int best_tier = 0;
         int best_match = 0;
@@ -408,7 +422,7 @@ public:
         }
 
         // Tier 2: Live Cross-Agent Rolling Pool
-        if (cfg.cross_agent && best_match < 32) {
+        if (cfg.cross_agent && best_match < early_match) {
             cand.clear();
             const int m2 = cross_pool.query(hist.data(), hist.size(), last_tok, cfg.min_match, cap, cand);
             if (m2 > best_match && (int) cand.size() >= cfg.min_draft) {
@@ -419,7 +433,7 @@ public:
         }
 
         // Tier 1: Static Workspace Suffix Array
-        if (!static_sa.empty() && best_match < 32) {
+        if (!static_sa.empty() && best_match < early_match) {
             cand.clear();
             const int m1 = static_sa.query(hist.data(), hist.size(), last_tok, cfg.min_match, cap, cand);
             if (m1 > best_match && (int) cand.size() >= cfg.min_draft) {
@@ -429,6 +443,10 @@ public:
             }
         }
 
+        if (best_tier > 0) {
+            const int eff_cap = (cw_active && best_match >= cfg.copy_window_min_match) ? cap : base_cap;
+            if ((int) out.size() > eff_cap) out.resize((size_t) eff_cap);
+        }
         if (best_tier == 1) ++hits_t1;
         else if (best_tier == 2) ++hits_t2;
         else if (best_tier == 3) ++hits_t3;

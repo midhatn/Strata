@@ -3,6 +3,7 @@
 #include "ds4_sched_s19.hpp"
 #include "ds4_sched_s20.hpp"
 #include "ds4_hold_s18.hpp"
+#include "ds4_rest_sa.hpp"
 
 #include <cstdio>
 #include <vector>
@@ -31,7 +32,7 @@ void test_s20_a_hybrid_spipe() {
     CHECK(cfg.effective_off_at(8) == 33, "enabled raises off_at to max_slots+1=33");
     CHECK(cfg.effective_off_at(64) == 64, "enabled respects larger explicit off_at=64");
 
-    // 1. par8 (2 slots/stage): both slots get full DSpark K=4 within budget=32
+    // 1. par8 (2 slots/stage): both slots get full DSpark K=5 (k_hi=5) within budget=32
     {
         std::vector<HybridSlotInput> slots = {
             {true, 64, 0, 0.75f, true},
@@ -39,9 +40,91 @@ void test_s20_a_hybrid_spipe() {
         };
         const auto res = hybrid_allocate_spipe(slots, 64, 32, 5, 5, cfg);
         CHECK(res.n_dspark == 2 && res.n_rest == 0, "par8 runs DSpark on both slots");
-        CHECK(res.k_cap[0] == 4 && res.k_cap[1] == 4, "par8 caps DSpark at k_hi=4");
+        CHECK(res.k_cap[0] == 5 && res.k_cap[1] == 5, "par8 gets full DSpark k_hi=5");
         CHECK(res.use_dspark[0] == 1 && res.use_dspark[1] == 1, "par8 marks both DSpark");
-        CHECK(res.total_rows == 10 && res.total_rows <= 32, "par8 stays well under max_t=32");
+        CHECK(res.total_rows == 12 && res.total_rows <= 32, "par8 stays well under max_t=32");
+    }
+
+    // 1b. S21-B regression: Tier-2 REST returns best_tier=2 with drafts.size()=16;
+    //     small-group spipe (nn=1..2) MUST allocate k_cap=16 (rest_k_hi=16), NOT 2!
+    {
+        strata::ds4::RestSpecPool pool;
+        pool.cfg.enabled = true;
+        pool.cfg.cross_agent = true;
+        pool.cfg.self_history = false;
+        pool.cfg.min_match = 12;
+        pool.cfg.min_draft = 6;
+        pool.cfg.max_draft = 16;
+        pool.cross_pool.init(4096);
+        std::vector<int> span(96);
+        for (int i = 0; i < 96; ++i) span[(size_t) i] = 1000 + i;
+        pool.observe_emitted(1, span.data(), (int) span.size());
+        std::vector<int32_t> hist(span.begin(), span.begin() + 39);
+        const int32_t last_tok = span[39];
+        std::vector<int> drafts;
+        int mlen = 0;
+        const int rtier = pool.propose(hist, last_tok, 64, drafts, &mlen, false);
+        CHECK(rtier == 2 && mlen == 40 && drafts.size() == 16,
+              "Tier-2 REST returns best_tier=2 while populating 16 draft tokens");
+        std::vector<HybridSlotInput> slots = {
+            {true, 64, (int) drafts.size(), 0.75f, true, false},
+        };
+        const auto res = hybrid_allocate_spipe(slots, 64, 32, 5, 5, cfg);
+        CHECK(res.n_rest == 1 && res.n_dspark == 0, "nn=1 REST hit exits DSpark");
+        CHECK(res.k_cap[0] == 16 && res.total_rows == 17,
+              "nn=1 Tier-2 REST allocates full k_cap=16 (not truncated to best_tier=2 or rest_k=6)");
+        // nn=2 both hitting REST=16 split the 32-row budget evenly (2 anchors + 15 + 15 drafts = 32)
+        std::vector<HybridSlotInput> slots2 = {
+            {true, 64, 16, 0.75f, true, false},
+            {true, 64, 16, 0.75f, true, false},
+        };
+        const auto res2 = hybrid_allocate_spipe(slots2, 64, 32, 5, 5, cfg);
+        CHECK(res2.total_rows == 32 && res2.k_cap[0] == 15 && res2.k_cap[1] == 15,
+              "nn=2 REST shares full 32-row budget (15+15 drafts + 2 anchors)");
+    }
+
+    // 1c. S21-B opt-in DS4_REST_COPY_WINDOW: widens single-slot K up to 48 on >=32-tok matches
+    {
+        strata::ds4::RestSpecPool pool;
+        pool.cfg.enabled = true;
+        pool.cfg.cross_agent = true;
+        pool.cfg.self_history = false;
+        pool.cfg.min_match = 12;
+        pool.cfg.min_draft = 6;
+        pool.cfg.max_draft = 16;
+        CHECK(!pool.cfg.copy_window, "DS4_REST_COPY_WINDOW defaults to opt-in false");
+        pool.cross_pool.init(4096);
+        std::vector<int> span(128);
+        for (int i = 0; i < 128; ++i) span[(size_t) i] = 2000 + i;
+        pool.observe_emitted(2, span.data(), (int) span.size());
+        // 40-tok match (>= 32) with 88 continuation tokens available
+        std::vector<int32_t> h40(span.begin(), span.begin() + 39);
+        std::vector<int> drafts;
+        int mlen = 0;
+        // Disabled copy_window keeps K=16
+        CHECK(pool.propose(h40, span[39], 64, drafts, &mlen, true) == 2 && drafts.size() == 16,
+              "copy_window=false stays capped at max_draft=16");
+        // Enable opt-in copy_window
+        pool.cfg.copy_window = true;
+        pool.cfg.copy_window_min_match = 32;
+        pool.cfg.copy_window_max = 48;
+        // Multi-slot caller (allow_copy_window=false) stays capped at 16
+        CHECK(pool.propose(h40, span[39], 64, drafts, &mlen, false) == 2 && drafts.size() == 16,
+              "multi-slot allow_copy_window=false stays capped at 16");
+        // Short match (20 < 32) stays capped at 16
+        std::vector<int32_t> h20(span.begin() + 20, span.begin() + 39);
+        CHECK(pool.propose(h20, span[39], 64, drafts, &mlen, true) == 2 && mlen == 20 && drafts.size() == 16,
+              "short match < 32 stays capped at 16");
+        // Single-slot long match (>= 32) widens to K=48 bounded by room-1
+        CHECK(pool.propose(h40, span[39], 64, drafts, &mlen, true) == 2 && mlen == 40 && drafts.size() == 48,
+              "single-slot >=32 match widens copy window to K=48");
+        CHECK(pool.propose(h40, span[39], 30, drafts, &mlen, true) == 2 && drafts.size() == 29,
+              "copy window strictly respects room-1 bound");
+        // hybrid_allocate_spipe accepts nn=1 rest_copy_win=true up to vmax=64
+        std::vector<HybridSlotInput> scw = {{true, 64, 48, 0.75f, true, true}};
+        const auto rcw = hybrid_allocate_spipe(scw, 64, 32, 5, 5, cfg);
+        CHECK(rcw.k_cap[0] == 48 && rcw.total_rows == 49 && rcw.n_rest == 1 && rcw.n_dspark == 0,
+              "nn=1 hybrid_allocate_spipe grants full K=48 copy window within kWin=64");
     }
 
     // 2. par16 (4 slots/stage): 2 REST hits exit DSpark, 1 high-EMA gets DSpark, 1 low-EMA skipped!
@@ -116,6 +199,13 @@ void test_s20_a_hybrid_spipe() {
 
 void test_s20_b_fsg_taps_and_multi() {
     using namespace strata::ds4::s20;
+
+    // S21-B default policy: DS4_FSG_TAPS defaults ON, DS4_FSG_MULTI defaults opt-in OFF
+    {
+        FsgS20Cfg def_fsg;
+        CHECK(def_fsg.fsg_taps, "DS4_FSG_TAPS defaults to enabled");
+        CHECK(!def_fsg.fsg_multi, "DS4_FSG_MULTI defaults to opt-in false");
+    }
 
     // Explicit DS4_STAGE_GRAPH=0 always wins (rollback guarantee)
     CHECK(!fsg_multi_stage_graph_enabled(0, true, true, 16), "explicit DS4_STAGE_GRAPH=0 overrides FSG_MULTI");
