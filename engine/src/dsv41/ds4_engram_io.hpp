@@ -19,7 +19,14 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #if defined(__linux__)
+#include <linux/mman.h>
 #include <sys/syscall.h>
+#ifndef MAP_HUGE_SHIFT
+#define MAP_HUGE_SHIFT 26
+#endif
+#ifndef MAP_HUGE_1GB
+#define MAP_HUGE_1GB (30u << MAP_HUGE_SHIFT)
+#endif
 #endif
 #endif
 
@@ -194,6 +201,36 @@ public:
 #endif
         ranges_.clear();
         total_bytes_ = 0;
+        huge1g_ranges_ = 0;
+        huge1g_bytes_ = 0;
+        huge1g_fallback_ranges_ = 0;
+    }
+
+    /// Opt-in 1 GiB HugeTLB pages for DS4_ENGRAM_RAM=2 (DS4_ENGRAM_HUGE1G=1; default OFF; graceful 2 MiB THP fallback).
+    static bool engram_huge1g_enabled() {
+        const char* e = std::getenv("DS4_ENGRAM_HUGE1G");
+        return e != nullptr && std::atoi(e) != 0;
+    }
+
+    /// Minimum range size to attempt 1 GiB HugeTLB allocation (DS4_ENGRAM_HUGE1G_MIN_MB; default 512 MiB).
+    static uint64_t engram_huge1g_min_bytes() {
+        const char* e = std::getenv("DS4_ENGRAM_HUGE1G_MIN_MB");
+        if (e == nullptr || *e == '\0') return 512ull << 20;
+        const long mb = std::atol(e);
+        return mb <= 0 ? 0ull : ((uint64_t) mb << 20);
+    }
+
+    /// Number of currently free 1 GiB HugeTLB pages on Linux (0 on other platforms or if unavailable).
+    static uint64_t free_huge1g_pages() {
+#if defined(__linux__)
+        if (std::FILE* f = std::fopen("/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages", "r")) {
+            unsigned long long n = 0;
+            const int ok = std::fscanf(f, "%llu", &n);
+            std::fclose(f);
+            return ok == 1 ? (uint64_t) n : 0ull;
+        }
+#endif
+        return 0ull;
     }
 
     const uint8_t* map_range(const std::string& path, int file, uint64_t off, uint64_t len, std::string& err) {
@@ -359,12 +396,14 @@ public:
 #endif
     }
 
-    /// Allocate anonymous NUMA-interleaved (2 MiB THP when safe) RAM and stream-load [off, off+len) in parallel
-    /// via pread + POSIX_FADV_DONTNEED (avoids double-buffering in OS page cache and guarantees 50/50 multi-socket
-    /// placement + 512x fewer TLB entries).  Used by DS4_ENGRAM_RAM=2.
+    /// Allocate anonymous NUMA-interleaved (opt-in 1 GiB HugeTLB via DS4_ENGRAM_HUGE1G=1 with graceful fallback to
+    /// 2 MiB THP) RAM and stream-load [off, off+len) in parallel via pread + POSIX_FADV_DONTNEED (avoids double-
+    /// buffering in OS page cache and guarantees 50/50 multi-socket placement). Used by DS4_ENGRAM_RAM=2.
     const uint8_t* load_anon_range(const std::string& path, int file, uint64_t off, uint64_t len, int threads,
                                    bool do_mlock, bool& locked_ok_inout, std::string& lock_warn, std::string& err,
-                                   int* numa_nodes_out = nullptr, bool* thp_out = nullptr) {
+                                   int* numa_nodes_out = nullptr, bool* thp_out = nullptr,
+                                   bool* huge1g_out = nullptr) {
+        if (huge1g_out) *huge1g_out = false;
 #if defined(_WIN32)
         (void) path; (void) file; (void) off; (void) len; (void) threads;
         (void) do_mlock; (void) locked_ok_inout; (void) lock_warn; (void) numa_nodes_out; (void) thp_out;
@@ -386,9 +425,41 @@ public:
             err = "range exceeds file size (" + path + ")";
             return nullptr;
         }
+
         const size_t align2m = (size_t) 2u << 20;
-        const size_t map_len = ((size_t) len + align2m - 1u) & ~(align2m - 1u);
-        void* raw = ::mmap(nullptr, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (len > (uint64_t) std::numeric_limits<size_t>::max() - (align2m - 1u)) {
+            os::close_fd(fd);
+            err = "range exceeds addressable size";
+            return nullptr;
+        }
+        size_t map_len = ((size_t) len + align2m - 1u) & ~(align2m - 1u);
+        void* raw = MAP_FAILED;
+        bool used_huge1g = false;
+        bool fell_back_huge1g = false;
+        int huge1g_errno = 0;
+
+#if defined(__linux__) && defined(MAP_HUGETLB)
+        if (engram_huge1g_enabled() && len >= engram_huge1g_min_bytes()) {
+            const size_t align1g = (size_t) 1u << 30;
+            if (len <= (uint64_t) std::numeric_limits<size_t>::max() - (align1g - 1u)) {
+                const size_t hlen = ((size_t) len + align1g - 1u) & ~(align1g - 1u);
+                // Omit MAP_NORESERVE so the kernel validates pool availability up front (zero late SIGBUS risk).
+                void* hraw = ::mmap(nullptr, hlen, PROT_READ | PROT_WRITE,
+                                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_1GB, -1, 0);
+                if (hraw != MAP_FAILED) {
+                    raw = hraw;
+                    map_len = hlen;
+                    used_huge1g = true;
+                } else {
+                    huge1g_errno = errno;
+                    fell_back_huge1g = true;
+                }
+            }
+        }
+#endif
+        if (raw == MAP_FAILED) {
+            raw = ::mmap(nullptr, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        }
         if (raw == MAP_FAILED) {
             const int me = errno;
             os::close_fd(fd);
@@ -405,16 +476,28 @@ public:
 #endif
         bool use_thp = false;
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-        static const bool want_thp = [] {
-            if (const char* e = std::getenv("DS4_ENGRAM_THP")) return std::atoi(e) != 0;
-            if (const char* e = std::getenv("STRATA_DS4_THP")) return std::atoi(e) != 0;
-            return true;   // 2 MiB PMD hugepages cut TLB entries 512x (49.5M -> 96K) for random Engram lookups
-        }();
-        if (want_thp) {
-            use_thp = (::madvise(raw, map_len, MADV_HUGEPAGE) == 0);
+        if (!used_huge1g) {
+            static const bool want_thp = [] {
+                if (const char* e = std::getenv("DS4_ENGRAM_THP")) return std::atoi(e) != 0;
+                if (const char* e = std::getenv("STRATA_DS4_THP")) return std::atoi(e) != 0;
+                return true;   // 2 MiB PMD hugepages cut TLB entries 512x (49.5M -> 96K) for random Engram lookups
+            }();
+            if (want_thp) {
+                use_thp = (::madvise(raw, map_len, MADV_HUGEPAGE) == 0);
+            }
         }
 #endif
-        if (thp_out) *thp_out = use_thp;
+        if (thp_out) *thp_out = use_thp || used_huge1g;
+        if (huge1g_out) *huge1g_out = used_huge1g;
+        if (used_huge1g) {
+            std::fprintf(stderr, "ds4: DS4_ENGRAM_HUGE1G=1 active for range %zu (%.2f GiB -> %zu x 1 GiB hugetlb, numa_interleave=%d)\n",
+                         ranges_.size(), (double) len / (double) (1ull << 30), map_len >> 30,
+                         numa_cnt > 1 ? numa_cnt : 0);
+        } else if (fell_back_huge1g) {
+            std::fprintf(stderr, "ds4: DS4_ENGRAM_HUGE1G=1 range %zu (%.2f GiB) fell back to 2 MiB THP (%s; free_1g=%llu)\n",
+                         ranges_.size(), (double) len / (double) (1ull << 30), std::strerror(huge1g_errno),
+                         (unsigned long long) free_huge1g_pages());
+        }
 
         const size_t stripe_bytes = (size_t) 32u << 20;
         const size_t n_stripes = ((size_t) len + stripe_bytes - 1u) / stripe_bytes;
@@ -457,7 +540,10 @@ public:
         r.map_len = map_len;
         r.data = static_cast<const uint8_t*>(raw);
         r.locked_bytes = 0;
-        if (do_mlock && locked_ok_inout) {
+        r.is_huge1g = used_huge1g;
+        // 1 GiB HugeTLB pages are already permanently kernel-pinned (non-swappable), and 256 MiB mlock chunks would
+        // return EINVAL on a 1 GiB-aligned VMA, so skip explicit mlock/munlock for hugetlb ranges.
+        if (do_mlock && locked_ok_inout && !used_huge1g) {
             const size_t lock_chunk = (size_t) 256u << 20;
             uint8_t* base = static_cast<uint8_t*>(r.map_base);
             for (size_t o = 0; o < r.map_len; o += lock_chunk) {
@@ -483,12 +569,21 @@ public:
         }
         ranges_.push_back(r);
         total_bytes_ += len;
+        if (used_huge1g) {
+            ++huge1g_ranges_;
+            huge1g_bytes_ += map_len;
+        } else if (fell_back_huge1g) {
+            ++huge1g_fallback_ranges_;
+        }
         return r.data;
 #endif
     }
 
     uint64_t total_bytes() const { return total_bytes_; }
     size_t range_count() const { return ranges_.size(); }
+    size_t huge1g_ranges() const { return huge1g_ranges_; }
+    uint64_t huge1g_bytes() const { return huge1g_bytes_; }
+    size_t huge1g_fallback_ranges() const { return huge1g_fallback_ranges_; }
 
 private:
     static int discover_numa_mask(unsigned long numa_mask[4]) {
@@ -535,9 +630,13 @@ private:
         size_t map_len = 0;
         const uint8_t* data = nullptr;
         size_t locked_bytes = 0;
+        bool is_huge1g = false;
     };
     std::vector<Range> ranges_;
     uint64_t total_bytes_ = 0;
+    size_t huge1g_ranges_ = 0;
+    uint64_t huge1g_bytes_ = 0;
+    size_t huge1g_fallback_ranges_ = 0;
 };
 
 /// A batch of rows (one Engram layer of a window): reads, the other places a row read once goes, and its state.
@@ -647,6 +746,17 @@ public:
                 for (int i = 0; i < jobs; ++i) cv_.notify_one();
         }
     }
+    /// Inline row-count threshold for direct-RAM gather before fanning out to EgReader threads (DS4_EG_INLINE_MAX; default 256).
+    static int eg_inline_max() {
+        static const int lim = [] {
+            const char* e = std::getenv("DS4_EG_INLINE_MAX");
+            if (e == nullptr || *e == '\0') return 256;
+            const int v = std::atoi(e);
+            if (v < 0) return 0;
+            return v > 4096 ? 4096 : v;
+        }();
+        return lim;
+    }
     /// Lock-free direct-RAM gather across reader threads (DS4_ENGRAM_RAM=1/2: 0 syscalls, 0 FDs, 0 row-cache locks).
     void submit_ram(EgBatch& b) {
         b.ram_mode = true;
@@ -660,7 +770,7 @@ public:
             b.left.store(0, std::memory_order_release);
             return;
         }
-        if (th_.empty() || n <= 256) {
+        if (th_.empty() || n <= eg_inline_max()) {
             exec_ram_slice(b, 0, n);
             b.t1.store(now_ns(), std::memory_order_relaxed);
             b.left.store(0, std::memory_order_release);

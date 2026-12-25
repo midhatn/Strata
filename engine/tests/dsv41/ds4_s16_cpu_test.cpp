@@ -4,18 +4,24 @@
 
 #include "ds4_cpu_s16.cuh"
 #include "ds4_ar_s16.cuh"
+#include "ds4_engram_io.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
 #include <random>
+#include <string>
 #include <thread>
 #include <vector>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -397,12 +403,148 @@ void test_host_shm_switch(int n_pairs, bool use_avx512, bool fp16) {
     sw.stop();
 }
 
+void test_engram_huge1g_and_bind_numa() {
+#if !defined(_WIN32)
+    // 1. Create a small temporary file (64 KiB) with deterministic bytes to test EgRamStore::load_anon_range
+    char tmpl[] = "/tmp/ds4_s17_eg_test_XXXXXX";
+    const int fd = ::mkstemp(tmpl);
+    CHECK(fd >= 0, "mkstemp for EgRamStore test");
+    if (fd < 0) return;
+    const size_t nbytes = 65536;
+    std::vector<uint8_t> pattern(nbytes);
+    for (size_t i = 0; i < nbytes; ++i) pattern[i] = (uint8_t) ((i * 131u + 17u) & 0xffu);
+    const ssize_t wr = ::write(fd, pattern.data(), nbytes);
+    ::close(fd);
+    CHECK(wr == (ssize_t) nbytes, "write test pattern");
+
+    auto set_env = [](const char* k, const char* v) {
+        if (v != nullptr) ::setenv(k, v, 1);
+        else ::unsetenv(k);
+    };
+
+    // Case A: DS4_ENGRAM_HUGE1G=0 -> standard 2 MiB THP anon path
+    {
+        set_env("DS4_ENGRAM_HUGE1G", "0");
+        set_env("DS4_ENGRAM_HUGE1G_MIN_MB", nullptr);
+        EgRamStore store;
+        bool locked_ok = false, thp_on = false, huge1g_on = true;
+        std::string lwarn, err;
+        const uint8_t* ptr = store.load_anon_range(tmpl, 0, 0, nbytes, 2, false, locked_ok, lwarn, err,
+                                                   nullptr, &thp_on, &huge1g_on);
+        CHECK(ptr != nullptr && err.empty(), "EgRamStore HUGE1G=0 load succeeded");
+        CHECK(!huge1g_on && store.huge1g_ranges() == 0 && store.huge1g_fallback_ranges() == 0,
+              "EgRamStore HUGE1G=0 did not attempt 1G");
+        if (ptr != nullptr) CHECK(std::memcmp(ptr, pattern.data(), nbytes) == 0, "HUGE1G=0 byte-exact");
+        store.clear();
+    }
+
+    // Case B: DS4_ENGRAM_HUGE1G=1 with default 512 MiB min threshold -> small 64 KiB file skips 1G cleanly!
+    {
+        set_env("DS4_ENGRAM_HUGE1G", "1");
+        set_env("DS4_ENGRAM_HUGE1G_MIN_MB", nullptr);
+        EgRamStore store;
+        bool locked_ok = false, thp_on = false, huge1g_on = true;
+        std::string lwarn, err;
+        const uint8_t* ptr = store.load_anon_range(tmpl, 0, 0, nbytes, 2, false, locked_ok, lwarn, err,
+                                                   nullptr, &thp_on, &huge1g_on);
+        CHECK(ptr != nullptr && err.empty(), "EgRamStore HUGE1G=1 small-range skip succeeded");
+        CHECK(!huge1g_on && store.huge1g_ranges() == 0 && store.huge1g_fallback_ranges() == 0,
+              "EgRamStore HUGE1G=1 skips ranges below 512 MiB threshold");
+        if (ptr != nullptr) CHECK(std::memcmp(ptr, pattern.data(), nbytes) == 0, "HUGE1G=1 small byte-exact");
+        store.clear();
+    }
+
+    // Case C: DS4_ENGRAM_HUGE1G=1 with DS4_ENGRAM_HUGE1G_MIN_MB=0 -> forces 1G attempt (exercises real 1G or graceful 2M fallback!)
+    {
+        set_env("DS4_ENGRAM_HUGE1G", "1");
+        set_env("DS4_ENGRAM_HUGE1G_MIN_MB", "0");
+        const uint64_t free_before = EgRamStore::free_huge1g_pages();
+        EgRamStore store;
+        bool locked_ok = true, thp_on = false, huge1g_on = false;
+        std::string lwarn, err;
+        const uint8_t* ptr = store.load_anon_range(tmpl, 0, 0, nbytes, 2, true /* verify mlock safety */,
+                                                   locked_ok, lwarn, err, nullptr, &thp_on, &huge1g_on);
+        CHECK(ptr != nullptr && err.empty(), "EgRamStore HUGE1G=1 min_mb=0 succeeded (1G or graceful fallback)");
+        if (ptr != nullptr) CHECK(std::memcmp(ptr, pattern.data(), nbytes) == 0, "HUGE1G=1 min_mb=0 byte-exact");
+        if (huge1g_on) {
+            CHECK(store.huge1g_ranges() == 1 && store.huge1g_bytes() == (1ull << 30), "1G hugetlb counters exact");
+            CHECK(locked_ok, "1G hugetlb skips mlock EINVAL cleanly");
+            store.clear();
+            CHECK(store.huge1g_ranges() == 0 && store.huge1g_bytes() == 0, "clear resets 1G counters");
+            CHECK(EgRamStore::free_huge1g_pages() >= free_before, "1G hugepage cleanly returned on munmap");
+        } else {
+            CHECK(store.huge1g_ranges() == 0 && store.huge1g_fallback_ranges() == 1,
+                  "graceful 2M THP fallback counted when 1G pool empty");
+            store.clear();
+        }
+    }
+
+    set_env("DS4_ENGRAM_HUGE1G", nullptr);
+    set_env("DS4_ENGRAM_HUGE1G_MIN_MB", nullptr);
+    ::unlink(tmpl);
+
+    // 2. Test bind_host_numa() null guards + page-aligned binding
+    CHECK(!bind_host_numa(nullptr, 4096, 0), "bind_host_numa null guard");
+    CHECK(!bind_host_numa((void*) 0x1000, 0, 0), "bind_host_numa zero-size guard");
+    CHECK(!bind_host_numa((void*) 0x1000, 4096, -1), "bind_host_numa negative-node guard");
+    void* p = nullptr;
+    if (::posix_memalign(&p, 4096, 65536) == 0 && p != nullptr) {
+        std::memset(p, 0x5a, 65536);
+        (void) bind_host_numa(p, 65536, 0, true);
+        std::free(p);
+    }
+
+    // 3. Real-shape FP8 split Engram gather sanity + timing (w_row_bytes=256, s_row_bytes=8, cols=8)
+    const size_t n_rows = 4096;
+    std::vector<uint8_t> w_tbl(n_rows * 256), s_tbl(n_rows * 8);
+    for (size_t i = 0; i < w_tbl.size(); ++i) w_tbl[i] = (uint8_t) (i * 37u + 3u);
+    for (size_t i = 0; i < s_tbl.size(); ++i) s_tbl[i] = (uint8_t) (i * 19u + 1u);
+    EgRamLayer lay{};
+    lay.w_ptr = w_tbl.data();
+    lay.w_bytes = w_tbl.size();
+    lay.s_ptr = s_tbl.data();
+    lay.s_bytes = s_tbl.size();
+    lay.n_rows = n_rows;
+    lay.w_row_bytes = 256;
+    lay.s_row_bytes = 8;
+    lay.fmt = 3;
+
+    EgReader reader;
+    reader.start({}, 8);
+    const int T = 64, cols = 8;
+    EgBatch batch;
+    batch.ram_layer = &lay;
+    batch.ram_cols = cols;
+    batch.ram_eg_rb = 256;
+    batch.ram_hd = 256;
+    batch.ram_per = (size_t) cols * (256u + 8u);
+    std::vector<uint8_t> dst((size_t) T * batch.ram_per, 0);
+    batch.ram_dst = dst.data();
+    batch.ram_ids.resize((size_t) T * cols);
+    for (size_t i = 0; i < batch.ram_ids.size(); ++i) batch.ram_ids[i] = (int64_t) ((i * 73u + 11u) % n_rows);
+    reader.submit_ram(batch);
+    reader.wait(batch);
+    for (int t = 0; t < T; ++t) {
+        const uint8_t* row0 = dst.data() + (size_t) t * batch.ram_per;
+        for (int c = 0; c < cols; ++c) {
+            const uint64_t id = (uint64_t) batch.ram_ids[(size_t) t * cols + c];
+            CHECK(std::memcmp(row0 + (size_t) c * 256u, w_tbl.data() + id * 256u, 256u) == 0,
+                  "EgReader fmt=3 weight copy exact");
+            CHECK(std::memcmp(row0 + (size_t) cols * 256u + (size_t) c * 8u, s_tbl.data() + id * 8u, 8u) == 0,
+                  "EgReader fmt=3 scale copy exact");
+        }
+    }
+    reader.stop();
+#endif
+}
+
 }  // namespace
 
 int main() {
     test_collect_touched();
     test_numa_scheduler_concurrency_and_rollback();
     test_cpu_ops_bit_exact();
+    test_engram_huge1g_and_bind_numa();
     test_host_shm_switch(2, false, false);
     test_host_shm_switch(2, false, true);
     test_host_shm_switch(4, false, false);

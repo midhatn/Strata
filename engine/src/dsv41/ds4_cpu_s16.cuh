@@ -14,6 +14,11 @@
 #include <mutex>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 #if !defined(STRATA_METAL) && !defined(STRATA_USE_HIP) && defined(__CUDACC__)
 #include <cuda_runtime.h>
 #include "ds4_launch.h"
@@ -39,6 +44,34 @@ inline bool prefill_cpu_sparse_d2h_on() {
         return e == nullptr || std::atoi(e) != 0;
     }();
     return on;
+}
+
+/// Enable zero-VRAM mapped scatter-add return for DS4_PREFILL_CPU_MAX (default ON; DS4_PREFILL_CPU_MAPPED_OUT=0 rollback).
+inline bool prefill_cpu_mapped_out_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("DS4_PREFILL_CPU_MAPPED_OUT");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+/// Bind a host allocation [ptr, ptr+bytes) to `numa_node` via MPOL_BIND (optionally migrating already-faulted pages
+/// via MPOL_MF_MOVE) so per-GPU prefill staging buffers stay 100% socket-local for Intel L3-DDIO with 0 UPI snoops.
+inline bool bind_host_numa(void* ptr, size_t bytes, int numa_node, bool move_pages = true) {
+#if defined(__linux__) && defined(SYS_mbind)
+    if (ptr == nullptr || bytes == 0 || numa_node < 0 || numa_node >= 256) return false;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t pg_mask = ~uintptr_t(4095);
+    const uintptr_t aligned = addr & pg_mask;
+    const size_t len = ((addr + bytes + 4095u) & pg_mask) - aligned;
+    unsigned long mask[4] = {0, 0, 0, 0};
+    mask[numa_node / 64] = 1ul << (numa_node % 64);
+    const unsigned flags = move_pages ? (1u << 1) /* MPOL_MF_MOVE */ : 0u;
+    return ::syscall(SYS_mbind, reinterpret_cast<void*>(aligned), len, 2 /* MPOL_BIND */, mask, 256ul, flags) == 0;
+#else
+    (void) ptr; (void) bytes; (void) numa_node; (void) move_pages;
+    return false;
+#endif
 }
 
 /// Enable opportunistic per-socket NUMA locking for DS4_PREFILL_CPU_MAX (default ON; DS4_PREFILL_CPU_SOCKET_SPLIT=0 rollback).
@@ -306,6 +339,43 @@ inline void launch_pack_touched_x(const float* x_src, const int* idx, float* dst
     if (n_touched <= 0 || T <= 0 || dim <= 0) return;
     strata_ds4_launch(pack_touched_x_kernel, (unsigned) n_touched, 256u, 0, s,
                       x_src, idx, dst_packed, n_touched, T, dim);
+}
+
+/// Zero-VRAM vectorized sparse activation scatter-add kernel (exact 0-ULP mirror of pack_touched_x_kernel):
+/// reads `n_touched` packed output rows directly from GPU-mapped WB THP host memory `src_packed[n_touched, dim]`
+/// and accumulates `acc[idx[r], d] = __fadd_rn(acc[idx[r], d], src_packed[r, d])` in one single kernel, eliminating
+/// two cudaMemcpyAsync H2D calls, c.y/c.pos VRAM staging, and c.C chunking overhead.
+__global__ void __launch_bounds__(256) scatter_add_touched_out_kernel(float* __restrict__ acc,
+                                                                      const float* __restrict__ src_packed,
+                                                                      const int* __restrict__ idx,
+                                                                      int n_touched, int T, int dim) {
+    const int r = (int) blockIdx.x;
+    if (r >= n_touched) return;
+    const int tok = idx[r];
+    if ((unsigned) tok >= (unsigned) T) return;
+    float* __restrict__ dst = acc + (size_t) tok * (size_t) dim;
+    const float* __restrict__ src = src_packed + (size_t) r * (size_t) dim;
+    if ((dim & 3) == 0 && ((((uintptr_t) dst) | ((uintptr_t) src)) & 15u) == 0u) {
+        const int d4 = dim >> 2;
+        float4* __restrict__ d4p = reinterpret_cast<float4*>(dst);
+        const float4* __restrict__ s4 = reinterpret_cast<const float4*>(src);
+        for (int i = (int) threadIdx.x; i < d4; i += (int) blockDim.x) {
+            const float4 a = d4p[i];
+            const float4 b = s4[i];
+            d4p[i] = make_float4(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y), __fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
+        }
+    } else {
+        for (int d = (int) threadIdx.x; d < dim; d += (int) blockDim.x) {
+            dst[d] = __fadd_rn(dst[d], src[d]);
+        }
+    }
+}
+
+inline void launch_scatter_add_touched_out(float* acc, const float* src_packed, const int* idx,
+                                           int n_touched, int T, int dim, cudaStream_t s) {
+    if (n_touched <= 0 || T <= 0 || dim <= 0) return;
+    strata_ds4_launch(scatter_add_touched_out_kernel, (unsigned) n_touched, 256u, 0, s,
+                      acc, src_packed, idx, n_touched, T, dim);
 }
 
 #endif  // CUDA

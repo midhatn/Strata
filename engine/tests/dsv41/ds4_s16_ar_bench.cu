@@ -77,12 +77,15 @@ void bench_p0_pack_touched_x(int dev) {
     for (size_t i = 0; i < h_src.size(); ++i) h_src[i] = (float) ((int) (i % 1021) - 510) * 0.015625f;
 
     float* d_x = nullptr;
+    float* d_acc = nullptr;
     float* d_scratch = nullptr;
     int* d_idx_dev = nullptr;
     CK(cudaMalloc(&d_x, full_bytes));
+    CK(cudaMalloc(&d_acc, full_bytes));
     CK(cudaMalloc(&d_scratch, 256ull * D * sizeof(float)));
     CK(cudaMalloc(&d_idx_dev, 256ull * sizeof(int)));
     CK(cudaMemcpy(d_x, h_src.data(), full_bytes, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_acc, h_src.data(), full_bytes, cudaMemcpyHostToDevice));
 
     // Resolve local NUMA node for realistic WB THP placement
     int numa = 0;
@@ -169,12 +172,57 @@ void bench_p0_pack_touched_x(int dev) {
         const double mb = (double) nt * D * 4.0 / (1024.0 * 1024.0);
         std::printf("  n_touched=%3d (%.2f MB): VarA(0-VRAM mapped)=%6.3f ms (%5.1fx) | VarB(scratch+DMA)=%6.3f ms (%5.1fx)\n",
                     nt, mb, ms_a, base_ms / ms_a, ms_b, base_ms / ms_b);
+
+        // Wave S17 P0: Benchmark & 0-ULP parity check for scatter_add_touched_out_kernel (1 fused mapped kernel vs 2x H2D + add)
+        std::vector<float> h_out_ref(full_bytes / sizeof(float));
+        CK(cudaMemcpy(d_acc, h_src.data(), full_bytes, cudaMemcpyHostToDevice));
+        const float* h_add = reinterpret_cast<const float*>(h_packed_wb.h_ptr);
+        launch_scatter_add_touched_out(d_acc, reinterpret_cast<const float*>(h_packed_wb.d_ptr),
+                                       reinterpret_cast<const int*>(h_idx_wb.d_ptr), nt, T, D, st);
+        CK(cudaStreamSynchronize(st));
+        CK(cudaMemcpy(h_out_ref.data(), d_acc, full_bytes, cudaMemcpyDeviceToHost));
+        for (int r = 0; r < nt; ++r) {
+            const int tok = h_idx[r];
+            for (int d = 0; d < D; ++d) {
+                const float expect = h_src[(size_t) tok * D + d] + h_add[(size_t) r * D + d];
+                if (h_out_ref[(size_t) tok * D + d] != expect) {
+                    CHECK(false, "scatter_add_touched_out_kernel 0-ULP exact");
+                    break;
+                }
+            }
+        }
+        for (int i = 0; i < 10; ++i) {
+            launch_scatter_add_touched_out(d_acc, reinterpret_cast<const float*>(h_packed_wb.d_ptr),
+                                           reinterpret_cast<const int*>(h_idx_wb.d_ptr), nt, T, D, st);
+        }
+        CK(cudaStreamSynchronize(st));
+        const auto ts0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < iters; ++i) {
+            launch_scatter_add_touched_out(d_acc, reinterpret_cast<const float*>(h_packed_wb.d_ptr),
+                                           reinterpret_cast<const int*>(h_idx_wb.d_ptr), nt, T, D, st);
+            CK(cudaStreamSynchronize(st));
+        }
+        const double ms_sc_mapped = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - ts0).count() / iters;
+
+        const auto td0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < iters; ++i) {
+            CK(cudaMemcpyAsync(d_idx_dev, h_idx, (size_t) nt * sizeof(int), cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(d_scratch, h_packed_wb.h_ptr, (size_t) nt * D * sizeof(float), cudaMemcpyHostToDevice, st));
+            launch_scatter_add_touched_out(d_acc, d_scratch, d_idx_dev, nt, T, D, st);
+            CK(cudaStreamSynchronize(st));
+        }
+        const double ms_sc_staged = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - td0).count() / iters;
+        std::printf("    H2D return n=%3d: MappedFused=%6.3f ms vs 2xH2D+Add=%6.3f ms (%.2fx)\n",
+                    nt, ms_sc_mapped, ms_sc_staged, ms_sc_staged / ms_sc_mapped);
     }
 
     h_full_wb.free();
     h_packed_wb.free();
     h_idx_wb.free();
     CK(cudaFree(d_x));
+    CK(cudaFree(d_acc));
     CK(cudaFree(d_scratch));
     CK(cudaFree(d_idx_dev));
     CK(cudaStreamDestroy(st));
