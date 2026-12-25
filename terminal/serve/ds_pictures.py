@@ -223,6 +223,14 @@ class DsPictures:
     def _src_key(source: str) -> tuple[bytes, int]:
         return (_hash128(_str_bytes(source)), len(source))
 
+    def invalidate_source(self, source: str) -> None:
+        """Drop a cached source URI (e.g., after DELETE /v1/files/{id})."""
+        if not isinstance(source, str) or self._src_max_entries <= 0:
+            return
+        skey = self._src_key(source)
+        with self._cache_lock:
+            self._src_cache.pop(skey, None)
+
     def _cache_get(self, key: tuple[bytes, int]) -> tuple[int, int, bytes] | None:
         if self._prep_max_entries <= 0 or self._prep_max_bytes <= 0:
             return None
@@ -263,7 +271,7 @@ class DsPictures:
     def _size_source(self, source, loader=None) -> tuple[int, int]:
         if isinstance(source, bytes):
             return self._size_bytes(source)
-        if isinstance(source, str) and source.startswith("data:") and self._src_max_entries > 0:
+        if isinstance(source, str) and source.startswith(("data:", "strata-file://")) and self._src_max_entries > 0:
             skey = self._src_key(source)
             with self._cache_lock:
                 pkey = self._src_cache.get(skey)
@@ -315,7 +323,7 @@ class DsPictures:
             key = self._bytes_key(source)
             cached = self._cache_get(key)
             return (cached, key) if cached is not None else None
-        if isinstance(source, str) and source.startswith("data:") and self._src_max_entries > 0:
+        if isinstance(source, str) and source.startswith(("data:", "strata-file://")) and self._src_max_entries > 0:
             skey = self._src_key(source)
             with self._cache_lock:
                 pkey = self._src_cache.get(skey)

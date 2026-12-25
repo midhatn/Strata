@@ -67,6 +67,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from collections import OrderedDict
 import time
 import unicodedata
 import urllib.request
@@ -5555,11 +5556,259 @@ INKLING_REWRAP_BUDGET = 512
 INKLING_ANSWER_OPENER = "<|message_model|><|content_text|>"     # what opens the model's text turn (finish_prompt's, the empty-reply retry's)
 
 
+
+# Content-addressed local file store backing POST/GET/DELETE /v1/files (Anthropic/DeepSeek Files API,
+# files-api-2025-04-14) and strata-file://<id> image references.  Files live on tmpfs (default
+# $TMPDIR/strata-files) so repeat vision turns avoid resending tens of MiB of base64 JSON without
+# holding extra copies in Python heap RAM.
+FILES_MAX_UPLOAD_BYTES = 128 * 1024 * 1024
+FILES_STORE_MAX_BYTES = 1024 * 1024 * 1024
+FILES_STORE_MAX_COUNT = 2048
+_FILE_ID_RE = re.compile(r"^file_[0-9a-f]{32}$")
+_STRATA_FILE_PREFIX = "strata-file://"
+
+
+def _parse_multipart_file(content_type: str, body: bytes) -> tuple[bytes, str, str]:
+    """Parse one uploaded file from multipart/form-data (or a direct non-multipart binary body).
+    Returns (data, filename, mime_type); raises ValueError on malformed multipart."""
+    ct = (content_type or "").strip()
+    if not ct.lower().startswith("multipart/form-data"):
+        if not body:
+            raise ValueError("empty file upload body")
+        mime = ct.split(";", 1)[0].strip() or "application/octet-stream"
+        return body, "upload.bin", mime
+    m = re.search(r'(?i)boundary=(?:"([^"]+)"|([^;\s]+))', ct)
+    if not m:
+        raise ValueError("multipart/form-data missing boundary")
+    boundary = (m.group(1) or m.group(2)).encode("latin-1")
+    delim = b"--" + boundary
+    idx = body.find(delim)
+    if idx < 0:
+        raise ValueError("multipart body missing opening boundary")
+    chosen = None
+    fallback = None
+    pos = idx + len(delim)
+    while pos < len(body):
+        if body[pos:pos + 2] == b"--":
+            break
+        if body[pos:pos + 2] == b"\r\n":
+            pos += 2
+        elif body[pos:pos + 1] == b"\n":
+            pos += 1
+        nxt = body.find(delim, pos)
+        if nxt < 0:
+            raise ValueError("multipart body missing closing boundary")
+        part = body[pos:nxt]
+        if part.endswith(b"\r\n"):
+            part = part[:-2]
+        elif part.endswith(b"\n"):
+            part = part[:-1]
+        pos = nxt + len(delim)
+        sep = part.find(b"\r\n\r\n")
+        sep_len = 4
+        if sep < 0:
+            sep = part.find(b"\n\n")
+            sep_len = 2
+        if sep < 0:
+            continue
+        hdr_raw = part[:sep].decode("latin-1", errors="replace")
+        payload = part[sep + sep_len:]
+        hdrs: dict[str, str] = {}
+        for line in hdr_raw.splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                hdrs[k.strip().lower()] = v.strip()
+        disp = hdrs.get("content-disposition", "")
+        nm = re.search(r'(?i)\bname="([^"]*)"', disp)
+        fn = re.search(r'(?i)\bfilename="([^"]*)"', disp)
+        field_name = nm.group(1) if nm else ""
+        filename = os.path.basename(fn.group(1)) if (fn and fn.group(1)) else "upload.bin"
+        mime = hdrs.get("content-type", "application/octet-stream").split(";", 1)[0].strip() or "application/octet-stream"
+        if field_name == "file":
+            chosen = (payload, filename, mime)
+            break
+        if fn and fallback is None:
+            fallback = (payload, filename, mime)
+    result = chosen or fallback
+    if result is None:
+        raise ValueError("multipart upload missing 'file' field")
+    return result
+
+
+class _FileStore:
+    """Thread-safe, content-addressed, LRU-bounded directory store for /v1/files."""
+
+    def __init__(self, root: Path | str | None = None, *,
+                 max_bytes: int = FILES_STORE_MAX_BYTES,
+                 max_files: int = FILES_STORE_MAX_COUNT):
+        env_dir = os.environ.get("STRATA_FILES_DIR", "").strip()
+        base = Path(root) if root is not None else (
+            Path(env_dir) if env_dir else Path(tempfile.gettempdir()) / "strata-files"
+        )
+        self.root = base
+        self.max_bytes = max(1, int(max_bytes))
+        self.max_files = max(1, int(max_files))
+        self._lock = threading.Lock()
+        self._meta: OrderedDict[str, dict] = OrderedDict()
+        self._total_bytes = 0
+        self._loaded = False
+
+    def _ensure_dir(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.root, 0o700)
+        except OSError:
+            pass
+        if not self._loaded:
+            self._loaded = True
+            items: list[tuple[float, str, dict]] = []
+            try:
+                for p in self.root.iterdir():
+                    if p.suffix == ".json" and _FILE_ID_RE.fullmatch(p.stem):
+                        data_p = self.root / f"{p.stem}.bin"
+                        if not data_p.is_file():
+                            continue
+                        try:
+                            meta = json.loads(p.read_text(encoding="utf-8"))
+                            if isinstance(meta, dict) and meta.get("id") == p.stem:
+                                items.append((p.stat().st_mtime, p.stem, meta))
+                        except (OSError, ValueError):
+                            pass
+            except OSError:
+                pass
+            items.sort(key=lambda t: t[0])
+            for _, fid, meta in items:
+                self._meta[fid] = meta
+                self._total_bytes += int(meta.get("size_bytes", 0))
+            self._evict_locked()
+
+    def _evict_locked(self) -> None:
+        while len(self._meta) > self.max_files or (self._total_bytes > self.max_bytes and len(self._meta) > 1):
+            fid, meta = self._meta.popitem(last=False)
+            self._total_bytes = max(0, self._total_bytes - int(meta.get("size_bytes", 0)))
+            for ext in (".bin", ".json"):
+                try:
+                    (self.root / f"{fid}{ext}").unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _atomic_write(path: Path, data: bytes) -> None:
+        tmp = path.with_suffix(f"{path.suffix}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, path)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def put(self, data: bytes, filename: str, mime_type: str) -> dict:
+        if len(data) > FILES_MAX_UPLOAD_BYTES:
+            raise BadBody(413, f"file upload exceeds {FILES_MAX_UPLOAD_BYTES >> 20} MiB")
+        fid = f"file_{hashlib.sha256(data).hexdigest()[:32]}"
+        safe_name = os.path.basename((filename or "upload.bin").strip()) or "upload.bin"
+        safe_mime = (mime_type or "application/octet-stream").strip() or "application/octet-stream"
+        created_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with self._lock:
+            self._ensure_dir()
+            data_path = self.root / f"{fid}.bin"
+            meta_path = self.root / f"{fid}.json"
+            if fid in self._meta and data_path.is_file():
+                self._meta.move_to_end(fid)
+                return dict(self._meta[fid])
+            meta = {
+                "id": fid,
+                "type": "file",
+                "filename": safe_name,
+                "mime_type": safe_mime,
+                "size_bytes": len(data),
+                "created_at": created_at,
+                "downloadable": False,
+            }
+            self._atomic_write(data_path, data)
+            self._atomic_write(meta_path, json.dumps(meta).encode("utf-8"))
+            if fid in self._meta:
+                self._total_bytes = max(0, self._total_bytes - int(self._meta[fid].get("size_bytes", 0)))
+            self._meta[fid] = meta
+            self._meta.move_to_end(fid)
+            self._total_bytes += len(data)
+            self._evict_locked()
+            return dict(meta)
+
+    def get(self, file_id: str) -> dict | None:
+        if not isinstance(file_id, str) or not _FILE_ID_RE.fullmatch(file_id):
+            return None
+        with self._lock:
+            self._ensure_dir()
+            meta = self._meta.get(file_id)
+            if meta is None or not (self.root / f"{file_id}.bin").is_file():
+                self._meta.pop(file_id, None)
+                return None
+            self._meta.move_to_end(file_id)
+            return dict(meta)
+
+    def read(self, file_id: str) -> bytes:
+        if not isinstance(file_id, str) or not _FILE_ID_RE.fullmatch(file_id):
+            raise ValueError(f"uploaded file not found: {file_id}")
+        with self._lock:
+            self._ensure_dir()
+            data_path = self.root / f"{file_id}.bin"
+            if file_id in self._meta and data_path.is_file():
+                self._meta.move_to_end(file_id)
+                try:
+                    return data_path.read_bytes()
+                except OSError:
+                    pass
+            elif data_path.is_file():
+                try:
+                    return data_path.read_bytes()
+                except OSError:
+                    pass
+        raise ValueError(f"uploaded file not found: {file_id}")
+
+    def list(self, *, limit: int = 100, after_id: str | None = None) -> dict:
+        limit = max(1, min(1000, int(limit)))
+        with self._lock:
+            self._ensure_dir()
+            items = [dict(m) for fid, m in reversed(self._meta.items()) if (self.root / f"{fid}.bin").is_file()]
+        if after_id:
+            start = next((i + 1 for i, m in enumerate(items) if m["id"] == after_id), len(items))
+            items = items[start:]
+        page = items[:limit]
+        has_more = len(items) > limit
+        return {
+            "data": page,
+            "first_id": page[0]["id"] if page else None,
+            "last_id": page[-1]["id"] if page else None,
+            "has_more": has_more,
+        }
+
+    def delete(self, file_id: str) -> bool:
+        if not isinstance(file_id, str) or not _FILE_ID_RE.fullmatch(file_id):
+            return False
+        with self._lock:
+            self._ensure_dir()
+            meta = self._meta.pop(file_id, None)
+            if meta is not None:
+                self._total_bytes = max(0, self._total_bytes - int(meta.get("size_bytes", 0)))
+            existed = meta is not None or (self.root / f"{file_id}.bin").is_file()
+            for ext in (".bin", ".json"):
+                try:
+                    (self.root / f"{file_id}{ext}").unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return existed
+
+
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = True):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        self.file_store = _FileStore()
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
         # Exact matches only (#11459). A conflicting write poisons the turn key to None until it ages out.
         self.turn_reasoning: collections.OrderedDict[bytes, str | None] = collections.OrderedDict()
@@ -7128,6 +7377,11 @@ class Service:
             return src
         return [fetch(src) for src in images]
 
+    def _load_image(self, source: str) -> bytes:
+        if isinstance(source, str) and source.startswith(_STRATA_FILE_PREFIX):
+            return self.file_store.read(source[len(_STRATA_FILE_PREFIX):])
+        return Vision.load(source)
+
     def expand_image_tokens(self, images, ids, cancel=None, fetched=None, count_only=False):
         """-> (ids, encoded).  The rendered prompt's ids with each image placeholder replaced by the run of image
         tokens its picture takes - the prompt a request's answer would read.  `encoded`: the encoder's
@@ -7140,7 +7394,7 @@ class Service:
                              "'vision'), so it cannot read images")
         images = self._fetch_images(images, fetched, cancel)
         if count_only and isinstance(self.vision, ds_pictures.DsPictures):
-            ids, _ = self.vision.build_sources(ids, images, Vision.load, count_only=True)
+            ids, _ = self.vision.build_sources(ids, images, self._load_image, count_only=True)
             return ids, []
         pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
         start = self.tok.encode(VISION_START, parse_special=True)[0]
@@ -7229,6 +7483,8 @@ class Service:
                             raise ValueError("offline mode cannot download an image URL")
                         if src.startswith(("http://", "https://")):
                             src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
+                        elif src.startswith(_STRATA_FILE_PREFIX) and not isinstance(self.vision, ds_pictures.DsPictures):
+                            src = self._load_image(src)
                         if self.vision is not None:
                             with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
                                 if retained is not None and isinstance(self.vision, Vision):
@@ -7240,7 +7496,7 @@ class Service:
                                 self.vision.encode(src)
                         else:
                             # Muse Glimmer in-process vision requires decoded PNG/JPEG/BMP (no GIF/truncated files)
-                            raw_bytes = src if isinstance(src, bytes) else Vision.load(src)
+                            raw_bytes = src if isinstance(src, bytes) else self._load_image(src)
                             if getattr(self, "muse", False):
                                 muse_kind.normalize_image(raw_bytes)
                             else:
@@ -7340,7 +7596,7 @@ class Service:
                     sizes.append(inkling_kind.picture_pixels(data))
                 return data
             written = kind_mod.write_images(
-                images, lambda s: fetched[s] if s in fetched else Vision.load(s), picture, cancel)
+                images, lambda s: fetched[s] if s in fetched else self._load_image(s), picture, cancel)
             if self.inkling:
                 self.embeddings.inkling = written
                 # #7043: where the reader is the CPU, the engine says nothing while it reads a picture: this request may stay silent for as long as the
@@ -7376,13 +7632,15 @@ class Service:
                     if src.startswith(("http://", "https://")) else src
             images = [fetch(src) for src in images]
             if isinstance(self.vision, ds_pictures.DsPictures):
-                ids, self.embeddings.path = self.vision.build_sources(ids, images, Vision.load)
+                ids, self.embeddings.path = self.vision.build_sources(ids, images, self._load_image)
                 images = []
                 gguf_images = True
             elif isinstance(self.vision, Hy4FlashPictures):
-                ids, self.embeddings.path = self.vision.build(ids, [Vision.load(src) if isinstance(src, str) else src for src in images])
+                ids, self.embeddings.path = self.vision.build(ids, [self._load_image(src) if isinstance(src, str) else src for src in images])
                 images = []
                 gguf_images = True
+        if images:
+            images = [self._load_image(src) if isinstance(src, str) and src.startswith(_STRATA_FILE_PREFIX) else src for src in images]
         if images and isinstance(self.vision, MuseVision):
             ids = muse_vision.markers(ids, len(images))
             pad, start = muse_vision.PATCH, muse_vision.START
@@ -9457,7 +9715,7 @@ def make_handler(svc: Service):
             else:
                 return
             self.send_header("Access-Control-Allow-Origin", allow)
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
             # the headers the preflight asks for (SDKs add their own; "*" does not cover Authorization)
             asked = self.headers.get("Access-Control-Request-Headers")
             self.send_header("Access-Control-Allow-Headers",
@@ -9943,8 +10201,64 @@ def make_handler(svc: Service):
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
+            elif path in ("/v1/files", "/files", "/v1/v1/files"):
+                if self._authorized():
+                    self._files_list()
+            elif path.startswith(("/v1/files/", "/files/", "/v1/v1/files/")):
+                if self._authorized():
+                    self._files_get(unquote(path.rsplit("/", 1)[-1]))
             else:
                 self._json(404, {"error": {"message": "not found"}})
+
+        def do_DELETE(self):
+            path = self.path.split("?")[0].rstrip("/")
+            if path.startswith("/v1/") and self._foreign_page(body=False):
+                return
+            if not self._authorized():
+                return
+            if path.startswith(("/v1/files/", "/files/", "/v1/v1/files/")):
+                self._files_delete(unquote(path.rsplit("/", 1)[-1]))
+                return
+            self._json(404, {"error": {"message": "not found"}})
+
+        def _files_upload(self):
+            try:
+                raw = self._body()
+                data, filename, mime = _parse_multipart_file(self.headers.get("Content-Type", ""), raw)
+                meta = svc.file_store.put(data, filename, mime)
+            except BadBody as e:
+                self._json(e.status, {"type": "error", "error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            except ValueError as e:
+                self._json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            self._json(200, meta)
+
+        def _files_list(self):
+            qs = parse_qs(urlsplit(self.path).query)
+            raw_limit = (qs.get("limit") or ["100"])[0]
+            try:
+                limit = int(raw_limit)
+            except ValueError:
+                self._json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "limit must be an integer"}})
+                return
+            after_id = (qs.get("after_id") or [None])[0]
+            self._json(200, svc.file_store.list(limit=limit, after_id=after_id))
+
+        def _files_get(self, file_id: str):
+            meta = svc.file_store.get(file_id)
+            if meta is None:
+                self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": f"file not found: {file_id}"}})
+                return
+            self._json(200, meta)
+
+        def _files_delete(self, file_id: str):
+            if not svc.file_store.delete(file_id):
+                self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": f"file not found: {file_id}"}})
+                return
+            if hasattr(svc.vision, "invalidate_source"):
+                svc.vision.invalidate_source(f"{_STRATA_FILE_PREFIX}{file_id}")
+            self._json(200, {"id": file_id, "type": "file_deleted"})
 
         def do_POST(self):
             try:
@@ -9995,6 +10309,9 @@ def make_handler(svc: Service):
                     self._json(503, {"error": {"type": "server_error", "message": died_note(e)}})
                 except EngineStuck as e:                     # is a 503 with the reason, as on the request routes,
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})   # not a dropped connection
+                return
+            if path in ("/v1/files", "/files", "/v1/v1/files"):
+                self._files_upload()
                 return
             reserved = False
             try:
@@ -10331,7 +10648,7 @@ def make_handler(svc: Service):
             in (["*"]: every page) could name any file and, CORS allowing, read what the model says about it.  data:
             and http(s) images are the page's own to send; files come from Strata's own page, a trusted origin or a
             client that is no browser.  ValueError (a 400)."""
-            if self._foreign_origin() and any(not src.startswith(("data:", "http://", "https://"))
+            if self._foreign_origin() and any(not src.startswith(("data:", "http://", "https://", _STRATA_FILE_PREFIX))
                                               for src in images_of(messages)):
                 raise ValueError("a web page of another origin cannot have a file on this computer read as an "
                                  "image: send it as a data: URL (or add the page's origin to the config's "

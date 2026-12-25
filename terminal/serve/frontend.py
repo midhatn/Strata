@@ -533,6 +533,8 @@ def _image_source(part: dict) -> str:
         src = part.get("source") or {}
         if src.get("type") == "base64":
             return f"data:{src.get('media_type', 'image/png')};base64,{src.get('data', '')}"
+        if src.get("type") == "file" and isinstance(src.get("file_id"), str) and src["file_id"]:
+            return f"strata-file://{src['file_id']}"
         return src.get("url") or src.get("path") or ""
     url = part.get("image_url")
     if isinstance(url, dict):
