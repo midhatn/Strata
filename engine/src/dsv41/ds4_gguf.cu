@@ -51,6 +51,43 @@ __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
 }
+__device__ __forceinline__ uint4 ld_cs_u4(const uint4* p) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+__device__ __forceinline__ uint32_t ld_cs_u32(const uint32_t* p) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint32_t v;
+    asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+__device__ __forceinline__ uint16_t ld_cs_u16(const uint16_t* p) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint16_t v;
+    asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+__device__ __forceinline__ uint8_t ld_cs_u8(const uint8_t* p) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint32_t v;
+    asm volatile("ld.global.cs.u8 %0, [%1];" : "=r"(v) : "l"(p));
+    return (uint8_t) v;
+#else
+    return *p;
+#endif
+}
 
 // ---------------------------------------------------------------- BF16 matrices
 struct BfJob {
@@ -83,7 +120,7 @@ __global__ void __launch_bounds__(kThreads) bf16_mv_kernel(const BfJobs J) {
     for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
     if (VEC) {
         for (int i = lane * 8; i < b.k; i += 256) {
-            const uint4 q = *(const uint4*) (w + i);
+            const uint4 q = ld_cs_u4((const uint4*) (w + i));
             const float wf[8] = {__uint_as_float(q.x << 16), __uint_as_float(q.x & 0xffff0000u),
                                  __uint_as_float(q.y << 16), __uint_as_float(q.y & 0xffff0000u),
                                  __uint_as_float(q.z << 16), __uint_as_float(q.z & 0xffff0000u),
@@ -107,7 +144,7 @@ __global__ void __launch_bounds__(kThreads) bf16_mv_kernel(const BfJobs J) {
         }
     } else {
         for (int i = lane; i < b.k; i += 32) {
-            const float wf = __uint_as_float((uint32_t) w[i] << 16);
+            const float wf = __uint_as_float((uint32_t) ld_cs_u16(w + i) << 16);
 #pragma unroll
             for (int c = 0; c < NC; ++c)
                 if (c < b.ncol) acc[c] = fmaf(wf, b.x[c * b.xcs + i], acc[c]);
@@ -174,7 +211,7 @@ __global__ void __launch_bounds__(kThreads) bf16_mv_sm_kernel(const BfJobs J) {
                 for (int r = 0; r < NR; ++r) {
                     const int row = row0 + r;
                     if (row < b.n) {
-                        const uint4 q = __ldg((const uint4*) ((const uint16_t*) b.w + (size_t) row * b.ld + i));
+                        const uint4 q = ld_cs_u4((const uint4*) ((const uint16_t*) b.w + (size_t) row * b.ld + i));
                         const float wf[8] = {__uint_as_float(q.x << 16), __uint_as_float(q.x & 0xffff0000u),
                                              __uint_as_float(q.y << 16), __uint_as_float(q.y & 0xffff0000u),
                                              __uint_as_float(q.z << 16), __uint_as_float(q.z & 0xffff0000u),
@@ -507,7 +544,7 @@ template <int BB>
 __device__ __forceinline__ void stage_chunk(const uint8_t* row, int b0, int nbk, uint32_t* st) {
     const uint32_t* src = (const uint32_t*) (row + (size_t) b0 * BB);
     __syncwarp();   // (the lanes are done with the chunk before)
-    for (int i = threadIdx.x & 31; i < nbk * BB / 4; i += 32) st[i] = src[i];
+    for (int i = threadIdx.x & 31; i < nbk * BB / 4; i += 32) st[i] = ld_cs_u32(src + i);
     __syncwarp();
 }
 // a row's next chunk of 32 blocks (BB bytes each) in the lanes' registers, then into the warp's stage
@@ -522,7 +559,7 @@ struct Fetch {
 #pragma unroll
         for (int j = 0; j < W; ++j) {
             const int i = (int) (threadIdx.x & 31) + 32 * j;
-            r[j] = i < n ? src[i] : 0u;
+            r[j] = i < n ? ld_cs_u32(src + i) : 0u;
         }
     }
     __device__ __forceinline__ void store(uint32_t* st) const {
@@ -553,10 +590,10 @@ __device__ __forceinline__ uint32_t mx_words_g(const uint8_t* __restrict__ p, ui
     uint32_t w[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j)
-        w[j] = (uint32_t) p[1 + 4 * j] | (uint32_t) p[2 + 4 * j] << 8 | (uint32_t) p[3 + 4 * j] << 16 |
-               (uint32_t) p[4 + 4 * j] << 24;
+        w[j] = (uint32_t) ld_cs_u8(p + 1 + 4 * j) | ((uint32_t) ld_cs_u8(p + 2 + 4 * j) << 8) |
+               ((uint32_t) ld_cs_u8(p + 3 + 4 * j) << 16) | ((uint32_t) ld_cs_u8(p + 4 + 4 * j) << 24);
     q = make_uint4(w[0], w[1], w[2], w[3]);
-    return p[0];
+    return ld_cs_u8(p);
 }
 // Q8_0 block i of a stage (34-byte blocks): its scale, its 32 int8 as 8 words
 __device__ __forceinline__ float q8_words_s(const uint32_t* st, int i, int* v) {
@@ -575,9 +612,9 @@ __device__ __forceinline__ float q8_words_s(const uint32_t* st, int i, int* v) {
 __device__ __forceinline__ float q8_words_g(const uint8_t* __restrict__ p, int* v) {
 #pragma unroll
     for (int j = 0; j < 8; ++j)
-        v[j] = (int) ((uint32_t) p[2 + 4 * j] | (uint32_t) p[3 + 4 * j] << 8 | (uint32_t) p[4 + 4 * j] << 16 |
-                      (uint32_t) p[5 + 4 * j] << 24);
-    return __half2float(__ushort_as_half((uint16_t) (p[0] | p[1] << 8)));
+        v[j] = (int) ((uint32_t) ld_cs_u8(p + 2 + 4 * j) | ((uint32_t) ld_cs_u8(p + 3 + 4 * j) << 8) |
+                      ((uint32_t) ld_cs_u8(p + 4 + 4 * j) << 16) | ((uint32_t) ld_cs_u8(p + 5 + 4 * j) << 24));
+    return __half2float(__ushort_as_half((uint16_t) ((uint32_t) ld_cs_u8(p) | ((uint32_t) ld_cs_u8(p + 1) << 8))));
 }
 
 // grid (max rows / 8, jobs): a Q8_0 matrix's rows against the jobs' int8 activations (q8_quant's: activation c of job
@@ -827,7 +864,7 @@ __global__ void __launch_bounds__(kThreads) mx_mv_hw_kernel(const BfJobs J) {
 #pragma unroll
             for (int j = 0; j < 5; ++j) {
                 const int i = hl + 16 * j;
-                rbuf[j] = (rok && i < nw) ? __ldg(src + i) : 0u;
+                rbuf[j] = (rok && i < nw) ? ld_cs_u32(src + i) : 0u;
             }
         };
         auto store_hw = [&](int nbk, const uint32_t rbuf[5]) {
@@ -909,7 +946,7 @@ __global__ void __launch_bounds__(kThreads) mx_mv_hw_kernel(const BfJobs J) {
 #pragma unroll
                 for (int j = 0; j < 5; ++j) {
                     const int i = hl + 16 * j;
-                    buf[r][j] = (ok && i < nwords) ? __ldg(src + i) : 0u;
+                    buf[r][j] = (ok && i < nwords) ? ld_cs_u32(src + i) : 0u;
                 }
             }
             __syncthreads();
