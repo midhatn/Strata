@@ -587,6 +587,28 @@ if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s16_pipe_test.cpp")
   add_test(NAME ds4_s16_pipe_test COMMAND ds4_s16_pipe_test)
 endif()
 
+
+# Wave S17 StreamMemOps + Copy-Engine TBO + Fused DSpark Graph CUDA test.
+if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND EXISTS "${_dsv41_tests_dir}/ds4_s17_sync_test.cu")
+  add_executable(ds4_s17_sync_test "${_dsv41_tests_dir}/ds4_s17_sync_test.cu")
+  target_include_directories(ds4_s17_sync_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${_dsv41_engine_root}/include"
+  )
+  target_compile_options(ds4_s17_sync_test PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+    $<$<COMPILE_LANGUAGE:CUDA>:${_dsv41_cuda_xcomp_flag}>
+    $<$<COMPILE_LANGUAGE:CUDA>:${_dsv41_cuda_ptxas_flag}>
+  )
+  target_link_libraries(ds4_s17_sync_test PRIVATE CUDA::cudart CUDA::cublas Threads::Threads ${CMAKE_DL_LIBS})
+  set_target_properties(ds4_s17_sync_test PROPERTIES
+    CUDA_SEPARABLE_COMPILATION OFF
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+  )
+  add_test(NAME ds4_s17_sync_test COMMAND ds4_s17_sync_test)
+  set_tests_properties(ds4_s17_sync_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 # Cleanroom multi-vendor backends (Apple Metal + AMD HIP 4-arch + Intel SYCL Xe2).
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dsv41_multivendor.cmake")
   include("${CMAKE_CURRENT_SOURCE_DIR}/dsv41_multivendor.cmake")
