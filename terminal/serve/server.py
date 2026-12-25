@@ -5847,6 +5847,207 @@ def _files_pid_dead(pid: int) -> bool:
         return False
 
 
+def _disconnect_poll_s() -> float:
+    """Poll interval in seconds for Handler._watch_client (STRATA_DISCONNECT_POLL_MS; default 250 ms, <=0 disables)."""
+    raw = os.environ.get("STRATA_DISCONNECT_POLL_MS", "").strip()
+    if not raw:
+        return 0.25
+    try:
+        ms = int(raw)
+    except ValueError:
+        return 0.25
+    if ms <= 0:
+        return 0.0
+    return max(50, min(5000, ms)) / 1000.0
+
+
+def _prefix_memo_enabled() -> bool:
+    """Feature gate for _PrefixTokenMemo (STRATA_PREFIX_MEMO; default enabled, 0/false/no/off disables)."""
+    raw = os.environ.get("STRATA_PREFIX_MEMO", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+class _PrefixTokenMemo:
+    """Thread-safe LRU memoization of full prompts and prefix-free special-token boundaries.
+
+    Caching only splits at the end of special tokens that are not a prefix of any longer special
+    token (and bypasses whenever `plain` spans or NFC normalization are active), so
+    `encode(prefix + suffix) == encode(prefix) + encode(suffix)` is bit-exact.
+    """
+
+    def __init__(self, tok=None, *, max_entries: int = 256, max_tokens: int = 2_000_000):
+        self.max_entries = max(1, int(max_entries))
+        self.max_tokens = max(1024, int(max_tokens))
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple[bytes, int], tuple[int, ...]] = OrderedDict()
+        self._total_tokens = 0
+        self.full_hits = 0
+        self.prefix_hits = 0
+        self.misses = 0
+        self._tok = None
+        self._special_re = None
+        self._safe_specials: frozenset[str] = frozenset()
+        self._bind_locked(tok)
+
+    def _bind_locked(self, tok) -> None:
+        self._tok = tok
+        self._entries.clear()
+        self._total_tokens = 0
+        self._special_re = None
+        self._safe_specials = frozenset()
+        if tok is None or getattr(tok, "nfc", False):
+            return
+        sp_map = getattr(tok, "special_tokens", None)
+        if not isinstance(sp_map, dict) or not sp_map:
+            return
+        keys = [k for k in sp_map if isinstance(k, str) and k]
+        if not keys:
+            return
+        # A special token is split-safe iff no longer special token begins with it, so left-to-right
+        # longest-first matching up to the token end is invariant to any appended suffix.
+        sorted_desc = sorted(keys, key=len, reverse=True)
+        safe = set()
+        for i, tok_s in enumerate(sorted_desc):
+            if not any(other.startswith(tok_s) for other in sorted_desc[:i]):
+                safe.add(tok_s)
+        if not safe:
+            return
+        pat = getattr(tok, "_special_re", None)
+        if pat is None:
+            pat = re.compile("|".join(re.escape(s) for s in sorted_desc))
+        self._special_re = pat
+        self._safe_specials = frozenset(safe)
+
+    def _put_locked(self, key: tuple[bytes, int], ids_tuple: tuple[int, ...]) -> None:
+        n = len(ids_tuple)
+        if n > self.max_tokens:
+            return
+        old = self._entries.pop(key, None)
+        if old is not None:
+            self._total_tokens = max(0, self._total_tokens - len(old))
+        self._entries[key] = ids_tuple
+        self._total_tokens += n
+        while self._entries and (len(self._entries) > self.max_entries or self._total_tokens > self.max_tokens):
+            _, ev = self._entries.popitem(last=False)
+            self._total_tokens = max(0, self._total_tokens - len(ev))
+
+    def _scan_boundaries(self, text: str, pat, safe_specials: frozenset[str]) -> tuple[tuple[bytes, int], list[tuple[tuple[bytes, int], int]]]:
+        """Single incremental SHA-256 pass producing the full key and all safe-special boundary keys."""
+        h = hashlib.sha256()
+        boundaries: list[tuple[tuple[bytes, int], int]] = []
+        pos = 0
+        text_len = len(text)
+        if pat is not None and safe_specials:
+            for m in pat.finditer(text):
+                end = m.end()
+                if end > pos:
+                    h.update(text[pos:end].encode("utf-8"))
+                    pos = end
+                if end < text_len and m.group(0) in safe_specials:
+                    boundaries.append(((h.digest(), end), end))
+        if pos < text_len:
+            h.update(text[pos:].encode("utf-8"))
+        return (h.digest(), text_len), boundaries
+
+    @staticmethod
+    def _select_store_boundaries(boundaries: list[tuple[tuple[bytes, int], int]]) -> list[tuple[tuple[bytes, int], int]]:
+        """Keep at most 3 high-value boundaries per prompt (first >=64 chars + last 2) to prevent LRU thrash."""
+        if not boundaries:
+            return []
+        picked: list[tuple[tuple[bytes, int], int]] = []
+        seen_offs: set[int] = set()
+        first = next((b for b in boundaries if b[1] >= 64), boundaries[0])
+        picked.append(first)
+        seen_offs.add(first[1])
+        for b in boundaries[-2:]:
+            if b[1] not in seen_offs:
+                picked.append(b)
+                seen_offs.add(b[1])
+        return picked
+
+    def encode(self, tok, text: str, prompts=None, store: bool = True) -> list[int]:
+        with self._lock:
+            if tok is not self._tok:
+                self._bind_locked(tok)
+            pat = self._special_re
+            safe_specials = self._safe_specials
+
+        full_key, boundaries = self._scan_boundaries(text, pat, safe_specials)
+
+        # Lookup under lock (never hold lock during tokenization).
+        hit_prefix: tuple[int, tuple[int, ...]] | None = None
+        with self._lock:
+            if tok is self._tok:
+                exact = self._entries.get(full_key)
+                if exact is not None:
+                    self._entries.move_to_end(full_key)
+                    self.full_hits += 1
+                    return list(exact)
+                for b_key, b_end in reversed(boundaries):
+                    pref = self._entries.get(b_key)
+                    if pref is not None:
+                        self._entries.move_to_end(b_key)
+                        self.prefix_hits += 1
+                        hit_prefix = (b_end, pref)
+                        break
+
+        if hit_prefix is not None:
+            b_end, pref_ids = hit_prefix
+            tail = text[b_end:]
+            tail_marks: list[tuple[int, int]] | None = None
+            if hasattr(tok, "encode_marked"):
+                tail_ids, tail_marks = tok.encode_marked(tail, parse_special=True)
+            else:
+                tail_ids = tok.encode(tail, parse_special=True)
+            ids = list(pref_ids)
+            ids.extend(tail_ids)
+            if store:
+                mark_map: dict[int, int] = {}
+                if tail_marks:
+                    base_tok = len(pref_ids)
+                    for t_off, t_cnt in tail_marks:
+                        mark_map[b_end + t_off] = base_tok + t_cnt
+                to_store = self._select_store_boundaries(boundaries)
+                with self._lock:
+                    if tok is self._tok:
+                        for b_key, b_pos in to_store:
+                            cnt = mark_map.get(b_pos)
+                            if cnt is not None and 0 < cnt <= len(ids):
+                                self._put_locked(b_key, tuple(ids[:cnt]))
+                        self._put_locked(full_key, tuple(ids))
+            return ids
+
+        # Total miss: tokenize via PromptEncoder if available, else encode_marked / encode.
+        mark_map = {}
+        if prompts is not None:
+            ids = prompts.encode(text, (), store)
+            if store and boundaries:
+                plock = getattr(prompts, "lock", None)
+                if plock is not None:
+                    with plock:
+                        entries = getattr(prompts, "entries", ())
+                        for ent in entries:
+                            if ent[0] == text and not ent[1]:
+                                mark_map = dict(zip(ent[3], ent[4]))
+                                break
+        elif hasattr(tok, "encode_marked"):
+            ids, marks = tok.encode_marked(text, parse_special=True)
+            if store and marks:
+                mark_map = dict(marks)
+        else:
+            ids = tok.encode(text, parse_special=True)
+
+        with self._lock:
+            self.misses += 1
+            if store and tok is self._tok:
+                for b_key, b_pos in self._select_store_boundaries(boundaries):
+                    cnt = mark_map.get(b_pos)
+                    if cnt is not None and 0 < cnt <= len(ids):
+                        self._put_locked(b_key, tuple(ids[:cnt]))
+                self._put_locked(full_key, tuple(ids))
+        return ids
+
+
 class _FileStore:
     """Thread-safe, content-addressed, LRU-bounded directory store for /v1/files."""
 
@@ -5854,6 +6055,7 @@ class _FileStore:
                  max_bytes: int | None = None,
                  max_files: int | None = None,
                  max_upload_bytes: int | None = None,
+                 max_mem_bytes: int | None = None,
                  on_evict=None):
         env_dir = os.environ.get("STRATA_FILES_DIR", "").strip()
         base = Path(root) if root is not None else (
@@ -5866,11 +6068,45 @@ class _FileStore:
         self.max_bytes = max(1, int(default_store_bytes if max_bytes is None else max_bytes))
         self.max_files = max(1, int(default_store_files if max_files is None else max_files))
         self.max_upload_bytes = max(1, int(default_upload_bytes if max_upload_bytes is None else max_upload_bytes))
+        if max_mem_bytes is None:
+            raw_mem = os.environ.get("STRATA_FILES_MEM_MIB", "").strip()
+            if raw_mem:
+                try:
+                    mem_mib = max(0, int(raw_mem))
+                except ValueError:
+                    mem_mib = 64
+            else:
+                mem_mib = 64
+            self.max_mem_bytes = min(self.max_bytes, mem_mib << 20)
+        else:
+            self.max_mem_bytes = max(0, min(self.max_bytes, int(max_mem_bytes)))
         self._on_evict = on_evict
         self._lock = threading.Lock()
         self._meta: OrderedDict[str, dict] = OrderedDict()
         self._total_bytes = 0
+        self._blob_cache: OrderedDict[str, bytes] = OrderedDict()
+        self._blob_bytes = 0
+        self.dedup_hits = 0
+        self.mem_hits = 0
         self._loaded = False
+
+    def _cache_blob_locked(self, fid: str, data: bytes) -> None:
+        if self.max_mem_bytes <= 0 or len(data) > self.max_mem_bytes:
+            self._drop_blob_locked(fid)
+            return
+        old = self._blob_cache.pop(fid, None)
+        if old is not None:
+            self._blob_bytes = max(0, self._blob_bytes - len(old))
+        self._blob_cache[fid] = data
+        self._blob_bytes += len(data)
+        while self._blob_cache and self._blob_bytes > self.max_mem_bytes:
+            _, ev_data = self._blob_cache.popitem(last=False)
+            self._blob_bytes = max(0, self._blob_bytes - len(ev_data))
+
+    def _drop_blob_locked(self, fid: str) -> None:
+        old = self._blob_cache.pop(fid, None)
+        if old is not None:
+            self._blob_bytes = max(0, self._blob_bytes - len(old))
 
     def _ensure_dir(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -5946,6 +6182,7 @@ class _FileStore:
         while self._meta and (len(self._meta) > self.max_files or self._total_bytes > self.max_bytes):
             fid, meta = self._meta.popitem(last=False)
             self._total_bytes = max(0, self._total_bytes - int(meta.get("size_bytes", 0)))
+            self._drop_blob_locked(fid)
             for ext in (".bin", ".json"):
                 try:
                     (self.root / f"{fid}{ext}").unlink(missing_ok=True)
@@ -5982,6 +6219,8 @@ class _FileStore:
             meta_path = self.root / f"{fid}.json"
             if fid in self._meta and data_path.is_file():
                 self._meta.move_to_end(fid)
+                self.dedup_hits += 1
+                self._cache_blob_locked(fid, data)
                 return dict(self._meta[fid])
             meta = {
                 "id": fid,
@@ -5999,6 +6238,7 @@ class _FileStore:
             self._meta[fid] = meta
             self._meta.move_to_end(fid)
             self._total_bytes += len(data)
+            self._cache_blob_locked(fid, data)
             evicted = self._evict_locked()
         if evicted and self._on_evict is not None:
             for old_fid in evicted:
@@ -6013,6 +6253,7 @@ class _FileStore:
             meta = self._meta.get(file_id)
             if meta is None or not (self.root / f"{file_id}.bin").is_file():
                 self._meta.pop(file_id, None)
+                self._drop_blob_locked(file_id)
                 return None
             self._meta.move_to_end(file_id)
             return dict(meta)
@@ -6022,11 +6263,20 @@ class _FileStore:
             raise ValueError(f"uploaded file not found: {file_id}")
         with self._lock:
             self._ensure_dir()
+            if file_id in self._meta:
+                cached = self._blob_cache.get(file_id)
+                if cached is not None:
+                    self._meta.move_to_end(file_id)
+                    self._blob_cache.move_to_end(file_id)
+                    self.mem_hits += 1
+                    return cached
             data_path = self.root / f"{file_id}.bin"
             if file_id in self._meta and data_path.is_file():
                 self._meta.move_to_end(file_id)
                 try:
-                    return data_path.read_bytes()
+                    raw = data_path.read_bytes()
+                    self._cache_blob_locked(file_id, raw)
+                    return raw
                 except OSError:
                     pass
             elif data_path.is_file():
@@ -6061,6 +6311,7 @@ class _FileStore:
             meta = self._meta.pop(file_id, None)
             if meta is not None:
                 self._total_bytes = max(0, self._total_bytes - int(meta.get("size_bytes", 0)))
+            self._drop_blob_locked(file_id)
             existed = meta is not None or (self.root / f"{file_id}.bin").is_file()
             for ext in (".bin", ".json"):
                 try:
@@ -6249,6 +6500,7 @@ class Service:
             slots = prompt_encoder_slots(engine)
             self.prompts = PromptEncoder(tokenizer, keep=slots) if slots is not None and slots > 0 \
                 else PromptEncoder(tokenizer)
+        self._prefix_memo = _PrefixTokenMemo(tokenizer, max_entries=256)
         self.http_keepalive: bool = os.environ.get("STRATA_HTTP_KEEPALIVE", "").strip().lower() in ("1", "true", "yes", "on")
         self._rest_lock = threading.Lock()
         self._rest_cache: dict = {}
@@ -7633,6 +7885,9 @@ class Service:
         plain = ()
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
+        memo = getattr(self, "_prefix_memo", None)
+        if memo is not None and not plain and _prefix_memo_enabled():
+            return memo.encode(self.tok, prompt, prompts=self.prompts, store=store)
         if self.prompts is not None:            # #567: only what follows the last special shared with a recent prompt
             return self.prompts.encode(prompt, plain, store)
         return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
@@ -9976,7 +10231,11 @@ def make_handler(svc: Service):
         def send_response(self, code, message=None):
             self.answer_started = True                 # a malformed-request answer can only replace one not yet begun
             self._resp_code = code
-            if getattr(self, "_sse_writer", None) is None and self.protocol_version != "HTTP/1.1" and self._wants_keepalive(code):
+            if code == 429 or code >= 500:
+                self._force_close = True
+                self._keepalive = False
+                self.close_connection = True
+            elif getattr(self, "_sse_writer", None) is None and self.protocol_version != "HTTP/1.1" and self._wants_keepalive(code):
                 self._keepalive = True
                 self.protocol_version = "HTTP/1.1"
                 self.close_connection = False
@@ -10139,23 +10398,30 @@ def make_handler(svc: Service):
 
         def end_headers(self):
             buf = getattr(self, "_headers_buffer", ())
+            resp_code = getattr(self, "_resp_code", 200)
+            force_close_status = (resp_code == 429 or resp_code >= 500 or getattr(self, "_force_close", False))
             has_conn = any(h.lower().startswith(b"connection:") for h in buf)
             has_framing = (
-                getattr(self, "_resp_code", 200) in (204, 304)
+                resp_code in (204, 304)
                 or getattr(self, "command", None) == "HEAD"
                 or any(h.lower().startswith((b"content-length:", b"transfer-encoding:")) for h in buf)
             )
             if (getattr(self, "_keepalive", False) and getattr(self, "_sse_writer", None) is None
-                    and not self.close_connection and has_framing):
+                    and not self.close_connection and not force_close_status and has_framing):
                 if not has_conn:
                     self.send_header("Connection", "keep-alive")
                     self.send_header("Keep-Alive", f"timeout={int(self.KEEPALIVE_TIMEOUT_S)}, max=1000")
             else:
                 self._keepalive = False
                 self.close_connection = True
+                if force_close_status and isinstance(buf, list):
+                    self._headers_buffer = [
+                        h for h in buf if not h.lower().startswith((b"connection:", b"keep-alive:"))
+                    ]
+                    has_conn = False
                 if not has_conn:
-                    # HTTP/1.0, SSE, or unframed response: close after this response and advertise it explicitly so
-                    # pooled clients (.NET SocketsHttpHandler) never reuse a closing socket or stall on framing.
+                    # HTTP/1.0, SSE, 429/5xx, or unframed response: close after this response and advertise it
+                    # explicitly so pooled clients never reuse a poisoned or closing socket.
                     self.send_header("Connection", "close")
             super().end_headers()
 
@@ -10163,8 +10429,8 @@ def make_handler(svc: Service):
             """#430 #431: cancel the request as soon as its client hangs up.  A non-streamed request writes nothing
             until it ends, and a streamed one only a keep-alive per prompt chunk (and the first write after a hang-up
             usually still succeeds), so a dropped request kept the engine busy until its answer or the whole prompt
-            was done.  Every 0.5 s: the socket readable with nothing to read (EOF) means the client closed it.  A
-            request is HTTP/1.0 and fully read here, so no later bytes are expected - data is not a hang-up."""
+            was done.  Polls every STRATA_DISCONNECT_POLL_MS (default 250 ms; <=0 disables) using select.poll() when
+            available (avoiding FD_SETSIZE=1024 limits and detecting POLLRDHUP/POLLHUP/POLLERR immediately)."""
             done = self.watch_done = threading.Event()
             self.cancel_event = cancel
             # #5004 (the config's "api_keys"): carry the key this request arrived on to Service.run(), where the
@@ -10172,13 +10438,46 @@ def make_handler(svc: Service):
             cancel._strata_key = getattr(self, "key_id", None)
             with svc.status_lock:
                 svc.active_cancels.add(cancel)
+            poll_s = _disconnect_poll_s()
+            if poll_s <= 0.0:
+                return
             sock = self.connection
 
             def watch():
-                while not done.wait(0.5) and not cancel.is_set():
+                poller = None
+                hangup_mask = (
+                    getattr(select, "POLLHUP", 0)
+                    | getattr(select, "POLLERR", 0)
+                    | getattr(select, "POLLRDHUP", 0)
+                )
+                nval_mask = getattr(select, "POLLNVAL", 0)
+                if hasattr(select, "poll"):
                     try:
-                        readable, _, _ = select.select([sock], [], [], 0)
-                        gone = bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
+                        fd = sock.fileno()
+                        if isinstance(fd, int) and fd >= 0:
+                            poller = select.poll()
+                            poller.register(fd, select.POLLIN | hangup_mask)
+                    except (OSError, ValueError, AttributeError):
+                        poller = None
+                while not done.wait(poll_s) and not cancel.is_set():
+                    try:
+                        if poller is not None:
+                            events = poller.poll(0)
+                            if not events:
+                                gone = False
+                            else:
+                                ev = events[0][1]
+                                if nval_mask and (ev & nval_mask):
+                                    return
+                                if ev & hangup_mask:
+                                    gone = True
+                                elif ev & select.POLLIN:
+                                    gone = sock.recv(1, socket.MSG_PEEK) == b""
+                                else:
+                                    gone = False
+                        else:
+                            readable, _, _ = select.select([sock], [], [], 0)
+                            gone = bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
                     except (ConnectionError, TimeoutError):
                         gone = True
                     except (OSError, ValueError):            # the socket was closed here: the request has ended
@@ -10246,9 +10545,16 @@ def make_handler(svc: Service):
                     for key in ("error", "usage", "timings"):
                         if key in obj:
                             self.record[key] = obj[key]
+            force_close_status = (code == 429 or code >= 500)
+            if force_close_status:
+                self._force_close = True
+                self._keepalive = False
+                self.close_connection = True
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             for k, v in (headers or {}).items():
+                if force_close_status and str(k).lower() in ("connection", "keep-alive"):
+                    continue
                 self.send_header(k, str(v))
             if retry_after is not None:
                 self.send_header("Retry-After", str(retry_after))
