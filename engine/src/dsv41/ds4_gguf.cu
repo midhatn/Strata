@@ -25,6 +25,7 @@
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace strata::ds4::gguf {
 namespace {
@@ -2335,6 +2336,805 @@ void launch_groups(const MxArgs& m, int rows, int groups, int ne_max, cudaStream
     else if (ne_max <= 8) Kern<8>::run(m, grid, s);
     else Kern<16>::run(m, grid, s);
 }
+
+// ---------------------------------------------------------------- 0-VRAM Block-Major [nb][N] SoA (Volta/Turing sm_70..75)
+namespace bsoa_mx {
+
+static bool env_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("DS4_BSOA");
+        return e == nullptr || e[0] == '\0' || std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+static bool dev_supported() {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    static std::atomic<int> st[16];   // 0: unknown, 1: yes (sm_70..75), 2: no
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
+    int v = st[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        cudaDeviceProp p{};
+        bool ok = (cudaGetDeviceProperties(&p, dev) == cudaSuccess) && (p.major == 7);
+        v = ok ? 1 : 2;
+        st[dev].store(v, std::memory_order_release);
+    }
+    return v == 1;
+#else
+    return false;
+#endif
+}
+
+__device__ __forceinline__ uint4 bsoa_ld_cs_v4(const void* p) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint4 v;
+    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+#else
+    return *reinterpret_cast<const uint4*>(p);
+#endif
+}
+
+__device__ __forceinline__ uint32_t lop3_ea(uint32_t a, uint32_t b, uint32_t c) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint32_t d;
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+#else
+    return (a & b) | c;
+#endif
+}
+
+__device__ __forceinline__ void mma_m8n8k4(float d[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800
+    asm volatile(
+        "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7])
+        : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+#else
+    (void) d; (void) a0; (void) a1; (void) b0; (void) b1;
+#endif
+}
+
+// Zero-LUT branchless 2^-14 subnormal-exact MXFP4 (E2M1) -> 4x half2 unpacker.
+// Exact for all 16 E2M1 codes on sm_70..75 (including +/-0.5 -> 0x0200/0x8200).
+__device__ __forceinline__ void mx_unpack_q4_2m14(
+    uint32_t q4, uint32_t& lo01, uint32_t& lo23, uint32_t& hi01, uint32_t& hi23) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    const uint32_t t01 = __byte_perm(q4, 0u, 0x4140u);
+    const uint32_t t23 = __byte_perm(q4, 0u, 0x4342u);
+    lo01 = lop3_ea(t01 << 9, 0x0E000E00u, (t01 << 12) & 0x80008000u);
+    lo23 = lop3_ea(t23 << 9, 0x0E000E00u, (t23 << 12) & 0x80008000u);
+    hi01 = lop3_ea(t01 << 5, 0x0E000E00u, (t01 << 8)  & 0x80008000u);
+    hi23 = lop3_ea(t23 << 5, 0x0E000E00u, (t23 << 8)  & 0x80008000u);
+#else
+    (void) q4; lo01 = lo23 = hi01 = hi23 = 0u;
+#endif
+}
+
+__device__ __forceinline__ float mx_scale_2p14(uint32_t e) {
+    return __uint_as_float((e + 14u) << 23);
+}
+
+__device__ __forceinline__ float swiglu_fast(float g, float u, float lim) {
+    if (lim > 0.0f) {
+        g = fminf(g, lim);
+        u = fminf(fmaxf(u, -lim), lim);
+    }
+    return g * (1.0f / (1.0f + __expf(-g))) * u;
+}
+
+__device__ __forceinline__ uint4 f32x8_to_h2x4(const float* p) {
+    const float4 v0 = *reinterpret_cast<const float4*>(p);
+    const float4 v1 = *reinterpret_cast<const float4*>(p + 4);
+    const __half2 h0 = __floats2half2_rn(v0.x, v0.y);
+    const __half2 h1 = __floats2half2_rn(v0.z, v0.w);
+    const __half2 h2 = __floats2half2_rn(v1.x, v1.y);
+    const __half2 h3 = __floats2half2_rn(v1.z, v1.w);
+    uint4 r;
+    r.x = *reinterpret_cast<const uint32_t*>(&h0);
+    r.y = *reinterpret_cast<const uint32_t*>(&h1);
+    r.z = *reinterpret_cast<const uint32_t*>(&h2);
+    r.w = *reinterpret_cast<const uint32_t*>(&h3);
+    return r;
+}
+
+// Skinny M=8 (MT=1) / M=16 (MT=2) HMMA.884 + 2^-14 Zero-LUT LOP3 + Block-Major [nb][N] SoA LDG.128!
+// Covers moe_gate_up/moe_down (grp_ptr==nullptr, H16_IO=false) and win_experts (grp_ptr!=nullptr, H16_IO=true).
+// Zero Q8 activation quantization, zero epilogue SMEM, zero spills!
+template <bool GU, int MT, bool H16_IO>
+__global__ void __launch_bounds__(128, MT == 2 ? 2 : 4)
+mx_hmma884_bsoa_win_kernel(const MxArgs a) {
+    constexpr int kT = 128;
+    constexpr int kBM = 8 * MT;
+    constexpr int kBN = 128;
+    constexpr int kBK = 128;
+    constexpr int kLDA = kBK + 8;   // 136 halfs (16B aligned, bank-conflict free)
+
+    __shared__ __align__(16) __half sA[2][kBM][kLDA];
+    __shared__ int s_ent[kBM];
+    __shared__ int s_xr[kBM];
+
+    const uint8_t* blob;
+    int m0_g, m1_g;
+    if (!mx_group(a, (int) blockIdx.y, blob, m0_g, m1_g)) return;
+    const int n_rows = m1_g - m0_g;
+    if (n_rows <= 0) return;
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int qp = (lane >> 2) & 3;
+    const int q_local = (lane & 3) + ((lane >> 4) * 4);
+    const int N_out = GU ? a.n_ff : a.n_embd;
+    const int K = GU ? a.n_embd : a.n_ff;
+    const int nb = K >> 5;
+    const int n_own = (int) blockIdx.x * kBN + warp * 32 + qp * 8 + q_local;
+    const int n_clamped = min(n_own, N_out - 1);
+
+    const size_t qs_bytes = (size_t) nb * (size_t) N_out * 16u;
+    const uint8_t* sqs_g = blob + a.tr[GU ? 0 : 2];
+    const uint8_t* se_g  = sqs_g + qs_bytes;
+    const uint8_t* sqs_u = GU ? (blob + a.tr[1]) : nullptr;
+    const uint8_t* se_u  = GU ? (sqs_u + qs_bytes) : nullptr;
+
+    const int sc_base = (qp << 2) | (lane & 2);
+    const int r0_off = (lane & 1) + ((lane & 16) >> 2);
+    const int r1_off = r0_off + 2;
+    const int cn0 = (int) blockIdx.x * kBN + warp * 32 + qp * 8 + (lane & 2);
+
+    for (int mo = 0; mo < n_rows; mo += kBM) {
+        const int nr = min(kBM, n_rows - mo);
+        if (tid < kBM) {
+            if (tid < nr) {
+                const int e = (a.grp_ptr != nullptr) ? a.grp_ent[m0_g + mo + tid] : (m0_g + mo + tid);
+                s_ent[tid] = e;
+                s_xr[tid] = GU ? ((a.grp_ptr != nullptr) ? (e >> 3) : 0) : e;
+            } else {
+                s_ent[tid] = -1;
+                s_xr[tid] = -1;
+            }
+        }
+        __syncthreads();
+
+        float acc_g[MT][8];
+        float acc_u[GU ? MT : 1][8];
+#pragma unroll
+        for (int im = 0; im < MT; ++im) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                acc_g[im][k] = 0.0f;
+                if constexpr (GU) acc_u[im][k] = 0.0f;
+            }
+        }
+
+        auto load_sA = [&](int kb0, int buf) {
+            const int k_base = kb0 * 32;
+            for (int i = tid; i < kBM * 16; i += kT) {
+                const int r = i >> 4, c8 = i & 15;
+                const int sr = s_xr[r];
+                const int kk = k_base + c8 * 8;
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (sr >= 0 && kk < K) {
+                    if constexpr (GU) {
+                        v = f32x8_to_h2x4(a.x + (size_t) sr * a.x_stride + kk);
+                    } else if constexpr (H16_IO) {
+                        const __half* hp = reinterpret_cast<const __half*>(a.h) + (size_t) sr * (size_t) a.n_ff + kk;
+                        v = __ldg(reinterpret_cast<const uint4*>(hp));
+                    } else {
+                        v = f32x8_to_h2x4(a.h + (size_t) sr * (size_t) a.n_ff + kk);
+                    }
+                }
+                *reinterpret_cast<uint4*>(&sA[buf][r][c8 * 8]) = v;
+            }
+        };
+
+        int buf = 0;
+        load_sA(0, 0);
+        __syncthreads();
+
+        auto run_mat_block = [&](const uint4& q, float sc_own, int cur_buf, int k_off, float acc[MT][8]) {
+            float tmp[MT][8];
+#pragma unroll
+            for (int im = 0; im < MT; ++im)
+#pragma unroll
+                for (int k = 0; k < 8; ++k) tmp[im][k] = 0.0f;
+
+            uint32_t l0, l1, h0, h1;
+            mx_unpack_q4_2m14(q.x, l0, l1, h0, h1);
+#pragma unroll
+            for (int im = 0; im < MT; ++im) {
+                const uint2 a_lo = *reinterpret_cast<const uint2*>(&sA[cur_buf][im * 8 + q_local][k_off + 0]);
+                const uint2 a_hi = *reinterpret_cast<const uint2*>(&sA[cur_buf][im * 8 + q_local][k_off + 16]);
+                mma_m8n8k4(tmp[im], a_lo.x, a_lo.y, l0, l1);
+                mma_m8n8k4(tmp[im], a_hi.x, a_hi.y, h0, h1);
+            }
+            mx_unpack_q4_2m14(q.y, l0, l1, h0, h1);
+#pragma unroll
+            for (int im = 0; im < MT; ++im) {
+                const uint2 a_lo = *reinterpret_cast<const uint2*>(&sA[cur_buf][im * 8 + q_local][k_off + 4]);
+                const uint2 a_hi = *reinterpret_cast<const uint2*>(&sA[cur_buf][im * 8 + q_local][k_off + 20]);
+                mma_m8n8k4(tmp[im], a_lo.x, a_lo.y, l0, l1);
+                mma_m8n8k4(tmp[im], a_hi.x, a_hi.y, h0, h1);
+            }
+            mx_unpack_q4_2m14(q.z, l0, l1, h0, h1);
+#pragma unroll
+            for (int im = 0; im < MT; ++im) {
+                const uint2 a_lo = *reinterpret_cast<const uint2*>(&sA[cur_buf][im * 8 + q_local][k_off + 8]);
+                const uint2 a_hi = *reinterpret_cast<const uint2*>(&sA[cur_buf][im * 8 + q_local][k_off + 24]);
+                mma_m8n8k4(tmp[im], a_lo.x, a_lo.y, l0, l1);
+                mma_m8n8k4(tmp[im], a_hi.x, a_hi.y, h0, h1);
+            }
+            mx_unpack_q4_2m14(q.w, l0, l1, h0, h1);
+#pragma unroll
+            for (int im = 0; im < MT; ++im) {
+                const uint2 a_lo = *reinterpret_cast<const uint2*>(&sA[cur_buf][im * 8 + q_local][k_off + 12]);
+                const uint2 a_hi = *reinterpret_cast<const uint2*>(&sA[cur_buf][im * 8 + q_local][k_off + 28]);
+                mma_m8n8k4(tmp[im], a_lo.x, a_lo.y, l0, l1);
+                mma_m8n8k4(tmp[im], a_hi.x, a_hi.y, h0, h1);
+            }
+
+            const float s0 = __shfl_sync(0xffffffffu, sc_own, sc_base);
+            const float s1 = __shfl_sync(0xffffffffu, sc_own, sc_base | 1);
+            const float s4 = __shfl_sync(0xffffffffu, sc_own, sc_base | 16);
+            const float s5 = __shfl_sync(0xffffffffu, sc_own, sc_base | 17);
+#pragma unroll
+            for (int im = 0; im < MT; ++im) {
+                acc[im][0] = fmaf(s0, tmp[im][0], acc[im][0]);
+                acc[im][1] = fmaf(s1, tmp[im][1], acc[im][1]);
+                acc[im][2] = fmaf(s0, tmp[im][2], acc[im][2]);
+                acc[im][3] = fmaf(s1, tmp[im][3], acc[im][3]);
+                acc[im][4] = fmaf(s4, tmp[im][4], acc[im][4]);
+                acc[im][5] = fmaf(s5, tmp[im][5], acc[im][5]);
+                acc[im][6] = fmaf(s4, tmp[im][6], acc[im][6]);
+                acc[im][7] = fmaf(s5, tmp[im][7], acc[im][7]);
+            }
+        };
+
+#pragma unroll 1
+        for (int kb0 = 0; kb0 < nb; kb0 += 4) {
+            const int subs = min(4, nb - kb0);
+#pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                if (sub >= subs) break;
+                const int kb = kb0 + sub;
+                const size_t blk_i = (size_t) kb * (size_t) N_out + (size_t) n_clamped;
+                const uint4 qg = bsoa_ld_cs_v4(sqs_g + blk_i * 16u);
+                const float scg = mx_scale_2p14((uint32_t) __ldg(se_g + blk_i));
+                run_mat_block(qg, scg, buf, sub * 32, acc_g);
+                if constexpr (GU) {
+                    const uint4 qu = bsoa_ld_cs_v4(sqs_u + blk_i * 16u);
+                    const float scu = mx_scale_2p14((uint32_t) __ldg(se_u + blk_i));
+                    run_mat_block(qu, scu, buf, sub * 32, acc_u);
+                }
+            }
+            if (kb0 + 4 < nb) {
+                buf ^= 1;
+                load_sA(kb0 + 4, buf);
+                __syncthreads();
+            }
+        }
+
+        const float lim = a.limit;
+#pragma unroll
+        for (int im = 0; im < MT; ++im) {
+            const int rm0 = im * 8 + r0_off;
+            const int rm1 = im * 8 + r1_off;
+            if constexpr (GU) {
+                if (rm0 < nr && cn0 + 5 < N_out) {
+                    const int e0 = s_ent[rm0];
+                    const float v0 = swiglu_fast(acc_g[im][0], acc_u[im][0], lim);
+                    const float v1 = swiglu_fast(acc_g[im][1], acc_u[im][1], lim);
+                    const float v4 = swiglu_fast(acc_g[im][4], acc_u[im][4], lim);
+                    const float v5 = swiglu_fast(acc_g[im][5], acc_u[im][5], lim);
+                    if constexpr (H16_IO) {
+                        __half* dst = reinterpret_cast<__half*>(a.h) + (size_t) e0 * (size_t) a.n_ff + cn0;
+                        *reinterpret_cast<__half2*>(dst + 0) = __floats2half2_rn(v0, v1);
+                        *reinterpret_cast<__half2*>(dst + 4) = __floats2half2_rn(v4, v5);
+                    } else {
+                        float* dst = a.h + (size_t) e0 * (size_t) a.n_ff + cn0;
+                        *reinterpret_cast<float2*>(dst + 0) = make_float2(v0, v1);
+                        *reinterpret_cast<float2*>(dst + 4) = make_float2(v4, v5);
+                    }
+                }
+                if (rm1 < nr && cn0 + 5 < N_out) {
+                    const int e1 = s_ent[rm1];
+                    const float v2 = swiglu_fast(acc_g[im][2], acc_u[im][2], lim);
+                    const float v3 = swiglu_fast(acc_g[im][3], acc_u[im][3], lim);
+                    const float v6 = swiglu_fast(acc_g[im][6], acc_u[im][6], lim);
+                    const float v7 = swiglu_fast(acc_g[im][7], acc_u[im][7], lim);
+                    if constexpr (H16_IO) {
+                        __half* dst = reinterpret_cast<__half*>(a.h) + (size_t) e1 * (size_t) a.n_ff + cn0;
+                        *reinterpret_cast<__half2*>(dst + 0) = __floats2half2_rn(v2, v3);
+                        *reinterpret_cast<__half2*>(dst + 4) = __floats2half2_rn(v6, v7);
+                    } else {
+                        float* dst = a.h + (size_t) e1 * (size_t) a.n_ff + cn0;
+                        *reinterpret_cast<float2*>(dst + 0) = make_float2(v2, v3);
+                        *reinterpret_cast<float2*>(dst + 4) = make_float2(v6, v7);
+                    }
+                }
+            } else {
+                if (rm0 < nr && cn0 + 5 < N_out) {
+                    const int e0 = s_ent[rm0];
+                    float* dst = a.part + (size_t) e0 * (size_t) a.n_embd + cn0;
+                    *reinterpret_cast<float2*>(dst + 0) = make_float2(acc_g[im][0], acc_g[im][1]);
+                    *reinterpret_cast<float2*>(dst + 4) = make_float2(acc_g[im][4], acc_g[im][5]);
+                }
+                if (rm1 < nr && cn0 + 5 < N_out) {
+                    const int e1 = s_ent[rm1];
+                    float* dst = a.part + (size_t) e1 * (size_t) a.n_embd + cn0;
+                    *reinterpret_cast<float2*>(dst + 0) = make_float2(acc_g[im][2], acc_g[im][3]);
+                    *reinterpret_cast<float2*>(dst + 4) = make_float2(acc_g[im][6], acc_g[im][7]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+
+// Thin-decode Block-Major [nb][N] SoA Split-K GEMV (kBN=32, 4 warps = 128 threads, ZERO __syncthreads() in K-loop!)
+// 100% coalesced LDG.E.EF.128 weights (512B/warp) + uniform broadcast float4 sX + branchless 2^-14 E2M1 -> FP32 FMA.
+// Handles moe_gate_up/moe_down (MAX_M=1, H16_IO=false) and win_experts thin/medium decode (MAX_M=4, H16_IO=true).
+template <bool GU, bool H16_IO, int MAX_M>
+__global__ void __launch_bounds__((GU && MAX_M == 1) ? 256 : 128, MAX_M == 1 ? 4 : 4)
+mx_bsoa_gemv_win_kernel(const MxArgs a) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    constexpr int kW = (GU && MAX_M == 1) ? 8 : 4;
+    const uint8_t* blob;
+    int m0_g, m1_g;
+    if (!mx_group(a, (int) blockIdx.y, blob, m0_g, m1_g)) return;
+    const int n_rows = m1_g - m0_g;
+    if (n_rows <= 0) return;
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int N_out = GU ? a.n_ff : a.n_embd;
+    const int K = GU ? a.n_embd : a.n_ff;
+    const int nb = K >> 5;
+    const int n_own = (int) blockIdx.x * 32 + lane;
+    const int n_clamped = min(n_own, N_out - 1);
+
+    const size_t qs_bytes = (size_t) nb * (size_t) N_out * 16u;
+    const uint8_t* sqs_g = blob + a.tr[GU ? 0 : 2];
+    const uint8_t* se_g  = sqs_g + qs_bytes;
+    const uint8_t* sqs_u = GU ? (blob + a.tr[1]) : nullptr;
+    const uint8_t* se_u  = GU ? (sqs_u + qs_bytes) : nullptr;
+
+    __shared__ union {
+        float sx[kW][MAX_M][32];
+        float red[kW][GU ? 2 : 1][MAX_M][32];
+    } sm;
+    __shared__ int s_ent[MAX_M];
+    __shared__ int s_xr[MAX_M];
+
+    auto dot_mx32_multi = [&](const uint4& q, float sc, int nr, float acc[MAX_M]) {
+        uint32_t l0, l1, h0, h1;
+        float s[MAX_M];
+#pragma unroll
+        for (int m = 0; m < MAX_M; ++m) s[m] = 0.0f;
+        auto step8 = [&](uint32_t qw, int o_lo, int o_hi) {
+            mx_unpack_q4_2m14(qw, l0, l1, h0, h1);
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&l0));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&l1));
+            const float2 g0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+            const float2 g1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+#pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < nr) {
+                    const float4 xl = *reinterpret_cast<const float4*>(&sm.sx[warp][m][o_lo]);
+                    const float4 xh = *reinterpret_cast<const float4*>(&sm.sx[warp][m][o_hi]);
+                    s[m] = fmaf(f0.x, xl.x, s[m]); s[m] = fmaf(f0.y, xl.y, s[m]);
+                    s[m] = fmaf(f1.x, xl.z, s[m]); s[m] = fmaf(f1.y, xl.w, s[m]);
+                    s[m] = fmaf(g0.x, xh.x, s[m]); s[m] = fmaf(g0.y, xh.y, s[m]);
+                    s[m] = fmaf(g1.x, xh.z, s[m]); s[m] = fmaf(g1.y, xh.w, s[m]);
+                }
+            }
+        };
+        step8(q.x,  0, 16);
+        step8(q.y,  4, 20);
+        step8(q.z,  8, 24);
+        step8(q.w, 12, 28);
+#pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < nr) acc[m] = fmaf(sc, s[m], acc[m]);
+        }
+    };
+
+    for (int mo = 0; mo < n_rows; mo += MAX_M) {
+        const int nr = min(MAX_M, n_rows - mo);
+        if (tid < MAX_M) {
+            if (tid < nr) {
+                const int e = (a.grp_ptr != nullptr) ? a.grp_ent[m0_g + mo + tid] : (m0_g + mo + tid);
+                s_ent[tid] = e;
+                s_xr[tid] = GU ? ((a.grp_ptr != nullptr) ? (e >> 3) : 0) : e;
+            } else {
+                s_ent[tid] = -1;
+                s_xr[tid] = -1;
+            }
+        }
+        __syncthreads();
+
+        float acc_g[MAX_M];
+        float acc_u[GU ? MAX_M : 1];
+#pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            acc_g[m] = 0.0f;
+            if constexpr (GU) acc_u[m] = 0.0f;
+        }
+
+        const __half* h16_in = reinterpret_cast<const __half*>(a.h);
+#pragma unroll 1
+        for (int kb = warp; kb < nb; kb += kW) {
+            const int kk = kb * 32 + lane;
+#pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < nr) {
+                    const int xr = s_xr[m];
+                    float xv;
+                    if constexpr (GU) {
+                        xv = __ldg(a.x + (size_t) xr * a.x_stride + kk);
+                    } else if constexpr (H16_IO) {
+                        xv = __half2float(__ldg(h16_in + (size_t) xr * (size_t) a.n_ff + kk));
+                    } else {
+                        xv = __ldg(a.h + (size_t) xr * (size_t) a.n_ff + kk);
+                    }
+                    sm.sx[warp][m][lane] = xv;
+                }
+            }
+            __syncwarp();
+
+            const size_t blk_i = (size_t) kb * (size_t) N_out + (size_t) n_clamped;
+            const uint4 qg = bsoa_ld_cs_v4(sqs_g + blk_i * 16u);
+            const float scg = mx_scale_2p14((uint32_t) __ldg(se_g + blk_i));
+            dot_mx32_multi(qg, scg, nr, acc_g);
+            if constexpr (GU) {
+                const uint4 qu = bsoa_ld_cs_v4(sqs_u + blk_i * 16u);
+                const float scu = mx_scale_2p14((uint32_t) __ldg(se_u + blk_i));
+                dot_mx32_multi(qu, scu, nr, acc_u);
+            }
+            __syncwarp();
+        }
+
+        __syncthreads();
+#pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < nr) {
+                sm.red[warp][0][m][lane] = acc_g[m];
+                if constexpr (GU) sm.red[warp][1][m][lane] = acc_u[m];
+            }
+        }
+        __syncthreads();
+
+        if (warp == 0 && n_own < N_out) {
+            const float lim = a.limit;
+            __half* h16_out = reinterpret_cast<__half*>(a.h);
+#pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m >= nr) break;
+                const int ent = s_ent[m];
+                float gv = 0.0f;
+#pragma unroll
+                for (int w = 0; w < kW; ++w) gv += sm.red[w][0][m][lane];
+                if constexpr (GU) {
+                    float uv = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < kW; ++w) uv += sm.red[w][1][m][lane];
+                    const float outv = swiglu_fast(gv, uv, lim);
+                    if constexpr (H16_IO)
+                        h16_out[(size_t) ent * (size_t) a.n_ff + n_own] = __float2half_rn(outv);
+                    else
+                        a.h[(size_t) ent * (size_t) a.n_ff + n_own] = outv;
+                } else {
+                    a.part[(size_t) ent * (size_t) a.n_embd + n_own] = gv;
+                }
+            }
+        }
+        if (mo + MAX_M < n_rows) __syncthreads();
+    }
+#else
+    (void) a;
+#endif
+}
+
+// Prefill expert-set variant (SetK) for MXFP4 Block-Major SoA (handles all FF%32==0, incl. 1152/1216/2304!).
+template <bool GU, int MT>
+__global__ void __launch_bounds__(128, MT == 2 ? 2 : 4)
+mx_hmma884_bsoa_set_kernel(const SetK k, const uint16_t* __restrict__ xf16) {
+    constexpr int kT = 128;
+    constexpr int kBM = 8 * MT;
+    constexpr int kBN = 128;
+    constexpr int kBK = 128;
+    constexpr int kLDA = kBK + 8;
+
+    __shared__ __align__(16) __half sA[2][kBM][kLDA];
+    __shared__ int s_sr[kBM];
+
+    const int e = (int) blockIdx.z;
+    const int lo = k.bounds[e] - k.row0, hi = k.bounds[e + 1] - k.row0;
+    const int n_rows = hi - lo;
+    if (n_rows <= k.skip_le) return;
+    const int mo = (int) blockIdx.x * kBM;
+    if (mo >= n_rows) return;
+    const int nr = min(kBM, n_rows - mo);
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int qp = (lane >> 2) & 3;
+    const int q_local = (lane & 3) + ((lane >> 4) * 4);
+    const int N_out = GU ? k.n_ff : k.n_embd;
+    const int K = GU ? k.n_embd : k.n_ff;
+    const int nb = K >> 5;
+    const int n_own = (int) blockIdx.y * kBN + warp * 32 + qp * 8 + q_local;
+    const int n_clamped = min(n_own, N_out - 1);
+
+    if (tid < kBM) {
+        if (tid < nr) s_sr[tid] = GU ? k.idx[lo + mo + tid] : (lo + mo + tid);
+        else s_sr[tid] = -1;
+    }
+    __syncthreads();
+
+    const uint8_t* blob = k.wbase + (size_t) e * k.stride;
+    const size_t qs_bytes = (size_t) nb * (size_t) N_out * 16u;
+    const uint8_t* sqs_g = blob + k.tr[GU ? 0 : 2];
+    const uint8_t* se_g  = sqs_g + qs_bytes;
+    const uint8_t* sqs_u = GU ? (blob + k.tr[1]) : nullptr;
+    const uint8_t* se_u  = GU ? (sqs_u + qs_bytes) : nullptr;
+
+    float acc_g[MT][8];
+    float acc_u[GU ? MT : 1][8];
+#pragma unroll
+    for (int im = 0; im < MT; ++im)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            acc_g[im][j] = 0.0f;
+            if constexpr (GU) acc_u[im][j] = 0.0f;
+        }
+
+    auto load_sA = [&](int kb0, int buf) {
+        const int k_base = kb0 * 32;
+        for (int i = tid; i < kBM * 16; i += kT) {
+            const int r = i >> 4, c8 = i & 15;
+            const int sr = s_sr[r];
+            const int kk = k_base + c8 * 8;
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (sr >= 0 && kk < K) {
+                if constexpr (GU) {
+                    if (xf16 != nullptr)
+                        v = __ldg(reinterpret_cast<const uint4*>(xf16 + (size_t) sr * (size_t) k.ldx + kk));
+                    else
+                        v = f32x8_to_h2x4(k.xf + (size_t) sr * (size_t) k.ldx + kk);
+                } else {
+                    v = __ldg(reinterpret_cast<const uint4*>(k.xh + (size_t) sr * (size_t) k.ldx + kk));
+                }
+            }
+            *reinterpret_cast<uint4*>(&sA[buf][r][c8 * 8]) = v;
+        }
+    };
+
+    const int sc_base = (qp << 2) | (lane & 2);
+    const int r0_off = (lane & 1) + ((lane & 16) >> 2);
+    const int r1_off = r0_off + 2;
+    const int cn0 = (int) blockIdx.y * kBN + warp * 32 + qp * 8 + (lane & 2);
+
+    int buf = 0;
+    load_sA(0, 0);
+    __syncthreads();
+
+    auto run_mat_block = [&](const uint4& q, float sc_own, int cur_buf, int k_off, float acc[MT][8]) {
+        float tmp[MT][8];
+#pragma unroll
+        for (int im = 0; im < MT; ++im)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) tmp[im][j] = 0.0f;
+
+        uint32_t l0, l1, h0, h1;
+        mx_unpack_q4_2m14(q.x, l0, l1, h0, h1);
+#pragma unroll
+        for (int im = 0; im < MT; ++im) {
+            const uint2 a_lo = *reinterpret_cast<const uint2*>(&sA[cur_buf][im * 8 + q_local][k_off + 0]);
+            const uint2 a_hi = *reinterpret_cast<const uint2*>(&sA[cur_buf][im * 8 + q_local][k_off + 16]);
+            mma_m8n8k4(tmp[im], a_lo.x, a_lo.y, l0, l1);
+            mma_m8n8k4(tmp[im], a_hi.x, a_hi.y, h0, h1);
+        }
+        mx_unpack_q4_2m14(q.y, l0, l1, h0, h1);
+#pragma unroll
+        for (int im = 0; im < MT; ++im) {
+            const uint2 a_lo = *reinterpret_cast<const uint2*>(&sA[cur_buf][im * 8 + q_local][k_off + 4]);
+            const uint2 a_hi = *reinterpret_cast<const uint2*>(&sA[cur_buf][im * 8 + q_local][k_off + 20]);
+            mma_m8n8k4(tmp[im], a_lo.x, a_lo.y, l0, l1);
+            mma_m8n8k4(tmp[im], a_hi.x, a_hi.y, h0, h1);
+        }
+        mx_unpack_q4_2m14(q.z, l0, l1, h0, h1);
+#pragma unroll
+        for (int im = 0; im < MT; ++im) {
+            const uint2 a_lo = *reinterpret_cast<const uint2*>(&sA[cur_buf][im * 8 + q_local][k_off + 8]);
+            const uint2 a_hi = *reinterpret_cast<const uint2*>(&sA[cur_buf][im * 8 + q_local][k_off + 24]);
+            mma_m8n8k4(tmp[im], a_lo.x, a_lo.y, l0, l1);
+            mma_m8n8k4(tmp[im], a_hi.x, a_hi.y, h0, h1);
+        }
+        mx_unpack_q4_2m14(q.w, l0, l1, h0, h1);
+#pragma unroll
+        for (int im = 0; im < MT; ++im) {
+            const uint2 a_lo = *reinterpret_cast<const uint2*>(&sA[cur_buf][im * 8 + q_local][k_off + 12]);
+            const uint2 a_hi = *reinterpret_cast<const uint2*>(&sA[cur_buf][im * 8 + q_local][k_off + 28]);
+            mma_m8n8k4(tmp[im], a_lo.x, a_lo.y, l0, l1);
+            mma_m8n8k4(tmp[im], a_hi.x, a_hi.y, h0, h1);
+        }
+
+        const float s0 = __shfl_sync(0xffffffffu, sc_own, sc_base);
+        const float s1 = __shfl_sync(0xffffffffu, sc_own, sc_base | 1);
+        const float s4 = __shfl_sync(0xffffffffu, sc_own, sc_base | 16);
+        const float s5 = __shfl_sync(0xffffffffu, sc_own, sc_base | 17);
+#pragma unroll
+        for (int im = 0; im < MT; ++im) {
+            acc[im][0] = fmaf(s0, tmp[im][0], acc[im][0]);
+            acc[im][1] = fmaf(s1, tmp[im][1], acc[im][1]);
+            acc[im][2] = fmaf(s0, tmp[im][2], acc[im][2]);
+            acc[im][3] = fmaf(s1, tmp[im][3], acc[im][3]);
+            acc[im][4] = fmaf(s4, tmp[im][4], acc[im][4]);
+            acc[im][5] = fmaf(s5, tmp[im][5], acc[im][5]);
+            acc[im][6] = fmaf(s4, tmp[im][6], acc[im][6]);
+            acc[im][7] = fmaf(s5, tmp[im][7], acc[im][7]);
+        }
+    };
+
+#pragma unroll 1
+    for (int kb0 = 0; kb0 < nb; kb0 += 4) {
+        const int subs = min(4, nb - kb0);
+#pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+            if (sub >= subs) break;
+            const int kb = kb0 + sub;
+            const size_t blk_i = (size_t) kb * (size_t) N_out + (size_t) n_clamped;
+            const uint4 qg = bsoa_ld_cs_v4(sqs_g + blk_i * 16u);
+            const float scg = mx_scale_2p14((uint32_t) __ldg(se_g + blk_i));
+            run_mat_block(qg, scg, buf, sub * 32, acc_g);
+            if constexpr (GU) {
+                const uint4 qu = bsoa_ld_cs_v4(sqs_u + blk_i * 16u);
+                const float scu = mx_scale_2p14((uint32_t) __ldg(se_u + blk_i));
+                run_mat_block(qu, scu, buf, sub * 32, acc_u);
+            }
+        }
+        if (kb0 + 4 < nb) {
+            buf ^= 1;
+            load_sA(kb0 + 4, buf);
+            __syncthreads();
+        }
+    }
+
+    const float lim = k.limit;
+#pragma unroll
+    for (int im = 0; im < MT; ++im) {
+        const int rm0 = im * 8 + r0_off;
+        const int rm1 = im * 8 + r1_off;
+        if constexpr (GU) {
+            if (rm0 < nr && cn0 + 5 < N_out) {
+                __half* dst = k.h + (size_t) (lo + mo + rm0) * (size_t) k.ldo + cn0;
+                *reinterpret_cast<__half2*>(dst + 0) = __floats2half2_rn(swiglu_fast(acc_g[im][0], acc_u[im][0], lim),
+                                                                         swiglu_fast(acc_g[im][1], acc_u[im][1], lim));
+                *reinterpret_cast<__half2*>(dst + 4) = __floats2half2_rn(swiglu_fast(acc_g[im][4], acc_u[im][4], lim),
+                                                                         swiglu_fast(acc_g[im][5], acc_u[im][5], lim));
+            }
+            if (rm1 < nr && cn0 + 5 < N_out) {
+                __half* dst = k.h + (size_t) (lo + mo + rm1) * (size_t) k.ldo + cn0;
+                *reinterpret_cast<__half2*>(dst + 0) = __floats2half2_rn(swiglu_fast(acc_g[im][2], acc_u[im][2], lim),
+                                                                         swiglu_fast(acc_g[im][3], acc_u[im][3], lim));
+                *reinterpret_cast<__half2*>(dst + 4) = __floats2half2_rn(swiglu_fast(acc_g[im][6], acc_u[im][6], lim),
+                                                                         swiglu_fast(acc_g[im][7], acc_u[im][7], lim));
+            }
+        } else {
+            if (rm0 < nr && cn0 + 5 < N_out) {
+                float* dst = k.y + (size_t) (lo + mo + rm0) * (size_t) k.ldo + cn0;
+                *reinterpret_cast<float2*>(dst + 0) = make_float2(acc_g[im][0], acc_g[im][1]);
+                *reinterpret_cast<float2*>(dst + 4) = make_float2(acc_g[im][4], acc_g[im][5]);
+            }
+            if (rm1 < nr && cn0 + 5 < N_out) {
+                float* dst = k.y + (size_t) (lo + mo + rm1) * (size_t) k.ldo + cn0;
+                *reinterpret_cast<float2*>(dst + 0) = make_float2(acc_g[im][2], acc_g[im][3]);
+                *reinterpret_cast<float2*>(dst + 4) = make_float2(acc_g[im][6], acc_g[im][7]);
+            }
+        }
+    }
+}
+
+// Device repack kernels (0 spills, stream-ordered on copy stream cs)
+__global__ void __launch_bounds__(256)
+repack_mx_bsoa_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int N, int nb) {
+    const size_t total = (size_t) N * (size_t) nb;
+    const size_t qs_bytes = total * 16u;
+    for (size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (size_t) gridDim.x * blockDim.x) {
+        const size_t kb = idx / (size_t) N;
+        const size_t nr = idx - kb * (size_t) N;
+        const uint8_t* p = src + (nr * (size_t) nb + kb) * 17u;
+        dst[qs_bytes + idx] = p[0];
+        uint4 v;
+        uint8_t* b = reinterpret_cast<uint8_t*>(&v);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) b[i] = p[1 + i];
+        *reinterpret_cast<uint4*>(dst + idx * 16u) = v;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+repack_iq1s_bsoa_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int N, int nb) {
+    const size_t total = (size_t) N * (size_t) nb;
+    uint8_t*  dst_qs = dst;
+    uint8_t*  dst_qh = dst + total * 32u;
+    uint16_t* dst_d  = reinterpret_cast<uint16_t*>(dst + total * 48u);
+    for (size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (size_t) gridDim.x * blockDim.x) {
+        const size_t ibs = idx / (size_t) N;
+        const size_t nr  = idx - ibs * (size_t) N;
+        const uint8_t* p = src + (nr * (size_t) nb + ibs) * 50u;
+        dst_d[idx] = (uint16_t) p[0] | ((uint16_t) p[1] << 8);
+        uint4 q0, q1, qh;
+        uint8_t* b0 = reinterpret_cast<uint8_t*>(&q0);
+        uint8_t* b1 = reinterpret_cast<uint8_t*>(&q1);
+        uint8_t* bh = reinterpret_cast<uint8_t*>(&qh);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            b0[i] = p[2 + i];
+            b1[i] = p[18 + i];
+            bh[i] = p[34 + i];
+        }
+        *reinterpret_cast<uint4*>(dst_qs + ((ibs * 2u + 0u) * (size_t) N + nr) * 16u) = q0;
+        *reinterpret_cast<uint4*>(dst_qs + ((ibs * 2u + 1u) * (size_t) N + nr) * 16u) = q1;
+        *reinterpret_cast<uint4*>(dst_qh + idx * 16u) = qh;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+repack_iq2xxs_bsoa_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int N, int nb) {
+    const size_t total = (size_t) N * (size_t) nb;
+    uint8_t*  dst_qs = dst;
+    uint16_t* dst_d  = reinterpret_cast<uint16_t*>(dst + total * 64u);
+    for (size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (size_t) gridDim.x * blockDim.x) {
+        const size_t ibs = idx / (size_t) N;
+        const size_t nr  = idx - ibs * (size_t) N;
+        const uint8_t* p = src + (nr * (size_t) nb + ibs) * 66u;
+        dst_d[idx] = (uint16_t) p[0] | ((uint16_t) p[1] << 8);
+#pragma unroll
+        for (int ch = 0; ch < 4; ++ch) {
+            uint4 q;
+            uint8_t* b = reinterpret_cast<uint8_t*>(&q);
+#pragma unroll
+            for (int i = 0; i < 16; ++i) b[i] = p[2 + ch * 16 + i];
+            *reinterpret_cast<uint4*>(dst_qs + ((ibs * 4u + (size_t) ch) * (size_t) N + nr) * 16u) = q;
+        }
+    }
+}
+
+struct RepackBuf {
+    uint8_t* ptr = nullptr;
+    size_t cap = 0;
+};
+static std::mutex g_rpk_mu;
+static std::unordered_map<cudaStream_t, RepackBuf> g_rpk_buf;
+
+static uint8_t* get_repack_tmp(cudaStream_t cs, size_t need) {
+    std::lock_guard<std::mutex> lk(g_rpk_mu);
+    RepackBuf& rb = g_rpk_buf[cs];
+    if (rb.cap >= need) return rb.ptr;
+    if (rb.ptr != nullptr) {
+        (void) cudaStreamSynchronize(cs);
+        cudaFree(rb.ptr);
+        rb.ptr = nullptr;
+        rb.cap = 0;
+    }
+    if (cudaMalloc(&rb.ptr, need) != cudaSuccess) {
+        (void) cudaGetLastError();
+        rb.ptr = nullptr;
+        rb.cap = 0;
+        return nullptr;
+    }
+    rb.cap = need;
+    return rb.ptr;
+}
+
+}  // namespace bsoa_mx
+
 MxArgs mx_args(const x3::ExpertLayout& lay, int n_embd, int n_ff, float limit) {
     MxArgs m{};
     for (int r = 0; r < 3; ++r) m.tr[r] = lay.trellis[r];
@@ -2345,6 +3145,170 @@ MxArgs mx_args(const x3::ExpertLayout& lay, int n_embd, int n_ff, float limit) {
 }
 }  // namespace
 
+bool bsoa_enabled() {
+    return bsoa_mx::env_enabled() && bsoa_mx::dev_supported();
+}
+
+int bsoa_eligible_mask(const x3::ExpertLayout& l, int n_embd, int n_ff, size_t blob_bytes) {
+    if (!bsoa_enabled() || l.fmt != kFmtMXFP4 || (blob_bytes & 15u) != 0u || n_embd <= 0 || n_ff <= 0) return 0;
+    if (mx_experts(l)) {
+        if ((n_embd % 32) != 0 || (n_ff % 32) != 0) return 0;
+        if ((l.trellis[0] & 15u) != 0u || (l.trellis[1] & 15u) != 0u || (l.trellis[2] & 15u) != 0u) return 0;
+        if ((mx_bytes(n_ff, n_embd) & 15u) != 0u || (mx_bytes(n_embd, n_ff) & 15u) != 0u) return 0;
+        return 7;
+    }
+    int mask = 0;
+    const int t0 = expert_type(l, 0), t1 = expert_type(l, 1), t2 = expert_type(l, 2);
+    auto iq_ok = [](int ty, int n, int k, size_t off) -> bool {
+        if (ty != iq::kIQ1_S && ty != iq::kIQ2_XXS) return false;
+        if ((off & 15u) != 0u || (n % 64) != 0 || (k % 256) != 0) return false;
+        const size_t nb = (size_t) (k / 256);
+        return (((size_t) n * nb) & 7u) == 0u;
+    };
+    if (t0 == t1 && iq_ok(t0, n_ff, n_embd, l.trellis[0]) && iq_ok(t1, n_ff, n_embd, l.trellis[1]))
+        mask |= 3;
+    if (iq_ok(t2, n_embd, n_ff, l.trellis[2]))
+        mask |= 4;
+    return mask;
+}
+
+bool repack_soa_mxfp4_host(const uint8_t* src_aos, uint8_t* dst_soa, int n, int k) {
+    if (src_aos == nullptr || dst_soa == nullptr || n <= 0 || k <= 0 || (k % kMxBlock) != 0) return false;
+    const int nb = k / kMxBlock;
+    const size_t total = (size_t) n * (size_t) nb;
+    std::vector<uint8_t> tmp;
+    if (src_aos == dst_soa) {
+        tmp.assign(src_aos, src_aos + total * (size_t) kMxBytes);
+        src_aos = tmp.data();
+    }
+    uint8_t* dst_qs = dst_soa;
+    uint8_t* dst_e  = dst_soa + total * 16u;
+    for (int nr = 0; nr < n; ++nr) {
+        const uint8_t* row = src_aos + (size_t) nr * (size_t) nb * 17u;
+        for (int kb = 0; kb < nb; ++kb) {
+            const uint8_t* p = row + (size_t) kb * 17u;
+            const size_t idx = (size_t) kb * (size_t) n + (size_t) nr;
+            dst_e[idx] = p[0];
+            std::memcpy(dst_qs + idx * 16u, p + 1, 16);
+        }
+    }
+    return true;
+}
+
+bool repack_soa_iq_host(int type, const uint8_t* src_aos, uint8_t* dst_soa, int n, int k) {
+    if (src_aos == nullptr || dst_soa == nullptr || n <= 0 || k <= 0 || (k % 256) != 0) return false;
+    if (type != iq::kIQ1_S && type != iq::kIQ2_XXS) return false;
+    const int nb = k / 256;
+    const size_t total = (size_t) n * (size_t) nb;
+    const size_t bsz = (type == iq::kIQ1_S) ? 50u : 66u;
+    std::vector<uint8_t> tmp;
+    if (src_aos == dst_soa) {
+        tmp.assign(src_aos, src_aos + total * bsz);
+        src_aos = tmp.data();
+    }
+    if (type == iq::kIQ1_S) {
+        uint8_t* dst_qs = dst_soa;
+        uint8_t* dst_qh = dst_soa + total * 32u;
+        uint8_t* dst_d  = dst_soa + total * 48u;
+        for (int nr = 0; nr < n; ++nr) {
+            const uint8_t* row = src_aos + (size_t) nr * (size_t) nb * 50u;
+            for (int ibs = 0; ibs < nb; ++ibs) {
+                const uint8_t* p = row + (size_t) ibs * 50u;
+                const size_t idx = (size_t) ibs * (size_t) n + (size_t) nr;
+                std::memcpy(dst_d  + idx * 2u, p, 2);
+                std::memcpy(dst_qs + ((size_t) (ibs * 2 + 0) * (size_t) n + (size_t) nr) * 16u, p + 2, 16);
+                std::memcpy(dst_qs + ((size_t) (ibs * 2 + 1) * (size_t) n + (size_t) nr) * 16u, p + 18, 16);
+                std::memcpy(dst_qh + idx * 16u, p + 34, 16);
+            }
+        }
+        return true;
+    }
+    uint8_t* dst_qs = dst_soa;
+    uint8_t* dst_d  = dst_soa + total * 64u;
+    for (int nr = 0; nr < n; ++nr) {
+        const uint8_t* row = src_aos + (size_t) nr * (size_t) nb * 66u;
+        for (int ibs = 0; ibs < nb; ++ibs) {
+            const uint8_t* p = row + (size_t) ibs * 66u;
+            const size_t idx = (size_t) ibs * (size_t) n + (size_t) nr;
+            std::memcpy(dst_d + idx * 2u, p, 2);
+            for (int ch = 0; ch < 4; ++ch)
+                std::memcpy(dst_qs + ((size_t) (ibs * 4 + ch) * (size_t) n + (size_t) nr) * 16u, p + 2 + ch * 16, 16);
+        }
+    }
+    return true;
+}
+
+bool repack_expert_soa_host(const x3::ExpertLayout& l, int n_embd, int n_ff,
+                            const uint8_t* src_blob, uint8_t* dst_blob) {
+    if (src_blob == nullptr || dst_blob == nullptr || l.fmt != kFmtMXFP4) return false;
+    for (int r = 0; r < 3; ++r) {
+        const int n = (r < 2) ? n_ff : n_embd;
+        const int k = (r < 2) ? n_embd : n_ff;
+        const int ty = expert_type(l, r);
+        const size_t rb = type_row_bytes(ty, k);
+        if (rb == 0) return false;
+        const size_t bytes = (size_t) n * rb;
+        const uint8_t* sp = src_blob + l.trellis[r];
+        uint8_t* dp = dst_blob + l.trellis[r];
+        if (is_bsoa_role(l, r)) {
+            const bool ok = (ty == kTypeMXFP4) ? repack_soa_mxfp4_host(sp, dp, n, k)
+                                               : repack_soa_iq_host(ty, sp, dp, n, k);
+            if (!ok) return false;
+        } else if (sp != dp) {
+            std::memcpy(dp, sp, bytes);
+        }
+    }
+    return true;
+}
+
+bool repack_expert_soa_device(const x3::ExpertLayout& l, int n_embd, int n_ff,
+                              uint8_t* dst_blob, cudaStream_t cs) {
+    const int mask = bsoa_role_mask(l);
+    if (mask == 0) return true;
+    if (dst_blob == nullptr || l.fmt != kFmtMXFP4) return false;
+    size_t need = 0;
+    for (int r = 0; r < 3; ++r) {
+        if (!is_bsoa_role(l, r)) continue;
+        const int n = (r < 2) ? n_ff : n_embd;
+        const int k = (r < 2) ? n_embd : n_ff;
+        const size_t rb = type_row_bytes(expert_type(l, r), k);
+        if (rb == 0) return false;
+        need = std::max(need, (size_t) n * rb);
+    }
+    if (need == 0) return true;
+    uint8_t* tmp = bsoa_mx::get_repack_tmp(cs, need);
+    if (tmp == nullptr) return false;
+    for (int r = 0; r < 3; ++r) {
+        if (!is_bsoa_role(l, r)) continue;
+        const int n = (r < 2) ? n_ff : n_embd;
+        const int k = (r < 2) ? n_embd : n_ff;
+        const int ty = expert_type(l, r);
+        const size_t rb = type_row_bytes(ty, k);
+        const size_t bytes = (size_t) n * rb;
+        uint8_t* p = dst_blob + l.trellis[r];
+        if (ty == kTypeMXFP4) {
+            const int nb = k / kMxBlock;
+            const unsigned blks = (unsigned) std::min<size_t>(((size_t) n * nb + 255u) / 256u, 4096u);
+            strata_ds4_launch(bsoa_mx::repack_mx_bsoa_kernel, blks, 256, 0, cs, p, tmp, n, nb);
+        } else if (ty == iq::kIQ1_S) {
+            const int nb = k / 256;
+            const unsigned blks = (unsigned) std::min<size_t>(((size_t) n * nb + 255u) / 256u, 4096u);
+            strata_ds4_launch(bsoa_mx::repack_iq1s_bsoa_kernel, blks, 256, 0, cs, p, tmp, n, nb);
+        } else if (ty == iq::kIQ2_XXS) {
+            const int nb = k / 256;
+            const unsigned blks = (unsigned) std::min<size_t>(((size_t) n * nb + 255u) / 256u, 4096u);
+            strata_ds4_launch(bsoa_mx::repack_iq2xxs_bsoa_kernel, blks, 256, 0, cs, p, tmp, n, nb);
+        } else {
+            return false;
+        }
+        if (cudaMemcpyAsync(p, tmp, bytes, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
 void act_q8k(const float* x, int rows, int k, int8_t* q, float* d, cudaStream_t s) {
     q8k_quant(x, (size_t) k, rows, k, q, d, s);
     check("act_q8k");
@@ -2352,13 +3316,17 @@ void act_q8k(const float* x, int rows, int k, int8_t* q, float* d, cudaStream_t 
 
 void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s) {
     if (!mx_geometry("moe_gate_up", a.k, a.n_embd, a.n_ff) || h == nullptr) return;
-    Scratch* sc = scratch(s);
-    if (sc == nullptr) return;
+    const int bmask = bsoa_role_mask(a.lay);
     if (!mx_experts(a.lay)) {   // low-bit experts: ds4_iq's kernels
         iq::Args ia;
         if (!iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "moe_gate_up")) return;
         ia.plan_ptr = a.plan_ptr;
         ia.h = h;
+        ia.x = x;
+        ia.x_stride = (size_t) a.n_embd;
+        ia.bsoa = bmask;
+        Scratch* sc = scratch(s);
+        if (sc == nullptr) return;
         ia.xq = sc->xq;
         ia.xd = sc->xd;
         iq_act_quant(x, (size_t) a.n_embd, 1, a.n_embd, sc->xq, sc->xd, s);
@@ -2369,7 +3337,18 @@ void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s)
     MxArgs m = mx_args(a.lay, a.n_embd, a.n_ff, a.limit);
     m.plan_ptr = a.plan_ptr;
     m.x = x;
+    m.x_stride = (size_t) a.n_embd;
     m.h = h;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    if ((bmask & 3) == 3 && bsoa_mx::dev_supported()) {
+        const dim3 grid((unsigned) ((a.n_ff + 31) / 32), (unsigned) a.k);
+        strata_ds4_launch(bsoa_mx::mx_bsoa_gemv_win_kernel<true, false, 1>, grid, 256, 0, s, m);
+        check("moe_gate_up");
+        return;
+    }
+#endif
+    Scratch* sc = scratch(s);
+    if (sc == nullptr) return;
     m.xq = sc->xq;
     m.xd = sc->xd;
     q8_quant(x, (size_t) a.n_embd, 1, a.n_embd, sc->xq, sc->xd, s);
@@ -2389,28 +3368,40 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     if (!mx_geometry("moe_down", a.k, a.n_embd, a.n_ff) || h == nullptr) return;
     Scratch* sc = scratch(s);
     if (sc == nullptr) return;
+    const int bmask = bsoa_role_mask(a.lay);
     MxArgs m = mx_args(a.lay, a.n_embd, a.n_ff, a.limit);
     m.plan_ptr = a.plan_ptr;
     m.h = const_cast<float*>(h);
     m.part = sc->part;
     m.hq = sc->hq;
     m.hd = sc->hd;
-    (mx_experts(a.lay) ? q8_quant : iq_act_quant)(h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
     if (!mx_experts(a.lay)) {   // low-bit experts: ds4_iq's down, then the same combine
         iq::Args ia;
         if (!iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "moe_down")) return;
         ia.plan_ptr = a.plan_ptr;
+        ia.h = const_cast<float*>(h);
         ia.part = sc->part;
+        ia.bsoa = bmask;
+        iq_act_quant(h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
         ia.hq = sc->hq;
         ia.hd = sc->hd;
         iq::down(ia, a.k, 1, s);
     } else {
-#if defined(STRATA_METAL)
-        // mx_down_kernel on the Metal dispatch; the launch below is the fallback
-        if (!::strata::dsv41::metal_host::mx_dn(a.plan_ptr, nullptr, nullptr, nullptr, nullptr, a.lay.trellis, a.n_embd,
-                                                a.n_ff, sc->hq, sc->hd, sc->part, a.k))
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if ((bmask & 4) != 0 && bsoa_mx::dev_supported()) {
+            const dim3 grid((unsigned) ((a.n_embd + 31) / 32), (unsigned) a.k);
+            strata_ds4_launch(bsoa_mx::mx_bsoa_gemv_win_kernel<false, false, 1>, grid, 128, 0, s, m);
+        } else
 #endif
-            launch_groups<DownK>(m, a.n_embd, a.k, 1, s);
+        {
+            q8_quant(h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
+#if defined(STRATA_METAL)
+            // mx_down_kernel on the Metal dispatch; the launch below is the fallback
+            if (!::strata::dsv41::metal_host::mx_dn(a.plan_ptr, nullptr, nullptr, nullptr, nullptr, a.lay.trellis, a.n_embd,
+                                                    a.n_ff, sc->hq, sc->hd, sc->part, a.k))
+#endif
+                launch_groups<DownK>(m, a.n_embd, a.k, 1, s);
+        }
     }
     CombArgs c{};
     c.plan_ptr = a.plan_ptr;
@@ -2433,63 +3424,105 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
 }
 
 bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
-    if (a.T < 1 || a.T > kMaxEnt || !mx_geometry("win_experts", a.k, a.n_embd, a.n_ff) || a.h == nullptr ||
-        a.part == nullptr || a.out == nullptr) {
+    const int bmask = bsoa_role_mask(a.lay);
+    const bool mx = mx_experts(a.lay);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    const bool mx_bsoa = mx && (bmask == 7) && bsoa_mx::dev_supported();
+#else
+    const bool mx_bsoa = false;
+#endif
+    if (a.T < 1 || (!mx_bsoa && a.T > kMaxEnt) || !mx_geometry("win_experts", a.k, a.n_embd, a.n_ff) ||
+        a.h == nullptr || a.part == nullptr || a.out == nullptr) {
         std::fprintf(stderr, "ds4 gguf win_experts: not covered (T %d)\n", a.T);
         return false;
     }
+    const int groups = a.T * a.k;   // at most (the blocks past the real count return at once)
     MxArgs m = mx_args(a.lay, a.n_embd, a.n_ff, a.limit);
     m.grp_ptr = a.grp_ptr;
     m.grp_start = a.grp_start;
     m.grp_ent = a.grp_ent;
     m.n_groups = a.n_groups;
-    Scratch* sc = scratch(s);
-    if (sc == nullptr) return false;
     m.x = a.x;
     m.x_stride = a.x_stride;
     m.h = a.h;
     m.part = a.part;
-    m.xq = sc->xq;
-    m.xd = sc->xd;
-    m.hq = sc->hq;
-    m.hd = sc->hd;
-    const int groups = a.T * a.k;   // at most (the blocks past the real count return at once)
-    const bool mx = mx_experts(a.lay);
-    iq::Args ia;
-    if (!mx) {   // low-bit experts: ds4_iq's kernels on the same groups and scratch
-        if (!iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "win_experts")) return false;
-        ia.grp_ptr = a.grp_ptr;
-        ia.grp_start = a.grp_start;
-        ia.grp_ent = a.grp_ent;
-        ia.n_groups = a.n_groups;
-        ia.h = a.h;
-        ia.part = a.part;
-        ia.xq = sc->xq;
-        ia.xd = sc->xd;
-        ia.hq = sc->hq;
-        ia.hd = sc->hd;
-    }
-    (mx_experts(a.lay) ? q8_quant : iq_act_quant)(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
-    if (mx) {
-#if defined(STRATA_METAL)
-        // mx_gate_up_kernel on the Metal dispatch; the launch below is the fallback
-        if (!::strata::dsv41::metal_host::mx_gu(a.plan_ptr, a.grp_ptr, a.grp_start, a.grp_ent, a.n_groups,
-                                                a.lay.trellis, a.n_embd, a.n_ff, a.limit, sc->xq, sc->xd, a.h, groups))
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    if (mx_bsoa) {
+        if (a.T == 1) {
+            const dim3 g_gu((unsigned) ((a.n_ff + 31) / 32), (unsigned) groups);
+            const dim3 g_dn((unsigned) ((a.n_embd + 31) / 32), (unsigned) groups);
+            strata_ds4_launch(bsoa_mx::mx_bsoa_gemv_win_kernel<true, true, 1>, g_gu, 256, 0, s, m);
+            strata_ds4_launch(bsoa_mx::mx_bsoa_gemv_win_kernel<false, true, 1>, g_dn, 128, 0, s, m);
+        } else if (a.T <= 8) {
+            const dim3 g_gu((unsigned) ((a.n_ff + 31) / 32), (unsigned) groups);
+            const dim3 g_dn((unsigned) ((a.n_embd + 31) / 32), (unsigned) groups);
+            strata_ds4_launch(bsoa_mx::mx_bsoa_gemv_win_kernel<true, true, 4>, g_gu, 128, 0, s, m);
+            strata_ds4_launch(bsoa_mx::mx_bsoa_gemv_win_kernel<false, true, 4>, g_dn, 128, 0, s, m);
+        } else {
+            const dim3 g_gu((unsigned) ((a.n_ff + 127) / 128), (unsigned) groups);
+            const dim3 g_dn((unsigned) ((a.n_embd + 127) / 128), (unsigned) groups);
+            strata_ds4_launch(bsoa_mx::mx_hmma884_bsoa_win_kernel<true, 1, true>, g_gu, 128, 0, s, m);
+            strata_ds4_launch(bsoa_mx::mx_hmma884_bsoa_win_kernel<false, 1, true>, g_dn, 128, 0, s, m);
+        }
+    } else
 #endif
-            launch_groups<GateUpK>(m, a.n_ff, groups, a.T, s);
-    } else {
-        iq::gate_up(ia, groups, a.T, s);
-    }
-    (mx_experts(a.lay) ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);   // (rows of picks not on the device: unused)
-    if (mx) {
-#if defined(STRATA_METAL)
-        // mx_down_kernel on the Metal dispatch; the launch below is the fallback
-        if (!::strata::dsv41::metal_host::mx_dn(a.plan_ptr, a.grp_ptr, a.grp_start, a.grp_ent, a.n_groups,
-                                                a.lay.trellis, a.n_embd, a.n_ff, sc->hq, sc->hd, a.part, groups))
+    {
+        iq::Args ia;
+        bool gu_bsoa = false, dn_bsoa = false;
+        if (!mx) {
+            if (!iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "win_experts")) return false;
+            ia.grp_ptr = a.grp_ptr;
+            ia.grp_start = a.grp_start;
+            ia.grp_ent = a.grp_ent;
+            ia.n_groups = a.n_groups;
+            ia.x = a.x;
+            ia.x_stride = a.x_stride;
+            ia.h = a.h;
+            ia.part = a.part;
+            ia.bsoa = bmask;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            if (bsoa_mx::dev_supported()) {
+                gu_bsoa = ((bmask & 3) == 3) && (ia.tg == iq::kIQ1_S || ia.tg == iq::kIQ2_XXS);
+                dn_bsoa = ((bmask & 4) != 0) && (ia.td == iq::kIQ1_S || ia.td == iq::kIQ2_XXS);
+            }
 #endif
-            launch_groups<DownK>(m, a.n_embd, groups, a.T, s);
-    } else {
-        iq::down(ia, groups, a.T, s);
+            const bool iq_skinny = (a.T > 8);
+            gu_bsoa = gu_bsoa && iq_skinny;
+            dn_bsoa = dn_bsoa && iq_skinny;
+            ia.h16_io = (gu_bsoa && dn_bsoa);
+        }
+        Scratch* sc = nullptr;
+        if (mx || !gu_bsoa || !dn_bsoa) {
+            sc = scratch(s);
+            if (sc == nullptr) return false;
+            m.xq = sc->xq;
+            m.xd = sc->xd;
+            m.hq = sc->hq;
+            m.hd = sc->hd;
+            ia.xq = sc->xq;
+            ia.xd = sc->xd;
+            ia.hq = sc->hq;
+            ia.hd = sc->hd;
+        }
+        if (mx) {
+            q8_quant(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
+#if defined(STRATA_METAL)
+            if (!::strata::dsv41::metal_host::mx_gu(a.plan_ptr, a.grp_ptr, a.grp_start, a.grp_ent, a.n_groups,
+                                                    a.lay.trellis, a.n_embd, a.n_ff, a.limit, sc->xq, sc->xd, a.h, groups))
+#endif
+                launch_groups<GateUpK>(m, a.n_ff, groups, a.T, s);
+            q8_quant(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);
+#if defined(STRATA_METAL)
+            if (!::strata::dsv41::metal_host::mx_dn(a.plan_ptr, a.grp_ptr, a.grp_start, a.grp_ent, a.n_groups,
+                                                    a.lay.trellis, a.n_embd, a.n_ff, sc->hq, sc->hd, a.part, groups))
+#endif
+                launch_groups<DownK>(m, a.n_embd, groups, a.T, s);
+        } else {
+            if (!gu_bsoa) iq_act_quant(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
+            iq::gate_up(ia, groups, a.T, s);
+            if (!dn_bsoa) iq_act_quant(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);
+            iq::down(ia, groups, a.T, s);
+        }
     }
 #if !defined(STRATA_METAL)
     // (this port's dispatches are synchronous and nothing is published to wait for: ds4_kernels.cu's wait_seq)
@@ -2532,6 +3565,7 @@ iq::SetArgs iq_set(const x3::SetArgs& sa) {   // a set as ds4_iq's arguments (th
     q.limit = sa.limit;
     q.xf16 = sa.x16;
     q.skip_ge = sa.skip_ge;
+    q.bsoa = bsoa_role_mask(sa.lay);
 #if defined(STRATA_METAL)
     q.hbounds = sa.hbounds;
     q.total_rows = sa.total_rows;
@@ -2559,6 +3593,30 @@ void set_gate_up(const x3::SetArgs& sa, const float* x, int ldx, const int* row_
         check("set_gate_up");
         return;
     }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    if ((bsoa_role_mask(sa.lay) & 3) == 3 && bsoa_mx::dev_supported()) {
+        SetK k{};
+        k.wbase = sa.wbase;
+        k.stride = sa.stride;
+        for (int r = 0; r < 3; ++r) k.tr[r] = sa.lay.trellis[r];
+        k.bounds = sa.bounds;
+        k.row0 = sa.row0;
+        k.n_embd = sa.n_embd;
+        k.n_ff = sa.n_ff;
+        k.limit = sa.limit;
+        k.xf = x;
+        k.idx = row_idx;
+        k.ldx = ldx;
+        k.h = (__half*) h16;
+        k.ldo = ldh;
+        const int bm = (sa.max_rows <= 8) ? 8 : 16;
+        const dim3 grid((unsigned) ((sa.max_rows + bm - 1) / bm), (unsigned) ((sa.n_ff + 127) / 128), (unsigned) sa.n_exp);
+        if (bm == 8) strata_ds4_launch(bsoa_mx::mx_hmma884_bsoa_set_kernel<true, 1>, grid, 128, 0, s, k, sa.x16);
+        else strata_ds4_launch(bsoa_mx::mx_hmma884_bsoa_set_kernel<true, 2>, grid, 128, 0, s, k, sa.x16);
+        check("set_gate_up");
+        return;
+    }
+#endif
     int skip = 0;
     {   // the experts of at most 16 rows: the light kernels (each weight read once; ds4_iq.cuh), the others the tiles
         iq::SetArgs q = iq_set(sa);
@@ -2621,6 +3679,28 @@ void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int
         check("set_down");
         return;
     }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    if (is_bsoa_role(sa.lay, 2) && bsoa_mx::dev_supported()) {
+        SetK k{};
+        k.wbase = sa.wbase;
+        k.stride = sa.stride;
+        for (int r = 0; r < 3; ++r) k.tr[r] = sa.lay.trellis[r];
+        k.bounds = sa.bounds;
+        k.row0 = sa.row0;
+        k.n_embd = sa.n_embd;
+        k.n_ff = sa.n_ff;
+        k.xh = (const __half*) h16;
+        k.ldx = ldh;
+        k.y = y;
+        k.ldo = ldy;
+        const int bm = (sa.max_rows <= 8) ? 8 : 16;
+        const dim3 grid((unsigned) ((sa.max_rows + bm - 1) / bm), (unsigned) ((sa.n_embd + 127) / 128), (unsigned) sa.n_exp);
+        if (bm == 8) strata_ds4_launch(bsoa_mx::mx_hmma884_bsoa_set_kernel<false, 1>, grid, 128, 0, s, k, nullptr);
+        else strata_ds4_launch(bsoa_mx::mx_hmma884_bsoa_set_kernel<false, 2>, grid, 128, 0, s, k, nullptr);
+        check("set_down");
+        return;
+    }
+#endif
     int skip = 0;
     {   // (as set_gate_up's)
         iq::SetArgs q = iq_set(sa);

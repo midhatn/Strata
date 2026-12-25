@@ -63,7 +63,11 @@ struct Args {
     const float* hd = nullptr;
     float* h = nullptr;      // [entries][n_ff]: the clamped swiglu
     float* part = nullptr;   // [entries][n_embd]: each entry's down output
+    const float* x = nullptr;   // raw F32 activations for Block-SoA HMMA paths (skips Q8 quant)
+    size_t x_stride = 0;
     int tg = 0, td = 0;      // gate / up's type, down's
+    int bsoa = 0;            // 3-bit role mask (bit 0=gate, 1=up, 2=down) for Block-Major SoA
+    bool h16_io = false;     // true when both GU and DN are Block-SoA in win_experts (h holds FP16)
 };
 /// grid (n_ff / 8, groups): h of every entry (ne_max: a group's most entries).  false: a type not covered.
 bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s);
@@ -96,6 +100,7 @@ struct SetArgs {
     int tg = 0, td = 0;
     int skip_le = 0;   // (the tiles) the experts of at most this many rows are left out: the light kernels took them
     int skip_ge = 0;   // (the tiles) > 0: the experts of at least this many rows are left out - the caller's GEMMs
+    int bsoa = 0;      // 3-bit role mask (bit 0=gate, 1=up, 2=down) for Block-Major SoA
 #if defined(STRATA_METAL)   // (only on Metal: the CUDA and HIP kernels take this struct by value, so its size is part of their ABI)
     const int* hbounds = nullptr;   // the bounds on the host: [n_exp + 1], absolute rows
     int total_rows = 0;             // the set's rows in all
@@ -110,7 +115,7 @@ long long hipk_launches();
 /// The busy experts' path (a prompt's experts of many rows): one expert's matrix - n rows of k values, row_bytes(k)
 /// apart - as FP16 rows (ldd apart), the values the tensor-core tiles multiply (their loader's, rounded to FP16 the same
 /// way), for the caller's GEMM: the tiles decode an expert's weights again for every 64 of its rows.
-bool f16_rows(int type, const uint8_t* w, int k, int n, uint16_t* dst, int ldd, cudaStream_t s);
+bool f16_rows(int type, const uint8_t* w, int k, int n, uint16_t* dst, int ldd, cudaStream_t s, bool bsoa = false);
 /// Whether f16_rows decodes this type (the IQ and K-quant types of the tiles; not the trellis types, not Q5_K / Q6_K).
 bool f16_rows_ok(int type);
 /// dst[r] = x[idx[r]] for r < n (FP16 rows of k values; x ldx apart, dst k apart)
