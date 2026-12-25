@@ -117,7 +117,7 @@ void usage() {
     std::fprintf(stderr,
                  "strata-dsv41 (--model FILE.gguf|DIR [--engram PATH] [--engram-meta PATH] [--dspark FILE.gguf|on|off|none|auto] [--mmproj FILE.gguf] | --pack <dir>)\n"
                  "           [--gpus 0,1,...] [--max-context N] [--reserve-mib N]\n"
-                 "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--profile-readonly] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--no-expert-cache] [--verbose]\n"
+                 "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--profile-readonly] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--kv-host-gb GB] [--no-expert-cache] [--verbose]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark-gguf FILE.gguf] [--dspark-block N] [--dspark-conf F] [--experts N|auto]\n"
                  "           [--vision on|off] [--vision-mode auto|cpu|gpu] [--vision-resident (--serve: keep the picture tower on the card; default: in RAM between pictures)] [--mmap-experts on|off|auto] [--parallel N (--serve: N conversations at once)]\n"
                  "           (--ids I,J,... [--images FILE] [--n N] [--dump-logits FILE] | --serve\n"
@@ -457,6 +457,7 @@ struct Pic {
     int64_t start = 0;
     int width = 0, height = 0;
     uint64_t hash = 0;
+    uint32_t hash_kind = 0;   // 0 = FNV-1a (DSI1), 1 = DSI2 content hash
     size_t len = 0;   // the span (0: not known yet)
     std::vector<uint8_t> rgb;
     std::string rgb_path;   // optional DSI2 manifest external raw RGB path (loaded lazily on SpanCache miss)
@@ -672,7 +673,7 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
     return !r.ids.empty() && (!geni || !r.file.empty());
 }
 
-int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float conf_min, const std::string& pack) {
+int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float conf_min, const std::string& pack, double kv_host_gb = 0.0) {
     std::vector<int> eos = parse_ids(eos_list);
     for (const std::string& l : m.info_lines()) std::printf("%s\n", l.c_str());
     if (m.seq_count() > 1)   // (--parallel: n conversations at once, GEN rid=<id>)
@@ -727,6 +728,113 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     const size_t slot_min = (size_t) std::max(1.0, env_num("STRATA_DS4_SLOT_MIN", 1024));
     const double slot_days = env_num("STRATA_DS4_SLOT_DAYS", 7);
     const uint64_t slot_budget = (uint64_t) (env_num("STRATA_DS4_SLOT_GB", 16) * 1073741824.0);
+    if (kv_host_gb <= 0.0) {
+        const char* ev = std::getenv("DS4_KV_HOST_GB");
+        if (ev == nullptr) ev = std::getenv("STRATA_DS4_KV_HOST_GB");
+        if (ev != nullptr) kv_host_gb = std::max(0.0, std::atof(ev));
+    }
+    const size_t kv_host_min = (size_t) std::max(1.0, env_num("DS4_KV_HOST_MIN", 4096));
+    strata::ds4::KvHostCache kv_host_cache;
+    if (kv_host_gb > 0.0) {
+        const uint64_t avail_r = m.host_ram_avail();
+        const uint64_t total_r = m.host_ram_total();
+        const uint64_t pinned_r = m.host_pinned_bytes();
+        const uint64_t l2_cap = strata::ds4::compute_kv_host_budget_bytes(kv_host_gb, avail_r, total_r, pinned_r);
+        if (l2_cap > 0) {
+            kv_host_cache.configure(
+                l2_cap,
+                [&m](void* p, size_t n) { return m.host_pin_buf(p, n); },
+                [&m](void* p) { m.host_unpin_buf(p); });
+            std::fprintf(stderr,
+                         "ds4: host KV L2 pool: %.2f GiB pinned 2 MiB-hugepage cap (req %.1f GiB; avail %.1f / total %.1f GiB, existing pinned %.1f GiB, min %zu tok)\n",
+                         (double) l2_cap / 1073741824.0, kv_host_gb,
+                         avail_r == ~uint64_t{0} ? 0.0 : (double) avail_r / 1073741824.0,
+                         total_r == ~uint64_t{0} ? 0.0 : (double) total_r / 1073741824.0,
+                         (double) pinned_r / 1073741824.0, kv_host_min);
+        } else {
+            std::fprintf(stderr,
+                         "ds4: host KV L2 pool: disabled (req %.1f GiB clamped to 0 by RAM/pinned guard: avail %.1f / total %.1f GiB, pinned %.1f GiB)\n",
+                         kv_host_gb,
+                         avail_r == ~uint64_t{0} ? 0.0 : (double) avail_r / 1073741824.0,
+                         total_r == ~uint64_t{0} ? 0.0 : (double) total_r / 1073741824.0,
+                         (double) pinned_r / 1073741824.0);
+        }
+    }
+    const auto to_slot_pics = [](const std::vector<Pic>& pv) {
+        std::vector<strata::ds4::SlotPic> out;
+        out.reserve(pv.size());
+        for (const Pic& q : pv) {
+            out.push_back({q.start, (int64_t) q.len, q.hash, q.hash_kind, 0u});
+        }
+        return out;
+    };
+    const auto kv_host_put = [&](bool cur_closed, long long cur_rid) {
+        if (!kv_host_cache.enabled() || cur_closed) return;
+        const std::vector<int32_t>& t = m.tokens();
+        if (t.size() < kv_host_min) return;
+        const auto sp = to_slot_pics(held);
+        if (kv_host_cache.has_exact(t, sp, (int64_t) cur_rid)) return;
+        const size_t need = m.slot_bytes(-1, sp.size());
+        strata::ds4::PinnedHugeBuf buf;
+        if (!kv_host_cache.acquire_buf(need, buf)) return;
+        const double tp0 = now_ms();
+        std::string e;
+        const uint64_t saved = m.slot_save_buf(buf.ptr, buf.cap, sp, e, -1, /*mark_held=*/slot_max <= 0);
+        if (saved == 0) {
+            kv_host_cache.recycle_buf(std::move(buf));
+            if (e != "it is already set aside")
+                std::fprintf(stderr, "ds4: host KV L2 save failed (%s)\n", e.c_str());
+            return;
+        }
+        const double ms = now_ms() - tp0;
+        const bool was_pinned = buf.pinned;
+        kv_host_cache.commit(t, sp, m.check_positions(), std::move(buf), saved, false, (int64_t) cur_rid);
+        std::fprintf(stderr,
+                     "ds4: host KV L2 parked %zu tok (%zu pics, %.1f MB in %.1f ms, %.1f GB/s, %s); %zu entries (%.2f/%.2f GiB)\n",
+                     t.size(), sp.size(), (double) saved / 1e6, ms,
+                     ms > 0.0 ? ((double) saved / 1e9) / (ms / 1e3) : 0.0,
+                     was_pinned ? "pinned-2M" : "pageable",
+                     kv_host_cache.entry_count(),
+                     (double) kv_host_cache.live_alloc_bytes() / 1073741824.0,
+                     (double) kv_host_cache.budget_bytes() / 1073741824.0);
+    };
+    const auto kv_host_take = [&](const std::vector<int>& prompt, const std::vector<Pic>& prompt_pics,
+                                  size_t floor, bool& whole, std::vector<strata::ds4::SlotPic>& restored_pics,
+                                  const std::vector<int>* active_seqs, long long rid) -> size_t {
+        whole = false;
+        restored_pics.clear();
+        if (!kv_host_cache.enabled() || prompt.size() < 2) return 0;
+        const auto pp = to_slot_pics(prompt_pics);
+        size_t len = 0;
+        const size_t best = kv_host_cache.pick(prompt, pp, floor, len);
+        if (best == SIZE_MAX) return 0;
+        const auto& ent = kv_host_cache.entry(best);
+        const size_t whole_len = ent.tokens.size();
+        const uint64_t used_b = ent.used_bytes;
+        const bool was_pinned = ent.buf.pinned;
+        const double tr0 = now_ms();
+        std::string e;
+        if (!m.slot_load_pics(ent.buf.ptr, (size_t) used_b, (int64_t) whole_len, restored_pics, e, active_seqs)) {
+            std::fprintf(stderr, "ds4: host KV L2 restore failed (%s) - dropping entry\n", e.c_str());
+            kv_host_cache.drop(best);
+            return 0;
+        }
+        if (len < whole_len && !(m.restore((int64_t) len) && (size_t) m.pos() == len)) {
+            std::fprintf(stderr, "ds4: host KV L2 rewind to %zu of %zu failed - reading prompt again\n", len, whole_len);
+            m.reset();
+            restored_pics.clear();
+            return 0;
+        }
+        const double ms = now_ms() - tr0;
+        whole = (len == whole_len);
+        kv_host_cache.touch(best, (int64_t) rid);
+        std::fprintf(stderr,
+                     "ds4: host KV L2 restored %zu/%zu tok (%zu pics, %.1f MB in %.1f ms, %.1f GB/s, %s); %zu new tok\n",
+                     len, whole_len, restored_pics.size(), (double) used_b / 1e6, ms,
+                     ms > 0.0 ? ((double) used_b / 1e9) / (ms / 1e3) : 0.0,
+                     was_pinned ? "pinned-2M" : "pageable", prompt.size() - len);
+        return len;
+    };
     namespace fs = std::filesystem;
     std::filesystem::path slot_dir;
     struct Slot {
@@ -1206,7 +1314,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         return (size_t) std::max<long long>(16LL, v);
     }();
     const auto prompt_begin = [&](Req& r, bool geni, const std::string& tag, Prompt& P,
-                                  const std::vector<std::vector<Pic>>* all_held = nullptr) -> bool {
+                                  const std::vector<std::vector<Pic>>* all_held = nullptr,
+                                  const std::vector<int>* active_seqs = nullptr,
+                                  bool cur_closed = false, long long cur_rid = -1) -> bool {
         const double t0 = now_ms();
         P.t0 = t0;
         std::vector<Pic>& pics = P.pics;
@@ -1214,10 +1324,17 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         {
             std::string e;
             if (geni && img_tok < 0) e = "this engine has no vision tower, so it cannot read pictures";
-            else if (geni && read_pics(r.file, pics, e))
-                for (const Pic& q : pics)
+            else if (geni && read_pics(r.file, pics, e)) {
+                for (Pic& q : pics) {
+                    [](auto& qp) {
+                        if constexpr (requires { qp.rgb_path; }) {
+                            if (!qp.rgb_path.empty()) qp.hash_kind = 1u;
+                        }
+                    }(q);
                     if (q.start < 0 || (size_t) q.start >= r.ids.size() || r.ids[(size_t) q.start] != img_tok)
                         e = "a picture's span does not start at an image token of the prompt";
+                }
+            }
             if (!e.empty()) {
                 std::printf("ERR%s %s\n", tag.c_str(), e.c_str());
                 std::printf("DONE%s 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", tag.c_str(), r.ids.size());
@@ -1245,7 +1362,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // the same tokens with another picture (or none) do not share the state from that picture's span on
         auto same = [](const std::vector<Pic>& v, const Pic& q) {
             for (const Pic& x : v)
-                if (x.start == q.start && x.hash == q.hash) return true;
+                if (x.start == q.start && x.hash == q.hash && x.hash_kind == q.hash_kind) return true;
             return false;
         };
         for (const Pic& q : pics)
@@ -1253,11 +1370,17 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         for (const Pic& q : held)
             if ((size_t) q.start < c && !same(pics, q)) c = (size_t) q.start;
         size_t from = 0;
-        bool took = false, continued = false;   // (continued: the conversation goes on - its anchor stays)
-        auto try_seq_clone = [&](size_t floor_reuse) -> int64_t {
-            if (!prefix_share_on || !reuse || !pics.empty() || m.seq_count() <= 1 || r.ids.size() <= 1) return 0;
-            int clone_src = -1;
-            int64_t clone_len = 0;
+        bool took = false, continued = false, restored_with_pics = false;
+        bool l2_parked = false;
+        auto park_current_l2 = [&]() {
+            if (l2_parked || n_state == 0) return;
+            l2_parked = true;
+            kv_host_put(cur_closed, cur_rid);
+        };
+        auto find_seq_clone = [&](size_t floor_reuse, int& out_src, int64_t& out_len) {
+            out_src = -1;
+            out_len = 0;
+            if (!prefix_share_on || !reuse || !pics.empty() || m.seq_count() <= 1 || r.ids.size() <= 1) return;
             for (int s = 0; s < m.seq_count(); ++s) {
                 if (s == m.seq_bound()) continue;
                 if (all_held != nullptr && (size_t) s < all_held->size() && !(*all_held)[(size_t) s].empty()) continue;
@@ -1266,12 +1389,15 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 while (k < ot.size() && k < r.ids.size() - 1 && ot[k] == r.ids[k]) ++k;
                 if (k <= floor_reuse || k < 16) continue;
                 const int64_t cl = m.seq_clonable_prefix(s, (int64_t) k);
-                if (cl > (int64_t) floor_reuse && cl > clone_len) {
-                    clone_src = s;
-                    clone_len = cl;
+                if (cl > (int64_t) floor_reuse && cl > out_len) {
+                    out_src = s;
+                    out_len = cl;
                 }
             }
-            if (clone_src < 0) return 0;
+        };
+        auto exec_seq_clone = [&](int clone_src, int64_t clone_len) -> int64_t {
+            if (clone_src < 0 || clone_len <= 0) return 0;
+            park_current_l2();
             if (n_state > 0 && held.empty()) slot_put("");
             std::string clone_err;
             const double tc0 = now_ms();
@@ -1289,10 +1415,17 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             return cloned;
         };
+        auto try_seq_clone = [&](size_t floor_reuse) -> int64_t {
+            int clone_src = -1;
+            int64_t clone_len = 0;
+            find_seq_clone(floor_reuse, clone_src, clone_len);
+            return exec_seq_clone(clone_src, clone_len);
+        };
+        const bool has_l2 = slot_max > 0 || kv_host_cache.enabled();
         // the conversation continues, reused in place - a conversation has to be in the model first: a fresh engine
         // (the start of a run, so every restart) holds 0 tokens, and every prompt "continues" that to token 0; taken
-        // as a continuation, the take below would never run for the folder's conversations, the case they are for
-        if ((n_state > 0 || slot_max <= 0) && c == n_state && n_state < r.ids.size()) {   // (slots off: as before)
+        // as a continuation, the take below would never run for L2/folder conversations, the case they are for
+        if ((n_state > 0 || !has_l2) && c == n_state && n_state < r.ids.size()) {
             const int64_t cloned = try_seq_clone(n_state);
             if (cloned > 0) {
                 from = (size_t) cloned;
@@ -1304,24 +1437,52 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
         }
         else {
-            // CONVERSATION SLOTS: this prompt does not continue the conversation in the model - that one is set aside
-            // first (another one takes the model, and its state is lost otherwise), then the kept conversation this
-            // prompt does continue is taken back - if it goes further back than the checkpoints the state itself holds
+            // CONVERSATION SLOTS & HOST-RAM L2 POOL: park evicted state first, then restore best match.
+            park_current_l2();
             if (held.empty()) slot_put("");
             const int64_t limit = (int64_t) std::min(c, r.ids.size() - 1);
             const int64_t rs = m.restorable(limit);
             bool whole = false;
-            // (a kept shared start, when it covers more than the state itself can go back to; a kept conversation only
-            //  when it covers more than either)
             const int pi = prefix_find(r.ids, pics, rs > 0 ? (size_t) rs : 0);
             const size_t plen = pi >= 0 ? prefixes[(size_t) pi].tokens.size() : 0;
             const size_t local_floor = std::max<size_t>(plen, rs > 0 ? (size_t) rs : 0);
-            const size_t back = pics.empty() ? slot_take(r.ids, local_floor, whole) : 0;
-            const int64_t cloned = back == 0 ? try_seq_clone(local_floor) : 0;
+            // Check resident GPU SharedKvPrefix FIRST so 128 shared-prefix agents stay zero-copy on GPU;
+            // only pull from Host-RAM L2 when L2 covers strictly more tokens than any resident GPU prefix.
+            int gpu_src = -1;
+            int64_t gpu_len = 0;
+            find_seq_clone(local_floor, gpu_src, gpu_len);
+            size_t l2_peek = 0;
+            if (reuse && kv_host_cache.enabled() && r.ids.size() >= 2)
+                (void) kv_host_cache.pick(r.ids, to_slot_pics(pics), local_floor, l2_peek);
+            const int64_t cloned = strata::ds4::kv_host_prefer_gpu_clone((size_t) std::max<int64_t>(0, gpu_len), l2_peek, local_floor)
+                                       ? exec_seq_clone(gpu_src, gpu_len)
+                                       : 0;
+            size_t l2_back = 0;
+            bool l2_whole = false;
+            std::vector<strata::ds4::SlotPic> restored_pics;
+            if (cloned == 0 && reuse && l2_peek > local_floor)
+                l2_back = kv_host_take(r.ids, pics, local_floor, l2_whole, restored_pics, active_seqs, r.rid);
+            const size_t back = (cloned == 0 && l2_back == 0 && pics.empty()) ? slot_take(r.ids, local_floor, whole) : 0;
             if (cloned > 0) {
                 from = (size_t) cloned;
                 took = true;
                 continued = false;
+            } else if (l2_back > 0) {
+                from = l2_back;
+                took = true;
+                continued = l2_whole;
+                held.clear();
+                for (const strata::ds4::SlotPic& sp : restored_pics) {
+                    if (sp.start >= 0 && sp.len > 0 && (size_t) sp.start + (size_t) sp.len <= l2_back) {
+                        Pic hp;
+                        hp.start = sp.start;
+                        hp.len = (size_t) sp.len;
+                        hp.hash = sp.hash;
+                        hp.hash_kind = sp.hash_kind;
+                        held.push_back(std::move(hp));
+                    }
+                }
+                restored_with_pics = !held.empty();
             } else if (back > 0) {
                 from = back;
                 took = true;
@@ -1333,7 +1494,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 from = (size_t) m.pos();
             else m.reset();
         }
-        if (took || from == 0) held.clear();   // (a slot is text only: the state that comes back holds no pictures)
+        if ((took && !restored_with_pics) || from == 0) held.clear();
         if (took || !continued || from == 0) g_suffix.reset_seq(m.seq_count() > 0 ? m.seq_bound() : 0);
         std::string err;
         bool ok = true;
@@ -1344,7 +1505,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             int encoded = 0;
             for (Pic& q : pics) {
                 for (const Pic& x : held)
-                    if (x.start == q.start && x.hash == q.hash) q.len = x.len;
+                    if (x.start == q.start && x.hash == q.hash && x.hash_kind == q.hash_kind) q.len = x.len;
                 if (q.len > 0 && (size_t) q.start + q.len <= from) continue;
                 std::shared_ptr<const std::vector<uint16_t>> rows = spans.get(m, q, err);
                 if (!rows) {
@@ -1591,7 +1752,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     const auto prompt_end = [&](Prompt& P) {
         held = std::move(P.pics);
         m.checkpoint(0);
-        if (!P.continued && slot_max > 0) m.pin();   // (a new run of prompts: where it may be rendered again from)
+        if (!P.continued && (slot_max > 0 || kv_host_cache.enabled())) m.pin();   // (a new run of prompts: where it may be rendered again from)
     };
     const auto prompt_in = [&](Req& r, bool geni, const std::string& tag, const std::function<bool()>& stop_now,
                                Prompt& P) -> bool {
@@ -2633,6 +2794,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             pipe_drain();
             bind(best);
+            const bool prev_closed = seq_closed[(size_t) best];
+            const long long prev_rid = seq_last_rid[(size_t) best];
             seq_closed[(size_t) best] = false;
             m.seq_set_closed(best, false);
             seq_used[(size_t) best] = ++use_clock;
@@ -2640,7 +2803,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             a->admit_ms = now_ms();
             if (acts.empty()) m.begin_request();   // (DISK_SKIP_AUTO: between requests only - none runs now)
             const long long rid = r.rid;
-            if (!prompt_begin(r, geni, " " + std::to_string(rid), a->P, &held_of)) {
+            std::vector<int> act_seqs;
+            act_seqs.reserve(acts.size());
+            for (const auto& up : acts) act_seqs.push_back(up->seq);
+            if (!prompt_begin(r, geni, " " + std::to_string(rid), a->P, &held_of, &act_seqs, prev_closed, prev_rid)) {
                 in.forget(rid);
                 return;
             }
@@ -3091,12 +3257,18 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         seq_closed[(size_t) s] = true;
                         m.seq_set_closed(s, true);
                         const auto& st = m.seq_tokens(s);
-                        if (!st.empty())
+                        if (!st.empty()) {
                             for (Slot& sl : slots)
                                 if (sl.tokens == st) sl.closed = true;
+                            if (kv_host_cache.enabled()) {
+                                const auto& hp = (s == m.seq_bound()) ? held : held_of[(size_t) s];
+                                (void) kv_host_cache.mark_closed(st, to_slot_pics(hp));
+                            }
+                        }
                         ++marked;
                     }
                 }
+                if (!by_slot && kv_host_cache.enabled()) marked += kv_host_cache.mark_closed_rid(id);
                 std::printf("OK CLOSE %lld %d\n", id, marked);
                 std::fflush(stdout);
             } else if (ln.rfind("GEN ", 0) == 0 || ln.rfind("GENI ", 0) == 0) {
@@ -3683,6 +3855,7 @@ int main(int argc, char** argv) {
         else if (a == "--expert-profile") o.profile = val("--expert-profile");
         else if (a == "--profile-readonly") o.profile_readonly = true;   // (read the placement, never write the counts back)
         else if (a == "--ssd-cache") o.ssd_cache_gb = std::atof(val("--ssd-cache").c_str());
+        else if (a == "--kv-host-gb") o.kv_host_gb = std::max(0.0, std::atof(val("--kv-host-gb").c_str()));
         else if (a == "--ssd-policy") {
             const std::string v = val("--ssd-policy");
             o.ssd_policy = v == "lfu" ? 1 : v == "lfulru" ? 2 : 0;
@@ -3793,6 +3966,11 @@ int main(int argc, char** argv) {
     if (o.profile == "none") o.profile.clear();
     o.vision_only = !enc_rgb.empty();
     o.vision_lazy = serve_mode && !vision_resident && !o.vision_only;   // (--vision-lazy is the same as the default; kept for configs that name it)
+    if (o.kv_host_gb <= 0.0) {
+        const char* ev = std::getenv("DS4_KV_HOST_GB");
+        if (ev == nullptr) ev = std::getenv("STRATA_DS4_KV_HOST_GB");
+        if (ev != nullptr) o.kv_host_gb = std::max(0.0, std::atof(ev));
+    }
     strata::ds4::Model m;
     std::string err;
     if (!m.load(o, err)) {
@@ -3805,7 +3983,7 @@ int main(int argc, char** argv) {
     }
     if (!o.vision_only) std::fprintf(stderr, "%s", m.describe().c_str());
     if (const char* idle = std::getenv("DS4_TEST_IDLE_MS")) std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(idle)));   // (tests: a person typing)
-    if (serve_mode) return serve(m, eos, spec, o.dspark_conf, o.pack);
+    if (serve_mode) return serve(m, eos, spec, o.dspark_conf, o.pack, o.kv_host_gb);
     const int window_given = window;
     if (window == 0) window = 16;   // (the scoring / profiling runs; the plain run below takes the model's feed unit)
     if (!prof_ids.empty()) return profile_run(m, prof_ids, window);
