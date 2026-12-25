@@ -334,6 +334,20 @@ int test_batched_sampler(cudaStream_t s) {
 
     std::printf("[T4] sample_tokens_batched(n=%d, V=%d): 128/128 BIT-EXACT | serial=%.1f us vs batched=%.1f us (%.2fx faster, -%.1f us)\n",
                 kN, kV, us_serial, us_batched, us_serial / us_batched, us_serial - us_batched);
+    // Edge-case guards (#485): null pointer rejection + NaN temp -> greedy + min_p > 1.0f clamped to n_keep=1
+    CHECK(!bs.launch(0, d_logits, kV, nullptr, 1, d_got, s), "null host_rows must return false");
+    CHECK(!bs.launch(0, nullptr, kV, rows.data(), 1, d_got, s), "null logits must return false");
+    CHECK(!bs.launch(0, d_logits, kV, rows.data(), 1, nullptr, s), "null d_out must return false");
+    strata::ds4::host_s16::BatchedSampleRow edge_rows[2] = {
+        {7, 20, NAN, 0.95f, 0.0f, 1, 1ull, 1ull},      // NaN temp -> greedy -> lowest tied max 1234
+        {7, 20, 0.8f, 1.0f, 1.5f, 1, 1ull, 2ull},      // min_p > 1.0f -> n_keep=1 -> top token 1234 (no OOB!)
+    };
+    CHECK(bs.launch(0, d_logits, kV, edge_rows, 2, d_got, s), "edge_rows launch failed");
+    CK(cudaStreamSynchronize(s));
+    int h_edge[2] = {-1, -1};
+    CK(cudaMemcpy(h_edge, d_got, sizeof(h_edge), cudaMemcpyDeviceToHost));
+    CHECK(h_edge[0] == 1234 && h_edge[1] == 1234, "NaN temp / min_p>1.0 edge guard mismatch");
+
     bs.destroy();
     cudaFree(d_logits); cudaFree(d_ref); cudaFree(d_got);
     return 0;

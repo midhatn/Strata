@@ -445,7 +445,7 @@ __global__ void __launch_bounds__(1024, 1) sample_tokens_batched_kernel(
     __shared__ unsigned int sh_ncoarse;
 
     // Fast greedy branch (matches sampler_greedy_kernel exactly, including -inf tie -> 0).
-    if (row.temperature <= 0.0f) {
+    if (!(row.temperature > 0.0f)) {
         float* sv = reinterpret_cast<float*>(pool);
         int* si = reinterpret_cast<int*>(pool + 32);
         float bv = __int_as_float(0xff800000);
@@ -644,6 +644,7 @@ __global__ void __launch_bounds__(1024, 1) sample_tokens_batched_kernel(
         const float thresh = sel_logit[0] + logf(row.min_p);
         for (int i = 0; i < n_keep; ++i)
             if (sel_logit[i] < thresh) { n_keep = i; break; }
+        if (n_keep < 1) n_keep = 1;
     }
     float smx = sel_logit[0] * inv_t;
     for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, sel_logit[i] * inv_t);
@@ -673,7 +674,7 @@ struct BatchedSamplerState {
         if (d_rows != nullptr && h_rows != nullptr && dev_id == target_dev_id) return true;
         if (failed) return false;
         destroy();
-        if (cudaSetDevice(target_dev_id) != cudaSuccess) { failed = true; return false; }
+        if (cudaSetDevice(target_dev_id) != cudaSuccess) { (void) cudaGetLastError(); failed = true; return false; }
         const size_t db = (size_t) kMaxRows * sizeof(BatchedSampleRow);
         const size_t hb = (size_t) kRingSlots * (size_t) kMaxRows * sizeof(BatchedSampleRow);
         if (cudaMalloc(&d_rows, db) != cudaSuccess ||
@@ -690,11 +691,12 @@ struct BatchedSamplerState {
 
     bool launch(int target_dev_id, const float* logits, int n_vocab,
                 const BatchedSampleRow* host_rows, int n_rows, int* d_out, cudaStream_t s) {
-        if (n_rows <= 0 || n_rows > kMaxRows) return false;
+        if (n_rows <= 0 || n_rows > kMaxRows || n_vocab <= 0 ||
+            logits == nullptr || host_rows == nullptr || d_out == nullptr)
+            return false;
         if (!ensure(target_dev_id)) return false;
         BatchedSampleRow* dst_h = h_rows + (size_t) (slot++ & (kRingSlots - 1)) * (size_t) kMaxRows;
         std::memcpy(dst_h, host_rows, (size_t) n_rows * sizeof(BatchedSampleRow));
-        if (n_vocab <= 0 || logits == nullptr || host_rows == nullptr || d_out == nullptr) return false;
         if (cudaMemcpyAsync(d_rows, dst_h, (size_t) n_rows * sizeof(BatchedSampleRow),
                             cudaMemcpyHostToDevice, s) != cudaSuccess) {
             (void) cudaGetLastError();
