@@ -985,7 +985,8 @@ struct Chunk {
         int il = 0, k = 0, e = 0, v = 0, stage = -1;   // layer, chunk, expert, virtual slot, staging slot (-1: RAM)
         int mi = 0;                                    // the device's member index in the layer's group
         bool direct = false;                           // (Metal) read straight into its ring slot: no staging, no DMA
-        bool half_blob = false;                        // TP=2 lent expert already in member's pre-sliced hlay inside tail_bak
+        bool half_blob = false;                        // lent expert already in member's contiguous blob inside tail_bak
+        bool from_bsoa = false;                        // true when sourced from VRAM mirror (d.tail_bak), already BSOA
         bool dpart = false;                            // (DS4_FLOW_DOWN_PART) down matrix compacted to member cols in staging
         int dpart_parts = 0;                           // >1 when copy_mode NH>1 compacted each NUMA part independently
         const uint8_t* src[3] = {nullptr, nullptr, nullptr};   // where its gate / up / down (its parts) lie once read
@@ -4914,6 +4915,22 @@ struct Model::Impl {
             }
         }
         // the groups' members: copies of each layer's device state, a member's part of an expert
+        const bool bsoa_allowed = !check_swaps && !(o.expert_cache && !file_experts);
+        int bsoa_layers = 0;
+        auto dev_is_sm70 = [&](int di) -> bool {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            if (di < 0 || di >= (int) devs.size()) return false;
+            cudaDeviceProp dp{};
+            if (cudaGetDeviceProperties(&dp, devs[(size_t) di].id) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            return dp.major == 7 && dp.minor == 0;
+#else
+            (void) di;
+            return false;
+#endif
+        };
         for (Layer& l : L) {
             const int bal_og0 = (bal_heads_on() && l.nm == 2 && !l.mtp && l.ogn > 0 && l.ogn < g.o_groups) ? l.ogn : -1;
             l.ff0 = 0;
@@ -4922,7 +4939,17 @@ struct Model::Impl {
             l.ah0 = l.og0 = 0;
             l.ahn = g.heads;
             l.ogn = g.o_groups;
-            if (l.nm == 1) continue;
+            if (l.nm == 1) {
+                if (bsoa_allowed && l.lay.fmt == gg::kFmtMXFP4 && dev_is_sm70(l.dev)) {
+                    cudaSetDevice(devs[(size_t) l.dev].id);
+                    const int bm = gg::bsoa_eligible_mask(l.lay, g.dim, g.ff, l.blob);
+                    if (bm != 0) {
+                        gg::set_bsoa_mask(l.lay, bm);
+                        ++bsoa_layers;
+                    }
+                }
+                continue;
+            }
             const int na = head_members(l.nm);
             if (g.heads % na != 0 || g.o_groups % na != 0 || g.ff % 128 != 0 || g.ff / 128 < l.nm) {
                 err = "tensor parallel " + std::to_string(l.nm) + ": the heads, output groups or FFN do not split";
@@ -4993,8 +5020,18 @@ struct Model::Impl {
                 x.hlay.cb = l.lay.cb;
                 x.hlay.fmt = l.lay.fmt;
                 x.hblob = off;
+                if (bsoa_allowed && gguf_x && dev_is_sm70(x.dev)) {
+                    cudaSetDevice(devs[(size_t) x.dev].id);
+                    const int bm = gg::bsoa_eligible_mask(x.hlay, g.dim, x.ffn, x.hblob);
+                    if (bm != 0) {
+                        gg::set_bsoa_mask(x.hlay, bm);
+                        if (m == 0) ++bsoa_layers;
+                    }
+                }
             }
         }
+        if (bsoa_layers > 0)
+            std::fprintf(stderr, "ds4: Volta sm_70 BSOA active (%d/%zu layers, DS4_BSOA=1)\n", bsoa_layers, L.size());
         // which devices hold each source's compressed KV / index keys
         for (Src& s : srcs) {
             s.ckv.assign(devs.size(), nullptr);
@@ -6996,8 +7033,8 @@ struct Model::Impl {
     bool fat_gate_up(Chunk& c, const x3::SetArgs& sa, const uint8_t* blob, int row, int n, int a, int D, int FF,
                      cudaStream_t s, std::string& err) {
         const int tg = gg::expert_type(sa.lay, 0);
-        if (!gg::iq::f16_rows(tg, blob + sa.lay.trellis[0], D, FF, c.fat_w, D, s) ||
-            !gg::iq::f16_rows(tg, blob + sa.lay.trellis[1], D, FF, c.fat_w + (size_t) FF * D, D, s)) {
+        if (!gg::iq::f16_rows(tg, blob + sa.lay.trellis[0], D, FF, c.fat_w, D, s, gg::is_bsoa_role(sa.lay, 0)) ||
+            !gg::iq::f16_rows(tg, blob + sa.lay.trellis[1], D, FF, c.fat_w + (size_t) FF * D, D, s, gg::is_bsoa_role(sa.lay, 1))) {
             err = "the busy experts' path: gate / up not decoded";
             return false;
         }
@@ -7016,7 +7053,7 @@ struct Model::Impl {
     // y[lr0 + r] = down(h16[lr0 + r]), r < n
     bool fat_down(Chunk& c, const x3::SetArgs& sa, const uint8_t* blob, int lr0, int n, int D, int FF, cudaStream_t s,
                   std::string& err) {
-        if (!gg::iq::f16_rows(gg::expert_type(sa.lay, 2), blob + sa.lay.trellis[2], FF, D, c.fat_w, FF, s)) {
+        if (!gg::iq::f16_rows(gg::expert_type(sa.lay, 2), blob + sa.lay.trellis[2], FF, D, c.fat_w, FF, s, gg::is_bsoa_role(sa.lay, 2))) {
             err = "the busy experts' path: down not decoded";
             return false;
         }
@@ -7128,6 +7165,10 @@ struct Model::Impl {
                                                  (size_t) g.dim, cudaMemcpyHostToDevice, cs) == cudaSuccess;
                 }
             }
+            const x3::ExpertLayout& glay = l.nm > 1 ? member(l, m).hlay : l.lay;
+            const int gff = l.nm > 1 ? member(l, m).ffn : g.ff;
+            if (ok && gg::bsoa_role_mask(glay) != 0)
+                ok = gg::repack_expert_soa_device(glay, g.dim, gff, dst, cs);
             if (!ok) err = "streaming layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed";
             return ok;
         }
@@ -7399,10 +7440,10 @@ struct Model::Impl {
                     if (t_off >= dl.tail_bak_b0 && t_off >= base_b0 && t_off + ub <= dl.tail_bak_b0 + dl.tail_bak_len) {
                         store_blob = dl.tail_bak + (t_off - base_b0);
                         in_ram = true;
-                        if (l.nm > 1) it.half_blob = true;
+                        it.half_blob = true;
+                        it.from_bsoa = true;
                         // If d.tail_bak is page-locked (DS4_TAIL_PIN=1), DMA directly without staging memcpy (TP=1 & TP=2)!
                         if ((size_t) lx.dev < tail_bak_pinned.size() && tail_bak_pinned[(size_t) lx.dev] > 0) {
-                            it.half_blob = true;
                             it.src[0] = store_blob;
                             it.stage = -1;
                             it.left.store(0, std::memory_order_relaxed);
@@ -7745,6 +7786,11 @@ struct Model::Impl {
             uint8_t* dst = c.ring + r * c.ring_stride;
             const x3::ExpertLayout& lay = l.nm > 1 ? lx.hlay : l.lay;
             if (it.direct) {   // (already in the slot)
+                if (!it.from_bsoa && gg::bsoa_role_mask(lay) != 0 &&
+                    !gg::repack_expert_soa_device(lay, g.dim, l.nm > 1 ? lx.ffn : g.ff, dst, c.cs)) {
+                    err = "BSOA device repack failed on layer " + std::to_string(it.il);
+                    return false;
+                }
                 CK(cudaEventRecord(c.ring_fill[r], c.cs));
                 c.stream_bytes += (double) unit(lx);
                 ++c.n_dma;
@@ -7774,6 +7820,11 @@ struct Model::Impl {
                                              cudaMemcpyHostToDevice, c.cs));
                 } else
                     CK(cudaMemcpyAsync(dst + lay.trellis[2], it.src[2], mx_part_bytes(l, 2), cudaMemcpyHostToDevice, c.cs));
+            }
+            if (!it.from_bsoa && gg::bsoa_role_mask(lay) != 0 &&
+                !gg::repack_expert_soa_device(lay, g.dim, l.nm > 1 ? lx.ffn : g.ff, dst, c.cs)) {
+                err = "BSOA device repack failed on layer " + std::to_string(it.il);
+                return false;
             }
             CK(cudaEventRecord(c.ring_fill[r], c.cs));
             if (it.stage >= 0) CK(cudaEventRecord(c.stage_ev[(size_t) it.stage], c.cs));
@@ -9030,9 +9081,18 @@ struct Model::Impl {
                     for (int m = 0; m < l.nm && ok; ++m) {   // (a group: each member its part)
                         const Layer& x = member(l, m);
                         cudaSetDevice(devs[(size_t) x.dev].id);
-                        if (l.nm > 1) blob_to_half(l, stage, m, stage2);
-                        ok = cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(x)), l.nm > 1 ? stage2 : stage,
-                                        unit(x), cudaMemcpyHostToDevice) == cudaSuccess;
+                        const uint8_t* hsrc = stage;
+                        if (l.nm > 1) {
+                            blob_to_half(l, stage, m, stage2);
+                            if (gg::bsoa_role_mask(x.hlay) != 0)
+                                ok = gg::repack_expert_soa_host(x.hlay, g.dim, x.ffn, stage2, stage2);
+                            hsrc = stage2;
+                        } else if (gg::bsoa_role_mask(l.lay) != 0) {
+                            ok = gg::repack_expert_soa_host(l.lay, g.dim, g.ff, stage, stage2);
+                            hsrc = stage2;
+                        }
+                        ok = ok && cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(x)), hsrc,
+                                              unit(x), cudaMemcpyHostToDevice) == cudaSuccess;
                     }
                     if (!ok) {
                         std::lock_guard<std::mutex> lk(emu);
@@ -9911,7 +9971,7 @@ struct Model::Impl {
         // 5070 / PCIe 5.0 - the staging copy sits in the layer's critical path - and its answers depend on the timing of which lane
         // took which expert, the CPU lane's are the mmap path's byte for byte)
         const bool want_zc = std::getenv("DS4_STORE_ZC") && std::atoi(std::getenv("DS4_STORE_ZC")) != 0 && devs.size() == 1 &&
-                             L[0].nm == 1;
+                             L[0].nm == 1 && gg::bsoa_role_mask(L[0].lay) == 0;
         if (want_zc) {   // the arena's chunks registered for the GPU to read in place (zero-copy over PCIe)
             const int dev0 = devs[0].id;
             {   // (a unified-memory GPU whose budget the weights already fill: the registered store is the same RAM, past the budget the GPU faults)
@@ -14292,17 +14352,27 @@ struct Model::Impl {
         const std::vector<cudaStream_t>& copy_st = B.st;
         bool ok = copy_mode ? read_mx(l, sw.in, sw_a) : read_mx_file(l, sw.in, sw_a);   // (a copy holds its slot till
                                                                                           // this swap's switch)
+        const bool layer_bsoa = gg::bsoa_role_mask(l.nm > 1 ? member(l, 0).hlay : l.lay) != 0;
         for (int m = 0; m < l.nm && ok; ++m) {
             const Layer& x = member(l, m);
             cudaSetDevice(devs[(size_t) x.dev].id);
             cudaStream_t cs = copy_st[(size_t) x.dev];
-            if (l.nm > 1) blob_to_half(l, sw_a, m, sw_h);
+            const uint8_t* hsrc = sw_a;
+            if (l.nm > 1) {
+                blob_to_half(l, sw_a, m, sw_h);
+                if (gg::bsoa_role_mask(x.hlay) != 0)
+                    ok = gg::repack_expert_soa_host(x.hlay, g.dim, x.ffn, sw_h, sw_h);
+                hsrc = sw_h;
+            } else if (gg::bsoa_role_mask(l.lay) != 0) {
+                ok = gg::repack_expert_soa_host(l.lay, g.dim, g.ff, sw_a, sw_h);
+                hsrc = sw_h;
+            }
             if (l.spare_vram >= l.n_main) tail_bak_invalidate(x.dev, l.spare_vram - l.n_main);
-            ok = cudaMemcpyAsync(sat(l, x, l.spare_vram, unit(x)), l.nm > 1 ? sw_h : sw_a, unit(x),
-                                 cudaMemcpyHostToDevice, cs) == cudaSuccess &&
+            ok = ok && cudaMemcpyAsync(sat(l, x, l.spare_vram, unit(x)), hsrc, unit(x),
+                                       cudaMemcpyHostToDevice, cs) == cudaSuccess &&
                  cudaStreamSynchronize(cs) == cudaSuccess;
         }
-        if (sw.ram >= 0) {   // `out` from its VRAM slot (each member its part) into the spare RAM slot
+        if (sw.ram >= 0 && !layer_bsoa) {   // `out` from its VRAM slot (each member its part) into the spare RAM slot
             bool got = ok;
             for (int m = 0; m < l.nm && got; ++m) {
                 const Layer& x = member(l, m);
@@ -14315,7 +14385,10 @@ struct Model::Impl {
             }
             if (got) blob_to_ram(l, sw_b, sw.ram);
             else sw.ram = -1;   // (back to the file's pages then)
-        } else if (ok && store && l.nm == 1 && l.lay.fmt == gg::kFmtMXFP4 && strata::ds4::store_feature_default(env_tri("DS4_STORE_PUT"), defaults_026())) {
+        } else if (sw.ram >= 0 && layer_bsoa) {
+            sw.ram = -1;   // never copy BSOA VRAM bytes into AoS CPU RAM (file_experts reads AoS from file)
+        } else if (ok && store && l.nm == 1 && l.lay.fmt == gg::kFmtMXFP4 && gg::bsoa_role_mask(l.lay) == 0 &&
+                   strata::ds4::store_feature_default(env_tri("DS4_STORE_PUT"), defaults_026())) {
             // `out` goes back to the CPU lane: its blob is in VRAM, so it is copied into a store slot now - the lane would otherwise read it from
             // the SSD and wait for it (1-2 misses a token on the 251 GB R9700 box).  DS4_STORE_PUT=0: off.
             uint8_t* dst = store->put_begin(l.il, sw.out);
@@ -15567,7 +15640,8 @@ struct Model::Impl {
     int lane_class(int li) const { return li >= 0 && li < (int) ln_layer.size() ? ln_layer[(size_t) li] : -1; }
     // a layer the PCIe lane can serve: a trunk layer of one GPU, a GGUF's experts, whose decode picks fit the slots
     static bool lane_layer_ok(const Layer& l) {
-        return !l.mtp && l.nm == 1 && l.lay.fmt == gg::kFmtMXFP4 && l.k_exp > 0 && l.k_exp <= kPicks && l.blob > 0;
+        return !l.mtp && l.nm == 1 && l.lay.fmt == gg::kFmtMXFP4 && gg::bsoa_role_mask(l.lay) == 0 &&
+               l.k_exp > 0 && l.k_exp <= kPicks && l.blob > 0;
     }
     std::string lane_fmt(const Layer& l) const {
         return std::string(gg::type_name(gg::expert_type(l.lay, 0))) + "/" + gg::type_name(gg::expert_type(l.lay, 1)) +
@@ -20051,19 +20125,30 @@ struct Model::Impl {
                     const int e = jobs[i].e;
                     bool ok_j = l.blob <= rf_bytes && read_mx_file(l, e, stage);
                     std::vector<uint8_t> half_buf;
-                    if (ok_j && l.nm > 1) half_buf.resize(l.blob);
+                    const bool bsoa_nm1 = (l.nm == 1 && gg::bsoa_role_mask(l.lay) != 0);
+                    if (ok_j && (l.nm > 1 || bsoa_nm1)) half_buf.resize(l.blob);
                     for (int m = 0; m < l.nm && ok_j; ++m) {
                         const Layer& x = member(l, m);
                         cudaSetDevice(devs[(size_t) x.dev].id);
-                        if (l.nm > 1) blob_to_half(l, stage, m, half_buf.data());
-                        ok_j = cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(x)), l.nm > 1 ? half_buf.data() : stage,
-                                          unit(x), cudaMemcpyHostToDevice) == cudaSuccess;
+                        const uint8_t* hsrc = stage;
+                        if (l.nm > 1) {
+                            blob_to_half(l, stage, m, half_buf.data());
+                            if (gg::bsoa_role_mask(x.hlay) != 0)
+                                ok_j = gg::repack_expert_soa_host(x.hlay, g.dim, x.ffn, half_buf.data(), half_buf.data());
+                            hsrc = half_buf.data();
+                        } else if (bsoa_nm1) {
+                            ok_j = gg::repack_expert_soa_host(l.lay, g.dim, g.ff, stage, half_buf.data());
+                            hsrc = half_buf.data();
+                        }
+                        ok_j = ok_j && cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(x)), hsrc,
+                                                  unit(x), cudaMemcpyHostToDevice) == cudaSuccess;
                     }
                     bad[i] = !ok_j;
                     if (check && !bad[i]) {
                         back.resize(l.blob);
+                        const uint8_t* exp_ref = bsoa_nm1 ? half_buf.data() : stage;
                         if (cudaMemcpy(back.data(), sat(l, l, l.slot[(size_t) e], l.blob), l.blob, cudaMemcpyDeviceToHost) !=
-                                cudaSuccess || std::memcmp(back.data(), stage, l.blob) != 0)
+                                cudaSuccess || std::memcmp(back.data(), exp_ref, l.blob) != 0)
                             differ.fetch_add(1);
                     }
                     if (!bad[i])   // (one copy of it: in VRAM again)
