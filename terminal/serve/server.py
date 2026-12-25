@@ -374,7 +374,7 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             Hy4OutputParser, InklingOutputParser, JsonOutputParser, OutputParser,
                             parser_for_template, anthropic_to_messages, anthropic_tools,
                             forced_call, images_of, literal_tags, mark_json_literals, mark_think_literals, openai_to_messages, require_messages,
-                            tool_choice_of, unmark_think_literals, thinking_enabled, WRITTEN_CALLS,
+                            tool_choice_of, unmark_think_literals, thinking_enabled, effort_kwargs, WRITTEN_CALLS,
                             continuation_of, CONTINUE_KEY)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
@@ -5654,20 +5654,47 @@ def _parse_multipart_file(content_type: str, body: bytes) -> tuple[bytes, str, s
     return result
 
 
+def _files_env_int(name: str, default: int, *, minimum: int = 1) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, int(raw))
+    except ValueError:
+        return default
+
+
+def _files_pid_dead(pid: int) -> bool:
+    if pid <= 0 or pid == os.getpid() or os.name == "nt":
+        return False
+    try:
+        os.kill(pid, 0)
+        return False
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+
+
 class _FileStore:
     """Thread-safe, content-addressed, LRU-bounded directory store for /v1/files."""
 
     def __init__(self, root: Path | str | None = None, *,
-                 max_bytes: int = FILES_STORE_MAX_BYTES,
-                 max_files: int = FILES_STORE_MAX_COUNT,
+                 max_bytes: int | None = None,
+                 max_files: int | None = None,
+                 max_upload_bytes: int | None = None,
                  on_evict=None):
         env_dir = os.environ.get("STRATA_FILES_DIR", "").strip()
         base = Path(root) if root is not None else (
             Path(env_dir) if env_dir else Path(tempfile.gettempdir()) / "strata-files"
         )
         self.root = base
-        self.max_bytes = max(1, int(max_bytes))
-        self.max_files = max(1, int(max_files))
+        default_store_bytes = _files_env_int("STRATA_FILES_MAX_MIB", FILES_STORE_MAX_BYTES >> 20) << 20
+        default_store_files = _files_env_int("STRATA_FILES_MAX_COUNT", FILES_STORE_MAX_COUNT)
+        default_upload_bytes = _files_env_int("STRATA_FILES_MAX_UPLOAD_MIB", FILES_MAX_UPLOAD_BYTES >> 20) << 20
+        self.max_bytes = max(1, int(default_store_bytes if max_bytes is None else max_bytes))
+        self.max_files = max(1, int(default_store_files if max_files is None else max_files))
+        self.max_upload_bytes = max(1, int(default_upload_bytes if max_upload_bytes is None else max_upload_bytes))
         self._on_evict = on_evict
         self._lock = threading.Lock()
         self._meta: OrderedDict[str, dict] = OrderedDict()
@@ -5683,20 +5710,60 @@ class _FileStore:
         if not self._loaded:
             self._loaded = True
             items: list[tuple[float, str, dict]] = []
+            valid_ids: set[str] = set()
+            entries: list[Path] = []
+            now = time.time()
             try:
-                for p in self.root.iterdir():
-                    if p.suffix == ".json" and _FILE_ID_RE.fullmatch(p.stem):
-                        data_p = self.root / f"{p.stem}.bin"
-                        if not data_p.is_file():
-                            continue
-                        try:
-                            meta = json.loads(p.read_text(encoding="utf-8"))
-                            if isinstance(meta, dict) and meta.get("id") == p.stem:
-                                items.append((p.stat().st_mtime, p.stem, meta))
-                        except (OSError, ValueError):
-                            pass
+                entries = list(self.root.iterdir())
             except OSError:
-                pass
+                entries = []
+            for p in entries:
+                if p.suffix == ".json" and _FILE_ID_RE.fullmatch(p.stem):
+                    data_p = self.root / f"{p.stem}.bin"
+                    if not data_p.is_file():
+                        try:
+                            p.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        continue
+                    try:
+                        meta = json.loads(p.read_text(encoding="utf-8"))
+                        data_st = data_p.stat()
+                        if isinstance(meta, dict) and meta.get("id") == p.stem:
+                            meta["size_bytes"] = int(data_st.st_size)
+                            items.append((p.stat().st_mtime, p.stem, meta))
+                            valid_ids.add(p.stem)
+                        else:
+                            p.unlink(missing_ok=True)
+                            data_p.unlink(missing_ok=True)
+                    except (OSError, ValueError):
+                        try:
+                            p.unlink(missing_ok=True)
+                            data_p.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            # Sweep orphaned .bin blobs and stale crash .tmp files so 100% of disk bytes stay accounted for
+            for p in entries:
+                if p.suffix == ".bin" and _FILE_ID_RE.fullmatch(p.stem) and p.stem not in valid_ids:
+                    try:
+                        p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                elif p.suffix == ".tmp":
+                    parts = p.name.split(".")
+                    stale = False
+                    if len(parts) >= 4 and parts[-3].isdigit() and _files_pid_dead(int(parts[-3])):
+                        stale = True
+                    else:
+                        try:
+                            stale = (now - p.stat().st_mtime) > 300.0
+                        except OSError:
+                            stale = False
+                    if stale:
+                        try:
+                            p.unlink(missing_ok=True)
+                        except OSError:
+                            pass
             items.sort(key=lambda t: t[0])
             for _, fid, meta in items:
                 self._meta[fid] = meta
@@ -5705,7 +5772,7 @@ class _FileStore:
 
     def _evict_locked(self) -> list[str]:
         evicted: list[str] = []
-        while len(self._meta) > self.max_files or (self._total_bytes > self.max_bytes and len(self._meta) > 1):
+        while self._meta and (len(self._meta) > self.max_files or self._total_bytes > self.max_bytes):
             fid, meta = self._meta.popitem(last=False)
             self._total_bytes = max(0, self._total_bytes - int(meta.get("size_bytes", 0)))
             for ext in (".bin", ".json"):
@@ -5730,8 +5797,10 @@ class _FileStore:
                 pass
 
     def put(self, data: bytes, filename: str, mime_type: str) -> dict:
-        if len(data) > FILES_MAX_UPLOAD_BYTES:
-            raise BadBody(413, f"file upload exceeds {FILES_MAX_UPLOAD_BYTES >> 20} MiB")
+        if len(data) > self.max_upload_bytes:
+            raise BadBody(413, f"file upload exceeds {max(1, self.max_upload_bytes >> 20)} MiB")
+        if len(data) > self.max_bytes:
+            raise BadBody(413, f"file upload exceeds store capacity ({self.max_bytes} bytes)")
         fid = f"file_{hashlib.sha256(data).hexdigest()[:32]}"
         safe_name = os.path.basename((filename or "upload.bin").strip()) or "upload.bin"
         safe_mime = (mime_type or "application/octet-stream").strip() or "application/octet-stream"
@@ -7589,7 +7658,9 @@ class Service:
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
-        self.embeddings.path = None
+        old_emb, self.embeddings.path = getattr(self.embeddings, "path", None), None
+        if old_emb is not None:
+            Path(old_emb).unlink(missing_ok=True)
         self.embeddings.keys = None
         images = images_of(messages)
         had_images = bool(images)
@@ -9509,6 +9580,26 @@ class _ChunkedWriter:
         self._raw.flush()
 
 
+def _anthropic_client_asked_thinking(raw_req: dict) -> bool:
+    """#6460: True only when the client request itself asked for thinking, effort, or a reasoning budget
+    (inspected before Service.with_shared injects any server-default reasoning_effort)."""
+    if not isinstance(raw_req, dict):
+        return False
+    oc = raw_req.get("output_config")
+    effort = oc.get("effort") if isinstance(oc, dict) else None
+    return (raw_req.get("thinking") is not None
+            or bool(effort)
+            or raw_req.get("reasoning_budget_tokens") is not None)
+
+
+def _anthropic_disable_thinking_kwargs(kw: dict) -> dict:
+    """Disable thinking cleanly across all model families (including DeepSeek-V4.1) while keeping unrelated kwargs."""
+    cleaned = {k: v for k, v in kw.items()
+               if k not in ("reasoning_effort", "thinking_mode", "thinking", "enable_thinking")}
+    cleaned.update(effort_kwargs(False))
+    return cleaned
+
+
 def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
         timeout = PEER_STALL_S
@@ -11257,14 +11348,23 @@ def make_handler(svc: Service):
         def _count_tokens(self, req):
             """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would
             read for the same request, rendered and tokenized - the model does not run."""
+            # #6460: check whether the client asked for thinking BEFORE with_shared fills server-default effort
+            asked_thinking = _anthropic_client_asked_thinking(req)
             req = svc.with_shared(req, "anthropic")
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             stop_strings(req)                                 # the same 400 as the request itself would get
             check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
-            self._json(200, {"input_tokens": len(svc.encode_prompt(messages, tools, kw, store=False))})
+            ids = svc.encode_prompt(messages, tools, kw, store=False)
+            ctx_limit = int(getattr(svc.engine, "max_context", 0) or 0)
+            near_limit = bool(ctx_limit >= 32768 and len(ids) >= int(ctx_limit * 0.85))
+            if thinking_enabled(kw) and not asked_thinking and near_limit and kw.get("enable_thinking") is not False:
+                ids = svc.encode_prompt(messages, tools, _anthropic_disable_thinking_kwargs(kw), store=False)
+            self._json(200, {"input_tokens": len(ids)})
 
         def _anthropic(self, req):
             svc.load()
+            # #6460: check whether the client asked for thinking BEFORE with_shared fills server-default effort
+            asked_thinking = _anthropic_client_asked_thinking(req)
             req = svc.with_shared(req, "anthropic")
             req = {k: v for k, v in req.items() if k != "prompt_cache_key"}      # accepted and ignored on this route
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
@@ -11284,18 +11384,15 @@ def make_handler(svc: Service):
                 ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
             except ContextOverflow as e:
                 raise ValueError(e.anthropic_text()) from None       # #4838: Anthropic's own wording first, Strata's sentence after it
-            # #6460: Claude Code's auto-compaction summary omits `thinking` and runs near the context limit. Under the
-            # default `"anthropic_thinking": "model"`, unasked thinking can burn the little remaining output room and
-            # produce an empty summary ("summarization produced empty response"). Disable unasked thinking when the
-            # request did not ask for thinking/effort/budget and the prompt is near the context ceiling.
-            req_effort = (req.get("output_config") or {}).get("effort") if isinstance(req.get("output_config"), dict) else None
-            asked_thinking = (req.get("thinking") is not None or bool(req_effort)
-                              or req.get("reasoning_budget_tokens") is not None)
+            # #6460: Claude Code's auto-compaction summary omits `thinking` and runs near the context limit. Even when
+            # the server config supplies a default `reasoning_effort`, unasked thinking can burn the little remaining
+            # output room and produce an empty summary ("summarization produced empty response"). Disable unasked
+            # thinking when the client request did not ask for thinking/effort/budget and the prompt is near context.
             ctx_limit = int(getattr(svc.engine, "max_context", 0) or 0)
             req_max = token_limit(req.get("max_tokens"), "max_tokens") or 0
             near_limit = bool(ctx_limit >= 32768 and len(ids) >= int(ctx_limit * 0.85))
             if thinking and not asked_thinking and near_limit and kw.get("enable_thinking") is not False:
-                kw_no_think = {**kw, "enable_thinking": False}
+                kw_no_think = _anthropic_disable_thinking_kwargs(kw)
                 try:
                     ids, thinking, max_new = svc.prepare(messages, tools, kw_no_think, req_max, force=force, req=req, cancel=cancel)
                 except ContextOverflow as e:

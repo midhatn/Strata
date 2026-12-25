@@ -10,6 +10,7 @@ import concurrent.futures
 import hashlib
 import io
 import os
+import re
 import struct
 import tempfile
 import threading
@@ -49,6 +50,37 @@ def _str_bytes(s: str) -> bytes:
         return s.encode("ascii")
     except UnicodeEncodeError:
         return s.encode("utf-8", "ignore")
+
+
+_STALE_TMP_RE = re.compile(r"^strata-ds-(?:pics|cache|rgb)-p(\d+)-.*\.(?:dsi|rgb)$")
+
+
+def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, int(raw))
+    except ValueError:
+        return default
+
+
+def _env_mib(name: str, default_mib: int) -> int:
+    return _env_int(name, default_mib, minimum=0) << 20
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0 or pid == os.getpid() or os.name == "nt":
+        return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
 
 
 def _cleanup_paths(paths: set[str]) -> None:
@@ -132,35 +164,65 @@ class DsPictures:
 
     def __init__(self, image_token: int = fam.IMAGE_TOKEN_ID, max_tokens: int = MAX_TOKENS, min_pixels: int = MIN_PIXELS,
                  tmp_dir=None, patch: int = PATCH, merge: int = MERGE,
-                 cache_max_entries: int = 128, cache_max_bytes: int = 512 << 20,
-                 dsi_cache_max_entries: int = 8, dsi_cache_max_bytes: int = 512 << 20,
+                 cache_max_entries: int | None = None, cache_max_bytes: int | None = None,
+                 dsi_cache_max_entries: int | None = None, dsi_cache_max_bytes: int | None = None,
                  decode_workers: int = 8,
                  dsi2: bool | None = None,
-                 rgb_cache_max_entries: int = 256, rgb_cache_max_bytes: int = 512 << 20):
+                 rgb_cache_max_entries: int | None = None, rgb_cache_max_bytes: int | None = None):
         self.image_token = int(image_token)
         self.max_tokens = int(max_tokens)
         self.min_pixels = int(min_pixels)
         self.patch, self.merge = int(patch), int(merge)
         self.dir = Path(tmp_dir) if tmp_dir else Path(tempfile.gettempdir())
+        prep_entries = _env_int("STRATA_PREP_CACHE_ENTRIES", 128) if cache_max_entries is None else max(0, int(cache_max_entries))
+        prep_bytes = _env_mib("STRATA_PREP_CACHE_MIB", 512) if cache_max_bytes is None else max(0, int(cache_max_bytes))
+        dsi_entries = _env_int("STRATA_DSI_CACHE_ENTRIES", 8) if dsi_cache_max_entries is None else max(0, int(dsi_cache_max_entries))
+        dsi_bytes = _env_mib("STRATA_DSI_CACHE_MIB", 512) if dsi_cache_max_bytes is None else max(0, int(dsi_cache_max_bytes))
+        rgb_entries = _env_int("STRATA_RGB_CACHE_ENTRIES", 256) if rgb_cache_max_entries is None else max(0, int(rgb_cache_max_entries))
+        rgb_bytes = _env_mib("STRATA_RGB_CACHE_MIB", 512) if rgb_cache_max_bytes is None else max(0, int(rgb_cache_max_bytes))
         self._cache_lock = threading.Lock()
         self._prep_cache: OrderedDict[tuple[bytes, int], tuple[int, int, bytes]] = OrderedDict()
         self._prep_bytes = 0
-        self._prep_max_entries = max(0, int(cache_max_entries))
-        self._prep_max_bytes = max(0, int(cache_max_bytes))
+        self._prep_max_entries = prep_entries
+        self._prep_max_bytes = prep_bytes
         self._src_cache: OrderedDict[tuple[bytes, int], tuple[bytes, int]] = OrderedDict()
-        self._src_max_entries = max(0, int(cache_max_entries) * 2)
+        self._src_max_entries = prep_entries * 2
         self._dsi_cache: OrderedDict[tuple, tuple[str, int]] = OrderedDict()
         self._dsi_bytes = 0
-        self._dsi_max_entries = max(0, int(dsi_cache_max_entries))
-        self._dsi_max_bytes = max(0, int(dsi_cache_max_bytes))
+        self._dsi_max_entries = dsi_entries
+        self._dsi_max_bytes = dsi_bytes
         self._dsi_paths: set[str] = set()
         self._dsi2_override = dsi2
         self._rgb_cache: OrderedDict[tuple[bytes, int], tuple[str, int, int]] = OrderedDict()
         self._rgb_bytes = 0
-        self._rgb_max_entries = max(0, int(rgb_cache_max_entries))
-        self._rgb_max_bytes = max(0, int(rgb_cache_max_bytes))
+        self._rgb_max_entries = rgb_entries
+        self._rgb_max_bytes = rgb_bytes
+        self._rgb_inflight: dict[tuple[bytes, int], int] = {}
         self._decode_workers = max(1, int(decode_workers))
         self._finalizer = weakref.finalize(self, _cleanup_paths, self._dsi_paths)
+        if self.dir.is_dir():
+            self.sweep_stale_files()
+
+    def sweep_stale_files(self) -> int:
+        """Remove PID-tagged `.dsi`/`.rgb` temp files left behind in `self.dir` by dead crashed server processes."""
+        removed = 0
+        try:
+            with os.scandir(self.dir) as it:
+                for entry in it:
+                    m = _STALE_TMP_RE.match(entry.name)
+                    if not m:
+                        continue
+                    pid = int(m.group(1))
+                    if _pid_alive(pid):
+                        continue
+                    try:
+                        os.unlink(entry.path)
+                        removed += 1
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return removed
 
     def clear_caches(self) -> None:
         """Drop in-memory prepared frames and unlink cached `.dsi` files."""
@@ -426,7 +488,7 @@ class DsPictures:
             if hit is None:
                 return None
             cached_path, _nbytes = hit
-            req_path = str(self.dir / f"strata-ds-pics-{uuid.uuid4().hex}.dsi")
+            req_path = str(self.dir / f"strata-ds-pics-p{os.getpid()}-{uuid.uuid4().hex}.dsi")
             try:
                 os.link(cached_path, req_path)
             except OSError:
@@ -442,7 +504,7 @@ class DsPictures:
     def _store_cached_dsi(self, dsi_key: tuple, req_path: str, nbytes: int) -> None:
         if self._dsi_max_entries <= 0 or self._dsi_max_bytes <= 0 or nbytes > self._dsi_max_bytes:
             return
-        cache_path = str(self.dir / f"strata-ds-cache-{uuid.uuid4().hex}.dsi")
+        cache_path = str(self.dir / f"strata-ds-cache-p{os.getpid()}-{uuid.uuid4().hex}.dsi")
         try:
             os.link(req_path, cache_path)
         except OSError:
@@ -491,7 +553,7 @@ class DsPictures:
 
         hash64 = _hash64_rgb(w, h, rgb)
         self.dir.mkdir(parents=True, exist_ok=True)
-        rgb_path = str(self.dir / f"strata-ds-rgb-{key[0].hex()}-{w}x{h}.rgb")
+        rgb_path = str(self.dir / f"strata-ds-rgb-p{os.getpid()}-{key[0].hex()}-{w}x{h}.rgb")
         if not os.path.isfile(rgb_path):
             tmp_path = f"{rgb_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
             try:
@@ -514,22 +576,28 @@ class DsPictures:
             self._rgb_cache[key] = (rgb_path, hash64, nbytes)
             self._rgb_bytes += nbytes
             self._dsi_paths.add(rgb_path)
-            if self._rgb_max_entries > 0 and self._rgb_max_bytes > 0:
-                for ek in list(self._rgb_cache.keys()):
-                    if len(self._rgb_cache) <= self._rgb_max_entries and self._rgb_bytes <= self._rgb_max_bytes:
-                        break
-                    if ek in keep_keys:
-                        continue
-                    ep, _, eb = self._rgb_cache.pop(ek)
-                    self._rgb_bytes = max(0, self._rgb_bytes - eb)
-                    self._dsi_paths.discard(ep)
-                    evicted.append(ep)
+            evicted = self._trim_rgb_locked(keep_keys)
         for ep in evicted:
             try:
                 os.unlink(ep)
             except OSError:
                 pass
         return rgb_path, hash64
+
+    def _trim_rgb_locked(self, keep_keys: set[tuple[bytes, int]]) -> list[str]:
+        evicted: list[str] = []
+        if self._rgb_max_entries <= 0 or self._rgb_max_bytes <= 0:
+            return evicted
+        for ek in list(self._rgb_cache.keys()):
+            if len(self._rgb_cache) <= self._rgb_max_entries and self._rgb_bytes <= self._rgb_max_bytes:
+                break
+            if ek in keep_keys or self._rgb_inflight.get(ek, 0) > 0:
+                continue
+            ep, _, eb = self._rgb_cache.pop(ek)
+            self._rgb_bytes = max(0, self._rgb_bytes - eb)
+            self._dsi_paths.discard(ep)
+            evicted.append(ep)
+        return evicted
 
     def _write_dsi(self, ids: list[int], prepared: list[tuple[int, int, bytes]],
                    keys: list[tuple[bytes, int]] | None = None) -> tuple[list[int], str]:
@@ -550,13 +618,32 @@ class DsPictures:
         manifest_entries = []
         if use_dsi2:
             keep_keys = set(keys)
-            for (start, w, h, rgb), k in zip(entries, keys):
-                rgb_path, hash64 = self._ensure_rgb_file(k, w, h, rgb, keep_keys)
-                pb = rgb_path.encode("utf-8")
-                if not pb or len(pb) > 4096 or 0 in pb:
-                    use_dsi2 = False
-                    break
-                manifest_entries.append((start, w, h, hash64, pb))
+            with self._cache_lock:
+                for k in keep_keys:
+                    self._rgb_inflight[k] = self._rgb_inflight.get(k, 0) + 1
+            evicted_after: list[str] = []
+            try:
+                for (start, w, h, rgb), k in zip(entries, keys):
+                    rgb_path, hash64 = self._ensure_rgb_file(k, w, h, rgb, keep_keys)
+                    pb = rgb_path.encode("utf-8")
+                    if not pb or len(pb) > 4096 or 0 in pb:
+                        use_dsi2 = False
+                        break
+                    manifest_entries.append((start, w, h, hash64, pb))
+            finally:
+                with self._cache_lock:
+                    for k in keep_keys:
+                        rem = self._rgb_inflight.get(k, 0) - 1
+                        if rem > 0:
+                            self._rgb_inflight[k] = rem
+                        else:
+                            self._rgb_inflight.pop(k, None)
+                    evicted_after = self._trim_rgb_locked(keep_keys if use_dsi2 else set())
+                for ep in evicted_after:
+                    try:
+                        os.unlink(ep)
+                    except OSError:
+                        pass
 
         if use_dsi2:
             dsi_key = ("DSI2", self.image_token, tuple(manifest_entries))
@@ -564,7 +651,7 @@ class DsPictures:
             linked = self._link_cached_dsi(dsi_key)
             if linked is not None:
                 return out, linked
-            fd, path = tempfile.mkstemp(prefix="strata-ds-pics-", suffix=".dsi", dir=str(self.dir))
+            fd, path = tempfile.mkstemp(prefix=f"strata-ds-pics-p{os.getpid()}-", suffix=".dsi", dir=str(self.dir))
             nbytes = 8
             try:
                 with os.fdopen(fd, "wb", buffering=65536) as f:
@@ -591,7 +678,7 @@ class DsPictures:
                 return out, linked
 
         self.dir.mkdir(parents=True, exist_ok=True)
-        fd, path = tempfile.mkstemp(prefix="strata-ds-pics-", suffix=".dsi", dir=str(self.dir))
+        fd, path = tempfile.mkstemp(prefix=f"strata-ds-pics-p{os.getpid()}-", suffix=".dsi", dir=str(self.dir))
         nbytes = 8
         try:
             with os.fdopen(fd, "wb", buffering=1024 * 1024) as f:

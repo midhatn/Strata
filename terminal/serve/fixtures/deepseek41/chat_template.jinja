@@ -271,7 +271,7 @@
             {%- if task not in task_tokens -%}{{- raise_exception("Invalid task: '" ~ task ~ "'") -}}{%- endif -%}
             {%- if task == "action" -%}{{- "<｜Assistant｜>" ~ ("<think>" if thinking else "</think>") -}}{%- endif -%}
             {{- task_tokens[task] -}}
-        {%- elif (m.role == "user" or (m.role == "system" and idx > 0)) and (add_generation_prompt or not loop.last) -%}
+        {%- elif (m.role == "user" or (m.role == "system" and (idx > 0 or loop.last or msgs[idx + 1].role == "assistant"))) and (add_generation_prompt or not loop.last) -%}
             {{- "<｜Assistant｜>" ~ ("<think>" if thinking and (not effective_drop or idx >= state.last_user) else "</think>") -}}
         {%- endif -%}
     {%- endif -%}

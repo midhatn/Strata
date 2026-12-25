@@ -761,7 +761,7 @@ def render_v41_prompt(messages, tools=None, add_generation_prompt: bool = False,
                 if task == "action":
                     out.append("<｜Assistant｜>" + ("<think>" if thinking else "</think>"))
                 out.append(_V41_TASK_TOKENS[task])
-            elif (role == "user" or (role == "system" and idx > 0)) and (add_generation_prompt or not is_last):
+            elif (role == "user" or (role == "system" and (idx > 0 or is_last or msgs[idx + 1].get("role") == "assistant"))) and (add_generation_prompt or not is_last):
                 out.append("<｜Assistant｜>" + ("<think>" if thinking and (not effective_drop or idx >= last_user) else "</think>"))
 
     return "".join(out)

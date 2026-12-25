@@ -7,7 +7,9 @@ and `--parallel N` (1..128 conversations at once: READY ... multi=N, GEN rid=<id
 """
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 from pathlib import Path
 
 from strata_control import dsv41_family as fam
@@ -71,6 +73,9 @@ def model_path(cfg: dict) -> Path | None:
     return None
 
 
+_KV_HOST_HELP_CACHE: dict[tuple[str, int, int], bool] = {}
+
+
 def _strip_flag_pair(args: list[str], *flags: str) -> list[str]:
     out: list[str] = []
     i = 0
@@ -83,6 +88,65 @@ def _strip_flag_pair(args: list[str], *flags: str) -> list[str]:
     return out
 
 
+def _extract_flag_value(args: list[str], flag: str) -> str | None:
+    val: str | None = None
+    i = 0
+    while i < len(args):
+        if args[i] == flag and i + 1 < len(args) and not str(args[i + 1]).startswith("--"):
+            val = str(args[i + 1])
+            i += 2
+            continue
+        i += 1
+    return val
+
+
+def _parse_nonneg_float(val) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(str(val).strip())
+    except (TypeError, ValueError):
+        return None
+    if num != num or num == float("inf") or num == float("-inf"):
+        return None
+    return num if num >= 0.0 else None
+
+
+def kv_host_gb_supported(exe: str | None) -> bool | None:
+    """Probe whether `exe` supports `--kv-host-gb` (Wave S15B pinned Host-RAM KV L2 pool).
+
+    Uses fast zero-subprocess binary text probing (`engine_has_text`, matching `inkling_kind.py`), with a cached
+    `--help` fallback only for tiny executable shebang wrapper scripts. Returns None when `exe` cannot be probed.
+    """
+    if not exe:
+        return None
+    from serve.server_parts.engines import engine_has_text
+
+    exe_s = str(exe)
+    has_text = engine_has_text(exe_s, b"--kv-host-gb")
+    if has_text is True or has_text is None:
+        return has_text
+    try:
+        st = os.stat(exe_s)
+    except OSError:
+        return None
+    if st.st_size <= 4096 and os.access(exe_s, os.X_OK):
+        key = (exe_s, st.st_size, st.st_mtime_ns)
+        if key not in _KV_HOST_HELP_CACHE:
+            supported = False
+            try:
+                with open(exe_s, "rb") as fh:
+                    head = fh.read(2)
+                if head == b"#!":
+                    proc = subprocess.run([exe_s, "--help"], capture_output=True, timeout=2.0, check=False)
+                    supported = b"--kv-host-gb" in (proc.stdout or b"") + (proc.stderr or b"")
+            except (OSError, subprocess.SubprocessError):
+                supported = False
+            _KV_HOST_HELP_CACHE[key] = supported
+        return _KV_HOST_HELP_CACHE[key]
+    return False
+
+
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     """Build the clean CLI argument list for `strata-dsv41` from a run config + user overrides."""
     from strata_control import user_args
@@ -91,9 +155,48 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     mine = user_args.capture(cfg)
     if mine:
         args = user_args.merge(args, mine)
-    # #11095/#11110: strata-dsv41 does not accept --prompt-cache-spread; strip it even from saved presets
+    # #11095/#11110: strata-dsv41 does not accept --prompt-cache-spread or --conversation-cache-mib; capture MiB
+    # before stripping so Wave S15B binaries with --kv-host-gb can activate the pinned Host-RAM 4-bit KV pool.
+    conv_cache_mib = _parse_nonneg_float(_extract_flag_value(args, "--conversation-cache-mib"))
     args = [a for a in args if a != "--prompt-cache-spread"]
     args = _strip_flag_pair(args, "--conversation-cache-mib")
+
+    # Binary-probed --kv-host-gb pass-through (Wave S15B pinned Host-RAM 4-bit KV pool).
+    raw_kv = cfg.get("kv_host_gb")
+    explicit_off = (raw_kv is False) or (raw_kv is not None and _parse_nonneg_float(raw_kv) == 0.0)
+    explicit_cfg_gb: float | None = None
+    requested_kv_gb: float | None = None
+    if explicit_off:
+        args = _strip_flag_pair(args, "--kv-host-gb")
+    else:
+        cfg_kv = _parse_nonneg_float(raw_kv)
+        if cfg_kv is not None and cfg_kv > 0.0:
+            explicit_cfg_gb = cfg_kv
+            requested_kv_gb = cfg_kv
+        elif "--kv-host-gb" not in args:
+            conv_gb = _parse_nonneg_float(cfg.get("conversation_cache_gb"))
+            if conv_gb is not None and conv_gb > 0.0:
+                requested_kv_gb = conv_gb
+            elif conv_cache_mib is not None and conv_cache_mib > 0.0:
+                requested_kv_gb = round(conv_cache_mib / 1024.0, 3)
+            else:
+                cfg_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+                env_raw = (cfg_env.get("DS4_KV_HOST_GB") or cfg_env.get("STRATA_DS4_KV_HOST_GB")
+                           or os.environ.get("DS4_KV_HOST_GB") or os.environ.get("STRATA_DS4_KV_HOST_GB"))
+                env_gb = _parse_nonneg_float(env_raw)
+                if env_gb is not None and env_gb > 0.0:
+                    requested_kv_gb = env_gb
+
+    kv_supported = kv_host_gb_supported(exe)
+    if kv_supported is False:
+        args = _strip_flag_pair(args, "--kv-host-gb")
+    elif kv_supported is True:
+        if not explicit_off and "--kv-host-gb" not in args and requested_kv_gb is not None and requested_kv_gb > 0.0:
+            args += ["--kv-host-gb", f"{requested_kv_gb:g}"]
+            if announce:
+                print(f"[strata] host KV L2 pool: {requested_kv_gb:g} GiB (--kv-host-gb)", flush=True)
+    elif not explicit_off and "--kv-host-gb" not in args and explicit_cfg_gb is not None and explicit_cfg_gb > 0.0:
+        args += ["--kv-host-gb", f"{explicit_cfg_gb:g}"]
 
     mpath = model_path(cfg)
 
