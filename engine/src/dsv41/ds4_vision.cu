@@ -1332,4 +1332,254 @@ bool VisionTower::encode(const uint8_t* rgb, int width, int height, std::vector<
     return true;
 }
 
+bool VisionTower::encode_batch(const std::vector<BatchImage>& imgs, std::vector<BatchOut>& outs, std::string& err) {
+    outs.clear();
+    if (imgs.empty()) return true;
+    outs.resize(imgs.size());
+    if (imgs.size() == 1 || cpu_mode_) {
+        for (size_t i = 0; i < imgs.size(); ++i) {
+            if (!encode(imgs[i].rgb, imgs[i].width, imgs[i].height, outs[i].rows, outs[i].n_h, outs[i].n_w, err))
+                return false;
+        }
+        return true;
+    }
+    if (dev_ < 0) {
+        err = "vision: not loaded";
+        return false;
+    }
+    for (int tries = 0; !ready_; ++tries) {
+        if (acquire(err)) break;
+        if (lend_ && !lent_) {
+            std::string e2;
+            uint8_t* base = nullptr;
+            const size_t cap = need_bytes_ + 4096;
+            if (lend_(cap, base, e2)) {
+                arena_ = base;
+                arena_cap_ = cap;
+                arena_used_ = 0;
+                lent_ = true;
+                std::string e3;
+                if (acquire(e3)) break;
+                err = e3;
+                if (lent_) {
+                    arena_ = nullptr;
+                    lent_ = false;
+                    if (give_back_) give_back_();
+                }
+            } else {
+                err += " (lending the experts' slots: " + e2 + ")";
+            }
+        }
+        if (tries >= 3) {
+            err = "vision: no graphics memory free for the picture tower (it takes " + std::to_string(need_bytes_ >> 20) +
+                  " MiB for a picture turn: " + err + "); --vision-resident keeps it on the card";
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    // FlashAttention (s_ == nullptr) is required for zero-extra-VRAM multi-image attention isolation; fallback cleanly.
+#if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
+    const bool can_pack = false;
+#else
+    const bool can_pack = (s_ == nullptr && !use_fp32_);
+#endif
+    if (!can_pack) {
+        for (size_t i = 0; i < imgs.size(); ++i) {
+            if (!encode(imgs[i].rgb, imgs[i].width, imgs[i].height, outs[i].rows, outs[i].n_h, outs[i].n_w, err))
+                return false;
+        }
+        return true;
+    }
+
+    const VisionGeo& g = g_;
+    const int D = g.dim, I = g.inter, P = g.patch, M = g.merge, hd = D / g.heads, H3 = 3 * D;
+    struct ImgMeta {
+        size_t idx;
+        int gh, gw, N, n_h, n_w, L;
+        int n_off, l_off;
+    };
+    std::vector<ImgMeta> metas(imgs.size());
+    for (size_t i = 0; i < imgs.size(); ++i) {
+        const int w = imgs[i].width, h_px = imgs[i].height;
+        if (imgs[i].rgb == nullptr || w <= 0 || h_px <= 0 || w % P != 0 || h_px % P != 0) {
+            err = "vision: an image of " + std::to_string(w) + " x " + std::to_string(h_px) +
+                  " pixels (both sides must be multiples of " + std::to_string(P) + ")";
+            return false;
+        }
+        const int gh = h_px / P, gw = w / P, N = gh * gw;
+        const int nh = cdiv(gh, M), nw = cdiv(gw, M), L = nh * nw;
+        if (N > max_n_ || nh * (nw + 1) + 2 > g.max_tokens) {
+            err = "vision: an image of " + std::to_string(w) + " x " + std::to_string(h_px) + " pixels is more than " +
+                  std::to_string(g.max_tokens) + " image tokens";
+            return false;
+        }
+        metas[i] = {i, gh, gw, N, nh, nw, L, 0, 0};
+    }
+
+    cudaSetDevice(dev_);
+    cublasHandle_t h = (cublasHandle_t) blas_;
+    cudaStream_t s = (cudaStream_t) st_, cs = (cudaStream_t) cs_;
+
+    std::vector<Piece> pcs;
+    for (int l = 0; l < g.layers; ++l) pcs.push_back({host_ + (size_t) l * block_n_, block_n_});
+    const int in1 = D * M * M;
+    const int r1 = (int) std::min<size_t>(g.out, slot_n_ / in1);
+    const int r2 = (int) std::min<size_t>(g.out, slot_n_ / g.out);
+    for (int o0 = 0; o0 < g.out; o0 += r1)
+        pcs.push_back({host_ + al1_off_ + (size_t) o0 * in1, (size_t) std::min(r1, g.out - o0) * in1});
+    for (int o0 = 0; o0 < g.out; o0 += r2)
+        pcs.push_back({host_ + al2_off_ + (size_t) o0 * g.out, (size_t) std::min(r2, g.out - o0) * g.out});
+
+    const int fp16 = use_fp16_ ? 1 : 0;
+    const float scale = 1.0f / std::sqrt((float) hd);
+    const int pdim = 3 * P * P;
+
+    size_t cursor = 0;
+    while (cursor < metas.size()) {
+        int tot_N = 0, tot_L = 0;
+        size_t b_end = cursor;
+        while (b_end < metas.size()) {
+            const ImgMeta& m = metas[b_end];
+            if (b_end > cursor && (tot_N + m.N > max_n_ || tot_L + m.L > cells_)) break;
+            metas[b_end].n_off = tot_N;
+            metas[b_end].l_off = tot_L;
+            tot_N += m.N;
+            tot_L += m.L;
+            ++b_end;
+        }
+        const size_t b_cnt = b_end - cursor;
+        if (b_cnt == 1) {
+            const size_t idx = metas[cursor].idx;
+            if (!encode(imgs[idx].rgb, imgs[idx].width, imgs[idx].height, outs[idx].rows, outs[idx].n_h, outs[idx].n_w, err))
+                return false;
+            cursor = b_end;
+            continue;
+        }
+
+        auto fetch = [&](size_t i) -> bool {
+            const int k = (int) (i % 2);
+            VK(cudaStreamWaitEvent(cs, (cudaEvent_t) used_[k], 0));
+            VK(cudaMemcpyAsync(slot_[k], pcs[i].host, pcs[i].n * 2, cudaMemcpyHostToDevice, cs));
+            VK(cudaEventRecord((cudaEvent_t) copied_[k], cs));
+            return true;
+        };
+        size_t pi = 0;
+        auto take = [&]() -> const uint16_t* {
+            const int k = (int) (pi % 2);
+            if (pi + 1 < pcs.size() && !fetch(pi + 1)) return nullptr;
+            if (cudaStreamWaitEvent(s, (cudaEvent_t) copied_[k], 0) != cudaSuccess) {
+                err = "vision: waiting for a weight copy failed";
+                return nullptr;
+            }
+            return slot_[k];
+        };
+        auto done = [&]() {
+            cudaEventRecord((cudaEvent_t) used_[pi % 2], s);
+            ++pi;
+        };
+        if (!fetch(0)) return false;
+
+        // Patchify each image sequentially into its slice of patch_ (reusing rgb_ scratch per image, 0 B extra VRAM).
+        for (size_t bi = cursor; bi < b_end; ++bi) {
+            const ImgMeta& m = metas[bi];
+            const BatchImage& im = imgs[m.idx];
+            VK(cudaMemcpyAsync(rgb_, im.rgb, (size_t) m.N * (size_t) pdim, cudaMemcpyHostToDevice, s));
+            strata_ds4_launch(patchify_kernel, m.N, pdim, 0, s, rgb_, im.width, m.gw, P,
+                              patch_ + (size_t) m.n_off * pdim, fp16);
+        }
+        if (!gemm(h, pe_w_, pdim, patch_, pdim, x_, CUDA_R_32F, D, tot_N, pdim, D, 1.0f, use_fp16_, use_fp32_,
+                  f32_w_, f32_x_, s, err))
+            return false;
+        strata_ds4_launch(add_rows_kernel, tot_N, kT, 0, s, x_, nullptr, 0, pe_b_, D);
+
+        // 32 transformer blocks: weights stream ONCE per super-batch across all b_cnt images!
+        for (int l = 0; l < g.layers; ++l) {
+            const uint16_t* wqkv = take();
+            if (wqkv == nullptr) return false;
+            const uint16_t *wo = wqkv + (size_t) H3 * D, *w1 = wo + (size_t) D * D, *w2 = w1 + (size_t) 2 * I * D;
+            strata_ds4_launch(rmsnorm_kernel, tot_N, kT, 0, s, x_, n1_[l], D, g.eps, xn_, fp16);
+            // wqkv + per-image 2D RoPE in rb_ slices
+            for (size_t bi = cursor; bi < b_end; ++bi) {
+                const ImgMeta& m = metas[bi];
+                uint16_t* qkv_im = qkv_ + (size_t) m.n_off * H3;
+                for (int r0 = 0; r0 < m.N; r0 += rb_) {
+                    const int nr = std::min(rb_, m.N - r0);
+                    if (!gemm(h, wqkv, D, xn_ + (size_t) (m.n_off + r0) * D, D, y_, CUDA_R_32F, H3, nr, D, H3, 1.0f,
+                              use_fp16_, use_fp32_, f32_w_, f32_x_, s, err))
+                        return false;
+                    strata_ds4_launch(qkv_rope_kernel, nr, kT, 0, s, y_, bqkv_[l], r0, m.gw, inv_freq_, g.heads, hd,
+                                      qkv_im, fp16);
+                }
+            }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+            // Isolated per-image bidirectional FlashAttention
+            for (size_t bi = cursor; bi < b_end; ++bi) {
+                const ImgMeta& m = metas[bi];
+                strata_ds4_launch(vis_flash_hmma_d64_kernel, dim3(cdiv(m.N, 64), g.heads), 128, 0, s,
+                                  qkv_ + (size_t) m.n_off * H3, o_ + (size_t) m.n_off * D, m.N, g.heads, scale);
+            }
+#endif
+            for (int q0 = 0; q0 < tot_N; q0 += rb_) {
+                const int nq = std::min(rb_, tot_N - q0);
+                if (!gemm(h, wo, D, o_ + (size_t) q0 * D, D, y_, CUDA_R_32F, D, nq, D, D, 1.0f, use_fp16_, use_fp32_,
+                          f32_w_, f32_x_, s, err))
+                    return false;
+                strata_ds4_launch(add_rows_kernel, nq, kT, 0, s, x_ + (size_t) q0 * D, y_, D, bo_[l], D);
+            }
+            strata_ds4_launch(rmsnorm_kernel, tot_N, kT, 0, s, x_, n2_[l], D, g.eps, xn_, fp16);
+            for (int r0 = 0; r0 < tot_N; r0 += rb_) {
+                const int nr = std::min(rb_, tot_N - r0);
+                if (!gemm(h, w1, D, xn_ + (size_t) r0 * D, D, y_, CUDA_R_32F, 2 * I, nr, D, 2 * I, 1.0f, use_fp16_,
+                          use_fp32_, f32_w_, f32_x_, s, err))
+                    return false;
+                strata_ds4_launch(silu_mul_kernel, dim3(cdiv(I, kT), nr), kT, 0, s, y_, I, mid_, fp16);
+                if (!gemm(h, w2, I, mid_, I, y_, CUDA_R_32F, D, nr, I, D, 1.0f, use_fp16_, use_fp32_, f32_w_, f32_x_,
+                          s, err))
+                    return false;
+                strata_ds4_launch(add_rows_kernel, nr, kT, 0, s, x_ + (size_t) r0 * D, y_, D, nullptr, D);
+            }
+            done();
+        }
+
+        // Final norm + isolated per-image 3x3 unfold + batched aligner GEMMs (weights stream ONCE!)
+        strata_ds4_launch(rmsnorm_kernel, tot_N, kT, 0, s, x_, norm_, D, g.eps, xn_, fp16);
+        for (size_t bi = cursor; bi < b_end; ++bi) {
+            const ImgMeta& m = metas[bi];
+            strata_ds4_launch(unfold_kernel, m.L, kT, 0, s, xn_ + (size_t) m.n_off * D, m.gh, m.gw, M, D, m.n_w,
+                              un_ + (size_t) m.l_off * in1);
+        }
+        for (int o0 = 0; o0 < g.out; o0 += r1) {
+            const uint16_t* w = take();
+            if (w == nullptr) return false;
+            if (!gemm(h, w, in1, un_, in1, y_ + o0, CUDA_R_32F, g.out, tot_L, in1, std::min(r1, g.out - o0), 1.0f,
+                      use_fp16_, use_fp32_, f32_w_, f32_x_, s, err))
+                return false;
+            done();
+        }
+        strata_ds4_launch(bias_act_kernel, dim3(cdiv(g.out, kT), tot_L), kT, 0, s, y_, al1_b_, g.out, 1, a16_, fp16);
+        for (int o0 = 0; o0 < g.out; o0 += r2) {
+            const uint16_t* w = take();
+            if (w == nullptr) return false;
+            if (!gemm(h, w, g.out, a16_, g.out, y_ + o0, CUDA_R_32F, g.out, tot_L, g.out, std::min(r2, g.out - o0),
+                      1.0f, use_fp16_, use_fp32_, f32_w_, f32_x_, s, err))
+                return false;
+            done();
+        }
+        strata_ds4_launch(bias_act_kernel, dim3(cdiv(g.out, kT), tot_L), kT, 0, s, y_, al2_b_, g.out, 0, outb_, 0);
+        for (size_t bi = cursor; bi < b_end; ++bi) {
+            const ImgMeta& m = metas[bi];
+            BatchOut& o = outs[m.idx];
+            o.n_h = m.n_h;
+            o.n_w = m.n_w;
+            o.rows.resize((size_t) m.L * g.out);
+            VK(cudaMemcpyAsync(o.rows.data(), outb_ + (size_t) m.l_off * g.out, o.rows.size() * 2,
+                               cudaMemcpyDeviceToHost, s));
+        }
+        VK(cudaStreamSynchronize(s));
+        VK(cudaGetLastError());
+        cursor = b_end;
+    }
+    return true;
+}
+
 }  // namespace strata::ds4
