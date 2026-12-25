@@ -31,6 +31,7 @@
 #include "ds4_pctree.hpp"
 #include "ds4_pipe_s16.cuh"
 #include "ds4_pipe_s17.cuh"
+#include "ds4_sched_s20.hpp"
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
 #include "ds4_cpu_s16.cuh"
 #include "ds4_ar_s16.cuh"
@@ -1732,7 +1733,8 @@ struct Model::Impl {
         return false;
 #endif
     }
-    std::atomic<bool> ffn_graph_failed{false};    // sticky fallback if CUDA graph capture/instantiation fails
+    std::atomic<bool> ffn_graph_failed{false};
+    std::atomic<bool> stage_graph_failed{false};    // sticky fallback if CUDA graph capture/instantiation fails
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     strata::ds4::host_s16::BatchedSamplerState batched_sampler;
 #endif
@@ -25748,14 +25750,14 @@ struct Model::Impl {
 
     // the DSpark drafter's taps: the streams' mean entering target layer il, on device d (after the last seeding read
     // h_taps)
-    bool tap(Dev& d, int il, int T, std::string& err) {
+    bool tap(Dev& d, int il, int T, std::string& err, bool skip_ev_seed = false) {
         const auto it = std::find(g.d_targets.begin(), g.d_targets.end(), il);
         if (g.n_mtp == 0 || pipe_skip_tap || it == g.d_targets.end()) return true;
         const size_t j = (size_t) (it - g.d_targets.begin()), nt = g.d_targets.size();
         const int D = g.dim;
         strata::ds4::host_s16::set_dev_fast(d.id);
         hc_mean(d.h, T, g.hc, D, d.tap, D, d.st);
-        CK(cudaStreamWaitEvent(d.st, ev_seed, 0));
+        if (!skip_ev_seed) CK(cudaStreamWaitEvent(d.st, ev_seed, 0));
         CK(cudaMemcpy2DAsync(h_taps + j * D, nt * D * 4, d.tap, (size_t) D * 4, (size_t) D * 4, (size_t) T,
                              cudaMemcpyDeviceToHost, d.st));
         return true;
@@ -26104,6 +26106,9 @@ struct Model::Impl {
                 const ArGroup& ag0 = groups[(size_t) L0.grp].ar;
                 const bool ar_ok = (L0.nm == 1) || (L0.nm == 2 && ag0.p2p_mode > 0 &&
                                                     ag0.p2p_flags[0] != nullptr && ag0.p2p_flags[1] != nullptr);
+                const auto& fsg_s20 = strata::ds4::s20::FsgS20Cfg::get();
+                const Dev& d0_grp = devs[(size_t) L0.dev];
+                const bool tap_ptrs_ok = (h_taps != nullptr && d0_grp.tap != nullptr);
                 auto layer_fsg_ok = [&](int lidx) -> bool {
                     if (lidx < 0 || lidx >= g.nl) return false;
                     const Layer& Ll = L[(size_t) lidx];
@@ -26111,8 +26116,10 @@ struct Model::Impl {
                     if (Ll.eg >= 0 || Ll.kv_src || Ll.ix_src) return false;
                     if (Ll.n_exp <= 0 || Ll.n_vram < Ll.n_exp || Ll.cpu_only || !host_free_trunk(Ll)) return false;
                     if (wp.seq[lidx] != 0) return false;
-                    if (g.n_mtp > 0 && !pipe_skip_tap &&
-                        std::find(g.d_targets.begin(), g.d_targets.end(), lidx) != g.d_targets.end())
+                    const bool is_dt = (g.n_mtp > 0) &&
+                        (std::find(g.d_targets.begin(), g.d_targets.end(), lidx) != g.d_targets.end());
+                    if (!strata::ds4::s20::fsg_tap_span_allowed(
+                            fsg_s20.fsg_taps, g.n_mtp > 0, pipe_skip_tap, is_dt, tap_ptrs_ok))
                         return false;
                     if (lidx > il) {
                         for (int sidx : {Ll.src, Ll.ix_src ? Ll.ik_src : -1}) {
@@ -26127,17 +26134,26 @@ struct Model::Impl {
                     while (il_end + 1 < g.nl && layer_fsg_ok(il_end + 1)) ++il_end;
                     if (il_end > il) {
                         int max_R = 0;
+                        bool span_has_tap = false;
                         uint64_t sh = 0x517cc1b727220a95ull;
                         for (int jl = il; jl <= il_end; ++jl) {
                             Layer& Lj = member(L[(size_t) jl], mi);
                             const AttnSeq Aj = attn_bound(Lj);
                             max_R = std::max(max_R, Lj.ratio);
+                            if (g.n_mtp > 0 && !pipe_skip_tap &&
+                                std::find(g.d_targets.begin(), g.d_targets.end(), jl) != g.d_targets.end()) {
+                                span_has_tap = true;
+                            }
                             const void* ckv_j = (Lj.ratio > 0 && Aj.ckv != nullptr) ? (const void*) (*Aj.ckv)[(size_t) di] : nullptr;
                             sh = strata::ds4::s17::fsg_hash_mix(sh, (uint64_t) (uintptr_t) Aj.win);
                             sh = strata::ds4::s17::fsg_hash_mix(sh, (uint64_t) (uintptr_t) ckv_j);
                             sh = strata::ds4::s17::fsg_hash_mix(sh, (uint64_t) (uintptr_t) Aj.pfx_ckv);
                             sh = strata::ds4::s17::fsg_hash_mix(sh, (uint64_t) Aj.pfx_ckv_n);
                             sh = strata::ds4::s17::fsg_hash_mix(sh, (uint64_t) (uint32_t) Lj.ratio);
+                        }
+                        if (span_has_tap && mi == 0) {
+                            sh = strata::ds4::s17::fsg_hash_mix(sh, (uint64_t) (uintptr_t) h_taps);
+                            sh = strata::ds4::s17::fsg_hash_mix(sh, (uint64_t) (uintptr_t) d.tap);
                         }
                         const int p_bkt = (p0 < g.win) ? 0
                                           : ((max_R > 0 && (p0 + 1) / max_R < g.ix_topk) ? 1 : 2);
@@ -26162,6 +26178,7 @@ struct Model::Impl {
                                 d.mtp_ar_off = 0u;
                                 bool cok = true;
                                 for (int jl = il; jl <= il_end && cok; ++jl) {
+                                    if (mi == 0 && span_has_tap && !tap(d, jl, T, err, true)) { cok = false; break; }
                                     if (!layer(L[(size_t) jl], mi, p0, T, wp, err)) cok = false;
                                 }
                                 const unsigned cap_ar = d.mtp_ar_off;
@@ -26206,7 +26223,12 @@ struct Model::Impl {
                             unsigned* mh = d.ffn_meta_h + (size_t) ((d.ffn_meta_slot++ & 127) * 2);
                             mh[0] = (unsigned) p0;
                             mh[1] = base_ar;
-                            if (cudaMemcpyAsync(d.ffn_meta_d, mh, 8, cudaMemcpyHostToDevice, s) == cudaSuccess &&
+                            bool tap_ev_ok = true;
+                            if (mi == 0 && span_has_tap) {
+                                tap_ev_ok = (cudaStreamWaitEvent(s, ev_seed, 0) == cudaSuccess);
+                            }
+                            if (tap_ev_ok &&
+                                cudaMemcpyAsync(d.ffn_meta_d, mh, 8, cudaMemcpyHostToDevice, s) == cudaSuccess &&
                                 cudaGraphLaunch(fent->exec, s) == cudaSuccess) {
                                 d.ar_seq = base_ar + fent->ar_count;
                                 d.h = fent->h_out;
@@ -27444,7 +27466,11 @@ struct Model::Impl {
                                    !(nm == 2 && tp_hc0_grp(l.grp)) &&
                                    d.sh_st != nullptr && d.ev_sh_go != nullptr && d.ev_sh_done != nullptr &&
                                    dump_s == nullptr && !prof_on && !prof_window && !ds4_dbg("DS4_TLOG2") && !fork_shared_setting();
-        const bool stg_gr_elig = strata::ds4::s16::stage_graph_setting() && !ffn_graph_failed.load(std::memory_order_relaxed) &&
+        static const int explicit_stg_env = strata::ds4::s20::env_tri_bool("DS4_STAGE_GRAPH");
+        const auto& fsg_s20_stg = strata::ds4::s20::FsgS20Cfg::get();
+        const bool stg_gr_on = strata::ds4::s20::fsg_multi_stage_graph_enabled(
+            explicit_stg_env, strata::ds4::s17::full_stage_graph_setting(), fsg_s20_stg.fsg_multi, wp.nrow);
+        const bool stg_gr_elig = stg_gr_on && !stage_graph_failed.load(std::memory_order_relaxed) &&
                                  wp.async && !l.mtp && !d.mtp_graph_capturing && !d.trunk_graph_capturing && wp.seq[l.il] == 0 &&
                                  l.n_exp > 0 && l.n_vram >= l.n_exp && !l.cpu_only && host_free_trunk(l) &&
                                  wp.vl == 0ull && zc_stage_buf == nullptr && !ln_win &&
@@ -27460,11 +27486,7 @@ struct Model::Impl {
             bool sgr_ready = (sexec != nullptr);
             unsigned base_ar = d.ar_seq;
             if (!sgr_ready) {
-                static const size_t stg_cap = [] {
-                    const char* e = std::getenv("DS4_STAGE_GRAPH_CAP");
-                    const int v = e != nullptr ? std::atoi(e) : 256;
-                    return (size_t) std::clamp(v > 0 ? v : 256, 16, 1024);
-                }();
+                const size_t stg_cap = (size_t) fsg_s20_stg.multi_stg_cap;
                 float *h_sv = d.h, *h2_sv = d.h2;
                 const unsigned ar_sv = d.ar_seq;
                 const unsigned* prev_ar_ptr = d.mtp_ar_ptr;
@@ -27666,7 +27688,7 @@ struct Model::Impl {
                 d.h2 = h2_sv;
                 d.ar_seq = ar_sv;
                 if (!sgr_ready) {
-                    ffn_graph_failed.store(true, std::memory_order_relaxed);
+                    stage_graph_failed.store(true, std::memory_order_relaxed);
                     err.clear();
                 }
             }
@@ -27686,7 +27708,7 @@ struct Model::Impl {
                     return true;
                 }
                 (void) cudaGetLastError();
-                ffn_graph_failed.store(true, std::memory_order_relaxed);
+                stage_graph_failed.store(true, std::memory_order_relaxed);
             }
         }
 #endif

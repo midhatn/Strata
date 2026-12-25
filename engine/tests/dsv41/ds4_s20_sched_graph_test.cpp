@@ -1,0 +1,157 @@
+// Pure-CPU unit tests for Wave S20 Track 4 (DS4_PIPE_SPEC_HYBRID, DS4_FSG_TAPS,
+// DS4_FSG_MULTI, and safe prompt perturbation). Zero GPU required.
+#include "ds4_sched_s20.hpp"
+#include "ds4_hold_s18.hpp"
+
+#include <cstdio>
+#include <vector>
+
+namespace {
+
+int g_fail = 0;
+
+#define CHECK(cond, msg)                                                                  \
+    do {                                                                                  \
+        if (!(cond)) {                                                                    \
+            std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));       \
+            ++g_fail;                                                                     \
+        }                                                                                 \
+    } while (0)
+
+void test_s20_a_hybrid_spipe() {
+    using namespace strata::ds4::s20;
+    PipeSpecHybridCfg cfg;
+    CHECK(!cfg.enabled, "DS4_PIPE_SPEC_HYBRID must default to opt-in false");
+    CHECK(cfg.row_budget == 32, "default row_budget must match MULTI_ATTN max_t=32");
+    CHECK(cfg.max_slots == 32, "default max_slots must cover up to par32");
+    CHECK(cfg.effective_off_at(8) == 8, "disabled preserves env DS4_PIPE_SPEC_OFF_AT=8");
+
+    cfg.enabled = true;
+    CHECK(cfg.effective_off_at(8) == 33, "enabled raises off_at to max_slots+1=33");
+    CHECK(cfg.effective_off_at(64) == 64, "enabled respects larger explicit off_at=64");
+
+    // 1. par8 (2 slots/stage): both slots get full DSpark K=4 within budget=32
+    {
+        std::vector<HybridSlotInput> slots = {
+            {true, 64, 0, 0.75f, true},
+            {true, 64, 0, 0.72f, true},
+        };
+        const auto res = hybrid_allocate_spipe(slots, 64, 32, 5, 5, cfg);
+        CHECK(res.n_dspark == 2 && res.n_rest == 0, "par8 runs DSpark on both slots");
+        CHECK(res.k_cap[0] == 4 && res.k_cap[1] == 4, "par8 caps DSpark at k_hi=4");
+        CHECK(res.use_dspark[0] == 1 && res.use_dspark[1] == 1, "par8 marks both DSpark");
+        CHECK(res.total_rows == 10 && res.total_rows <= 32, "par8 stays well under max_t=32");
+    }
+
+    // 2. par16 (4 slots/stage): 2 REST hits exit DSpark, 1 high-EMA gets DSpark, 1 low-EMA skipped!
+    {
+        std::vector<HybridSlotInput> slots = {
+            {true, 64, 6, 0.50f, true},  // REST hit -> exits DSpark despite low DSpark EMA!
+            {true, 64, 5, 0.40f, true},  // REST hit -> exits DSpark
+            {true, 64, 0, 0.80f, true},  // high EMA (>= 0.65) -> DSpark K<=3
+            {true, 64, 0, 0.45f, true},  // low EMA (< 0.65, already probed) -> K=0 (0 wasted rows!)
+        };
+        const auto res = hybrid_allocate_spipe(slots, 64, 32, 5, 5, cfg);
+        CHECK(res.n_rest == 2, "2 REST hits served without DSpark");
+        CHECK(res.n_dspark == 1, "only 1 high-EMA non-REST slot enters DSpark");
+        CHECK(res.use_dspark[0] == 0 && res.use_dspark[1] == 0, "REST hits must exit DSpark");
+        CHECK(res.use_dspark[2] == 1 && res.k_cap[2] == 3, "high-EMA slot gets K=3");
+        CHECK(res.use_dspark[3] == 0 && res.k_cap[3] == 0, "low-EMA probed slot gets K=0");
+        CHECK(res.total_rows <= 32, "total rows never exceed MULTI_ATTN max_t=32");
+    }
+
+    // 3. par32 (8 slots/stage): 4 REST hits (K<=6) + 2 high-EMA (>=0.78) + 2 low-EMA (<0.78)
+    //    Verify strict MULTI_ATTN max_t=32 budget enforcement!
+    {
+        std::vector<HybridSlotInput> slots = {
+            {true, 64, 8, 0.60f, true},  // REST hit (capped at rest_k=6)
+            {true, 64, 8, 0.60f, true},  // REST hit
+            {true, 64, 8, 0.60f, true},  // REST hit
+            {true, 64, 8, 0.60f, true},  // REST hit
+            {true, 64, 0, 0.85f, true},  // high EMA >= 0.78 -> DSpark K<=2
+            {true, 64, 0, 0.80f, true},  // high EMA >= 0.78 -> DSpark K<=2
+            {true, 64, 0, 0.70f, true},  // < 0.78 probed -> skipped!
+            {true, 64, 0, 0.55f, true},  // < 0.78 probed -> skipped!
+        };
+        const auto res = hybrid_allocate_spipe(slots, 64, 32, 5, 5, cfg);
+        CHECK(res.eff_budget == 32, "effective budget strictly capped at MULTI_ATTN max_t=32");
+        CHECK(res.total_rows == 32, "greedy knapsack utilizes full 32-row budget without overflow");
+        CHECK(res.n_rest == 4, "all 4 REST slots receive draft rows");
+        CHECK(res.use_dspark[0] == 0 && res.use_dspark[3] == 0, "REST slots never enter DSpark");
+        CHECK(res.k_cap[6] == 0 && res.k_cap[7] == 0, "below-0.78 slots waste 0 rows");
+        CHECK(res.use_dspark[6] == 0 && res.use_dspark[7] == 0, "below-0.78 slots skip DSpark");
+    }
+
+    // 4. par32 all-unprobed + dspark_cap=4: caps Stage-3 DSpark width cleanly to 4 slots!
+    {
+        std::vector<HybridSlotInput> slots(8, HybridSlotInput{true, 64, 0, 0.75f, false});
+        slots[2].spec_ema = 0.90f;
+        slots[5].spec_ema = 0.88f;
+        const auto res = hybrid_allocate_spipe(slots, 64, 32, 5, 5, cfg);
+        CHECK(res.n_dspark == 4, "dspark_cap=4 strictly bounds Stage-3 DSpark batch width");
+        CHECK(res.use_dspark[2] == 1 && res.use_dspark[5] == 1, "highest-EMA slots prioritized");
+        CHECK(res.total_rows == 8 + 4 * 2, "4 slots x K=2 + 8 anchors = 16 <= 32");
+    }
+
+    // 5. Mixed hold_brake / spec=0 slots never starve unconstrained siblings
+    {
+        strata::ds4::s18::HoldState hold;
+        hold.init(100, 999, 50);
+        const int braked_room = hold.clamp_room(64, 55);
+        CHECK(braked_room == 1, "hold_brake clamps room to 1");
+        std::vector<HybridSlotInput> slots = {
+            {true, braked_room, 6, 0.90f, true},  // hold_brake -> K=0
+            {false, 64, 6, 0.90f, true},          // spec=0 -> K=0
+            {true, 64, 5, 0.70f, true},           // unconstrained REST hit
+            {true, 64, 0, 0.85f, true},           // unconstrained DSpark
+        };
+        const auto res = hybrid_allocate_spipe(slots, 64, 32, 5, 5, cfg);
+        CHECK(res.k_cap[0] == 0 && res.use_dspark[0] == 0, "hold_brake slot stays 1-row");
+        CHECK(res.k_cap[1] == 0 && res.use_dspark[1] == 0, "spec=0 slot stays 1-row");
+        CHECK(res.k_cap[2] == 5 && res.use_dspark[2] == 0, "sibling REST keeps full K=5");
+        CHECK(res.k_cap[3] == 3 && res.use_dspark[3] == 1, "sibling DSpark keeps full K=3");
+    }
+}
+
+void test_s20_b_fsg_taps_and_multi() {
+    using namespace strata::ds4::s20;
+
+    // Explicit DS4_STAGE_GRAPH=0 always wins (rollback guarantee)
+    CHECK(!fsg_multi_stage_graph_enabled(0, true, true, 16), "explicit DS4_STAGE_GRAPH=0 overrides FSG_MULTI");
+    // Explicit DS4_STAGE_GRAPH=1 always wins
+    CHECK(fsg_multi_stage_graph_enabled(1, false, false, 0), "explicit DS4_STAGE_GRAPH=1 enables on b1");
+    // Unset DS4_STAGE_GRAPH (-1) + FSG=1 + FSG_MULTI=1: enables ONLY for wp_nrow > 0 (par4..par128)
+    CHECK(!fsg_multi_stage_graph_enabled(-1, true, true, 0), "b1 (wp_nrow==0) stays on FULL_STAGE_GRAPH");
+    CHECK(fsg_multi_stage_graph_enabled(-1, true, true, 4), "par4 (wp_nrow>0) activates STAGE_GRAPH");
+    CHECK(fsg_multi_stage_graph_enabled(-1, true, true, 32), "par128 stage (wp_nrow>0) activates STAGE_GRAPH");
+    // Rollback DS4_FSG_MULTI=0 disables auto multi-slot STAGE_GRAPH
+    CHECK(!fsg_multi_stage_graph_enabled(-1, true, false, 16), "DS4_FSG_MULTI=0 rolls back cleanly");
+    CHECK(!fsg_multi_stage_graph_enabled(-1, false, true, 16), "FSG=0 does not enable STAGE_GRAPH");
+
+    // FSG tap inclusion for d_targets (L37..L39)
+    CHECK(fsg_tap_span_allowed(true, true, false, true, true), "L37..39 allowed when fsg_taps=1 & tap ptrs valid");
+    CHECK(!fsg_tap_span_allowed(true, true, false, true, false), "L37..39 rejected if tap ptrs null");
+    CHECK(!fsg_tap_span_allowed(false, true, false, true, true), "DS4_FSG_TAPS=0 rolls back L37..39 exclusion");
+    CHECK(fsg_tap_span_allowed(false, true, true, true, false), "pipe_skip_tap=true always allows L37..39");
+    CHECK(fsg_tap_span_allowed(false, true, false, false, false), "non-target layers unaffected");
+
+    // Safe benchmark perturbation never lands on special control tokens (128823+)
+    CHECK(safe_perturb_token_id(128822, 0) == 128822, "k=0 keeps original base token");
+    for (int k = 1; k <= 128; ++k) {
+        const int tok = safe_perturb_token_id(128822, k);
+        CHECK(tok >= 1000 && tok < 128000, "perturbed token stays strictly in safe vocab range < 128000");
+    }
+}
+
+}   // namespace
+
+int main() {
+    test_s20_a_hybrid_spipe();
+    test_s20_b_fsg_taps_and_multi();
+    if (g_fail != 0) {
+        std::fprintf(stderr, "ds4_s20_sched_graph_test: %d FAILURES\n", g_fail);
+        return 1;
+    }
+    std::printf("ds4_s20_sched_graph_test: ALL PASS\n");
+    return 0;
+}
