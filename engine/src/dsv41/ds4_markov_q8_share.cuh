@@ -120,6 +120,12 @@ __device__ __forceinline__ uint2 ld_global_cs_u2(const void* ptr) {
     return v;
 }
 
+__device__ __forceinline__ uint16_t ld_global_cs_u16(const void* ptr) {
+    uint16_t v;
+    asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
+    return v;
+}
+
 __device__ __forceinline__ float warp_sum_mkq8(float v) {
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
@@ -164,7 +170,7 @@ __global__ void __launch_bounds__(kThreads) markov_share_batch_q8_r256_kernel(
     const int blk = lane >> 2;
     const int sub = lane & 3;
     const uint2 w2 = ld_global_cs_u2(Hw + (size_t) v * 256u + (size_t) blk * 32u + (size_t) sub * 8u);
-    const float hs = __half2float(__ushort_as_half(__ldg(Hs + (size_t) v * 8u + (size_t) blk)));
+    const float hs = __half2float(__ushort_as_half(ld_global_cs_u16(Hs + (size_t) v * 8u + (size_t) blk)));
     const int e_off = blk * 8 + sub * 2;
     for (int s = 0; s < n; ++s) {
         const int2 e2 = *(const int2*) (eq + (size_t) s * 64u + (size_t) e_off);
@@ -194,7 +200,7 @@ __global__ void __launch_bounds__(kThreads) markov_share_batch_q8_gen_kernel(
         float acc = 0.0f;
         for (int blk = (lane >> 2); blk < nblk; blk += 8) {
             const uint2 w2 = ld_global_cs_u2(wr + (size_t) blk * 32u + (size_t) sub * 8u);
-            const float hs = __half2float(__ushort_as_half(__ldg(sr + blk)));
+            const float hs = __half2float(__ushort_as_half(ld_global_cs_u16(sr + blk)));
             const int2 e2 = *(const int2*) (eqs + (size_t) blk * 8u + (size_t) sub * 2u);
             int dp = __dp4a((int) w2.x, e2.x, 0);
             dp = __dp4a((int) w2.y, e2.y, dp);

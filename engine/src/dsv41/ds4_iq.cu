@@ -3174,12 +3174,15 @@ __device__ __forceinline__ void dq_sub_h2(const uint8_t* __restrict__ wr, int ib
         const __half2 dh2 = __float2half2_rn(d);
         *reinterpret_cast<uint4*>(dst) = iq1_u16_to_u4(sm_iq1[idx], (qh & 0x8000u) != 0, dh2);
     } else if constexpr (TY == kIQ1_M) {
+        // 56-byte IQ1_M block in 256B-aligned rows -> b + 48 is strictly 8-byte aligned: 1x ld_cs_u2 (replaces 4x U16)!
         const uint8_t* b = wr + (size_t) ibs * 56;
         const uint8_t qh = ld_cs_u8(b + 32 + 2 * ib + (il >> 1));
-        const uint32_t w0 = ld2_cs(b + 48), w1 = ld2_cs(b + 52);
-        const uint32_t wsc = (ib < 4) ? w0 : w1;
-        const uint16_t sc = (uint16_t) ((ib & 2) ? (wsc >> 16) : (wsc & 0xffffu));
-        const uint16_t d16 = (uint16_t) (((w0 >> 12) & 0x000fu) | ((w0 >> 24) & 0x00f0u) | ((w1 >> 4) & 0x0f00u) | ((w1 >> 16) & 0xf000u));
+        const uint2 sw = ld_cs_u2(reinterpret_cast<const uint2*>(b + 48));
+        const uint32_t wsc = (ib < 4) ? sw.x : sw.y;
+        const uint32_t sc = (ib & 2) ? (wsc >> 16) : wsc;
+        const uint32_t d16_lo = ((sw.x >> 12) & 0x000fu) | ((sw.x >> 24) & 0x00f0u);
+        const uint32_t d16_hi = ((sw.y >> 4)  & 0x0f00u) | ((sw.y >> 16) & 0xf000u);
+        const uint16_t d16 = (uint16_t) (d16_lo | d16_hi);
         const uint32_t idx = (uint32_t) ld_cs_u8(b + 4 * ib + il) | ((uint32_t) (qh << ((il & 1) ? 4 : 8)) & 0x700u);
         const bool neg = ((il & 1) ? (qh & 0x80u) : (qh & 0x08u)) != 0;
         const int sh = (int) ((sc >> (6 * (ib & 1) + (il < 2 ? 0 : 3))) & 7u);
@@ -5892,7 +5895,7 @@ f16_rows_bsoa_kernel(const uint8_t* __restrict__ w, int k, int n, uint16_t* __re
     for (size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x; idx < nblk_tot; idx += (size_t) gridDim.x * blockDim.x) {
         const size_t ibs = idx / (size_t) n;
         const size_t nr  = idx - ibs * (size_t) n;
-        const float d_f = __half2float(__ushort_as_half(__ldg(soa_d + idx)));
+        const float d_f = __half2float(__ushort_as_half(ld_cs_u16(reinterpret_cast<const uint8_t*>(soa_d + idx))));
         uint16_t* out_row = dst + nr * (size_t) ldd + ibs * 256u;
         if constexpr (TY == kIQ1_S) {
             const uint4 qs0 = bsoa_ld_cs_v4(soa_qs + ((ibs * 2u + 0u) * (size_t) n + nr) * 16u);
