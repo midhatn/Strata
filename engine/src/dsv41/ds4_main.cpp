@@ -34,6 +34,7 @@
 #include "ds4_pld.hpp"
 #include "ds4_pctree.hpp"
 #include "ds4_hold_s18.hpp"
+#include "ds4_sched_s19.hpp"
 #include "ds4_pipe_s17.cuh"
 #include "ds4_rest_sa.hpp"
 #include "ds4_experts_rule.hpp"
@@ -1922,6 +1923,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         bool cool = false;
         strata::ds4::s18::HoldState hold;
         hold.init(r.hold_n, r.hold_end, r.hold_brake);
+        strata::ds4::s19::RunawayDetector runaway;
+        runaway.init(strata::ds4::s19::RunawayCfg::get(), r.ids.data(), r.ids.size());
         if (dump_prefix != nullptr) {
             if (dump_f != nullptr) std::fclose(dump_f);
             dump_f = std::fopen((std::string(dump_prefix) + "." + std::to_string(++n_req) + ".f32").c_str(), "wb");
@@ -1980,6 +1983,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             if (hold.on_emit(tok)) {
                 finish = "hold";
+                break;
+            }
+            if (runaway.on_token(tok, r.ids.data(), r.ids.size())) {
+                finish = "length";
                 break;
             }
             if (produced >= limit || m.pos() >= m.max_context()) break;
@@ -2059,6 +2066,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             int tok = -1;                     // written next, not fed yet
             std::vector<int> got;             // a round's tokens still to write, the last first
             strata::ds4::s18::HoldState hold; // hold=N:ID + hold_brake=M (S18-F)
+            strata::ds4::s19::RunawayDetector runaway; // stack-resident <= 2 KiB loop guard (S19-A3)
         };
         const int nseq = m.seq_count();
         std::vector<long long> seq_rid((size_t) nseq, -1);       // the request in each conversation (-1: idle)
@@ -2070,6 +2078,17 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         uint64_t use_clock = 0;
         std::vector<std::unique_ptr<Act>> acts;
         std::deque<std::string> waiting;   // GEN lines no conversation is free for yet
+        strata::ds4::s19::InterleaveState interleave;
+        std::deque<std::string> deferred_warm;     // WARM lines deferred across yielded prefill boundaries (S19-A1)
+        std::deque<std::string> deferred_vision;   // GENI/GENIB lines deferred across yielded prefill boundaries (S19-A1)
+        const auto has_yielded_prefill = [&]() -> bool {
+            for (const auto& ap : acts) {
+                if (interleave.is_yielded_prefill(ap->reading, ap->done, ap->P.from, ap->P.done, ap->r.ids.size())) {
+                    return true;
+                }
+            }
+            return false;
+        };
         struct PrefixWait {
             std::string ln;
             long long rid = -1;
@@ -2226,9 +2245,24 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 if (v == nullptr) v = std::getenv("MAYA_DS4_SPIPE_NOSPEC_MIN");
                 return v != nullptr ? std::max(0, std::atoi(v)) : 0;
             }();
-            const bool group_nospec = spipe_nospec_min > 0 && nn >= spipe_nospec_min;
+            const auto& spec_iso_sp = strata::ds4::s19::SpecIsolationCfg::get();
+            int n_spec_elig_sp = 0;
+            if (spec_iso_sp.enabled) {
+                for (int i = 0; i < nn; ++i) {
+                    const Act& a = *pg.acts[(size_t) i];
+                    const int base_r = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.seq_pos(a.seq));
+                    const int cl_r = a.hold.clamp_room(base_r, a.produced);
+                    const bool ws = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
+                    if (ws && cl_r > 1) ++n_spec_elig_sp;
+                }
+            }
+            const int eff_nn_sp = (spec_iso_sp.enabled && n_spec_elig_sp > 0 && n_spec_elig_sp < nn)
+                                      ? n_spec_elig_sp : nn;
+            const int spec_share = strata::ds4::s19::mixed_spec_share(
+                row_budget, nn, n_spec_elig_sp, spec_iso_sp.enabled);
+            const bool group_nospec = spipe_nospec_min > 0 && eff_nn_sp >= spipe_nospec_min;
             const auto& sp_s17 = strata::ds4::s17::PipeSpecS17Cfg::get();
-            const bool rest_only_batch = sp_s17.rest_only && g_rest.cfg.enabled && (nn >= sp_s17.min_slots_for_rest);
+            const bool rest_only_batch = sp_s17.rest_only && g_rest.cfg.enabled && (eff_nn_sp >= sp_s17.min_slots_for_rest);
             // Adaptive TETRIS/D-cut or fixed-K (DS4_PIPE_SPEC_K=1|2) keeps sum(1 + K_i) <= row_budget (<= kWin=64, 0 B extra VRAM!)
             std::vector<int> k_cap((size_t) nn, 0);
             if ((spipe_adapt || sp_s17.fixed_k > 0 || rest_only_batch) && !group_nospec) {
@@ -2273,10 +2307,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             } else {
                 for (int i = 0; i < nn; ++i) {
                     Act& a = *pg.acts[(size_t) i];
-                    int room = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.seq_pos(a.seq));
-                    room = a.hold.clamp_room(std::max(1, std::min(room, share)), a.produced);
-                    rooms[(size_t) i] = room;
                     const bool want_s = !group_nospec && (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
+                    int room = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.seq_pos(a.seq));
+                    const int slot_share = (spec_iso_sp.enabled && want_s) ? spec_share : share;
+                    room = a.hold.clamp_room(std::max(1, std::min(room, want_s ? slot_share : 1)), a.produced);
+                    rooms[(size_t) i] = room;
                     if (!want_s) continue;
                     if (g_rest.cfg.enabled && room > 2) {
                         if (g_rest.propose(m.seq_tokens(a.seq), a.tok, room, pg.drafts[(size_t) i]) > 0) continue;
@@ -2528,6 +2563,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     a.done = true;
                     break;
                 }
+                if (a.runaway.on_token(a.tok, a.r.ids.data(), a.r.ids.size())) {
+                    a.finish = "length";
+                    a.done = true;
+                    break;
+                }
                 if (a.produced >= a.limit || m.seq_pos(a.seq) >= m.max_context()) {
                     a.done = true;
                     break;
@@ -2592,14 +2632,34 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 for (const Act* a : pg.acts) max_pos = std::max(max_pos, m.seq_pos(a->seq));
             if (max_pos >= pipe_spec_long_ctx) eff_spec_off_at = pipe_spec_long_off_at;
         }
-        const bool spec_yields_to_pipe = eff_spec_off_at > 0 && (need.size() + in_air >= (size_t) eff_spec_off_at);
+        const auto& spec_iso = strata::ds4::s19::SpecIsolationCfg::get();
+        std::vector<strata::ds4::s19::SpecSlotInfo> iso_info;
+        strata::ds4::s19::SpecPartition iso_part;
+        if (spec_iso.enabled && !need.empty()) {
+            iso_info.resize(need.size());
+            for (size_t i = 0; i < need.size(); ++i) {
+                Act& a = *need[i];
+                const int raw_r = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.seq_pos(a.seq));
+                iso_info[i].want_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
+                iso_info[i].has_pen = a.r.pen_n != 0 &&
+                                      (a.r.pen_repeat != 1.0f || a.r.pen_freq != 0.0f || a.r.pen_present != 0.0f);
+                iso_info[i].clamped_room = a.hold.clamp_room(std::max(1, raw_r), a.produced);
+            }
+            iso_part = strata::ds4::s19::partition_spec_batch(iso_info);
+        }
+        const bool iso_mixed = spec_iso.enabled && iso_part.is_mixed();
+        const size_t spec_count_eff = iso_mixed ? iso_part.spec_idx.size() : (need.size() + in_air);
+        const bool spec_yields_to_pipe = eff_spec_off_at > 0 && (spec_count_eff >= (size_t) eff_spec_off_at);
         bool all_pipe_ok = true;
         for (Act* a : need) {
-            const bool want_s = !spec_yields_to_pipe && (a->r.spec < 0 ? spec : a->r.spec != 0) && m.draft_block() > 0;
+            const bool want_s = !spec_yields_to_pipe && (a->r.spec < 0 ? spec : a->r.spec != 0) &&
+                                (m.draft_block() > 0 || (iso_mixed && g_rest.cfg.enabled));
             const bool has_pen = a->r.pen_n != 0 && (a->r.pen_repeat != 1.0f || a->r.pen_freq != 0.0f || a->r.pen_present != 0.0f);
             if (want_s || has_pen) { all_pipe_ok = false; break; }
         }
-        if (m.pipe_ready() && spipe_q.empty() && spipe_p0.empty() && ((!pipe_q.empty() || !pipe_p0.empty() || !pipe_wait.empty()) || (all_pipe_ok && need.size() + in_air >= (size_t) pipe_min))) {
+        const bool keep_pipe_active = (!pipe_q.empty() || !pipe_p0.empty() || !pipe_wait.empty()) &&
+                                      (!iso_mixed || all_pipe_ok);
+        if (m.pipe_ready() && spipe_q.empty() && spipe_p0.empty() && (keep_pipe_active || (all_pipe_ok && need.size() + in_air >= (size_t) pipe_min))) {
             if (m.pipe_tick_due()) {
                 pipe_drain();
                 m.pipe_tick();
@@ -2666,6 +2726,13 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const bool has_pen = a->r.pen_n != 0 && (a->r.pen_repeat != 1.0f || a->r.pen_freq != 0.0f || a->r.pen_present != 0.0f);
             if (has_pen) spipe_ok = false;
         }
+        if (spipe_ok && iso_mixed) {
+            const int vmax_sp = std::max(1, m.verify_max());
+            if (!strata::ds4::s19::can_share_mixed_spipe(
+                    iso_part, spipe_nsl, (int) spipe_max_grp, vmax_sp, (int) sin_air, spipe_min)) {
+                spipe_ok = false;
+            }
+        }
         if (spipe_ok) {
             if (m.pipe_tick_due()) {
                 pipe_drain();
@@ -2699,6 +2766,66 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             need.erase(need.begin(), need.begin() + (ptrdiff_t) off);
         }
         if (!spipe_q.empty() || !spipe_p0.empty()) pipe_drain();
+        // S19-A2: Split nospec slots onto full-width step_multi ONLY when combining in one
+        // verify_multi pass would starve spec slots below 2 rows each (nospec + 2*spec > vmax).
+        // Small mixed batches (e.g. 3 spec + 1 cool <= 64) stay in ONE verify_multi pass using
+        // mixed_spec_share() so cooldown rounds never pay a 2x forward-pass latency penalty!
+        const bool split_mixed_verify =
+            iso_mixed && need.size() > 1 &&
+            iso_part.spec_idx.size() + iso_part.nospec_idx.size() == need.size() &&
+            strata::ds4::s19::should_split_mixed_verify(
+                (int) iso_part.spec_idx.size(), (int) iso_part.nospec_idx.size(), std::max(1, m.verify_max()));
+        if (split_mixed_verify) {
+            std::vector<Act*> spec_need, nospec_need;
+            spec_need.reserve(iso_part.spec_idx.size());
+            nospec_need.reserve(iso_part.nospec_idx.size());
+            for (int idx : iso_part.spec_idx) spec_need.push_back(need[(size_t) idx]);
+            for (int idx : iso_part.nospec_idx) nospec_need.push_back(need[(size_t) idx]);
+            const int vmax_ns = std::max(1, m.verify_max());
+            for (size_t b0 = 0; b0 < nospec_need.size(); b0 += (size_t) vmax_ns) {
+                const size_t b1 = std::min(nospec_need.size(), b0 + (size_t) vmax_ns);
+                const int bsz = (int) (b1 - b0);
+                if (bsz == 1) {
+                    Act& a = *nospec_need[b0];
+                    bind(a.seq);
+                    penalties(a.r);
+                    int off_ns = 0, acc_ns = 0;
+                    if (!round(m, a.tok, 1, false, a.r.conf >= 0 ? a.r.conf : conf_min, a.r.temperature, a.r.top_p,
+                               a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off_ns, acc_ns, err, a.r.cum)) {
+                        std::fprintf(stderr, "ds4: %s\n", err.c_str());
+                        a.finish = "cancel";
+                        a.done = true;
+                    } else {
+                        std::reverse(a.got.begin(), a.got.end());
+                        a.tok = a.got.back();
+                        a.got.pop_back();
+                        a.cool = false;
+                    }
+                    continue;
+                }
+                std::vector<int> sv((size_t) bsz), tv((size_t) bsz);
+                for (int i = 0; i < bsz; ++i) {
+                    sv[(size_t) i] = nospec_need[b0 + (size_t) i]->seq;
+                    tv[(size_t) i] = nospec_need[b0 + (size_t) i]->tok;
+                }
+                if (!m.step_multi(sv.data(), tv.data(), bsz, err)) {
+                    std::fprintf(stderr, "ds4: %s\n", err.c_str());
+                    for (int i = 0; i < bsz; ++i) {
+                        nospec_need[b0 + (size_t) i]->finish = "cancel";
+                        nospec_need[b0 + (size_t) i]->done = true;
+                    }
+                } else {
+                    for (int i = 0; i < bsz; ++i) {
+                        Act& a = *nospec_need[b0 + (size_t) i];
+                        penalties(a.r);
+                        a.tok = m.sample_multi(i, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed,
+                                               a.counter++);
+                        a.cool = false;
+                    }
+                }
+            }
+            need = std::move(spec_need);
+        }
         if (need.size() == 1) {   // alone (or the last of several still running): its rounds, as with one conversation
             Act& a = *need[0];
             bind(a.seq);
@@ -2723,10 +2850,22 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         } else if (need.size() > 1) {   // several: slice into batches <= verify_max() so --parallel > kWin runs cleanly
             const std::vector<Act*> need_all = std::move(need);
             const int vmax = std::max(1, m.verify_max());
-            for (size_t b0 = 0; b0 < need_all.size(); b0 += (size_t) vmax) {
-            const size_t b1 = std::min(need_all.size(), b0 + (size_t) vmax);
+            const int slice_max = (split_mixed_verify && vmax >= 2) ? std::max(1, vmax / 2) : vmax;
+            for (size_t b0 = 0; b0 < need_all.size(); b0 += (size_t) slice_max) {
+            const size_t b1 = std::min(need_all.size(), b0 + (size_t) slice_max);
             std::vector<Act*> need(need_all.begin() + (ptrdiff_t) b0, need_all.begin() + (ptrdiff_t) b1);
             const int nn = (int) need.size(), share = vmax / nn;
+            int n_spec_b = 0;
+            if (spec_iso.enabled) {
+                for (int i = 0; i < nn; ++i) {
+                    const Act& a = *need[(size_t) i];
+                    const int base_r = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.seq_pos(a.seq));
+                    const int cl_r = a.hold.clamp_room(base_r, a.produced);
+                    const bool ws = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
+                    if (ws && cl_r > 1) ++n_spec_b;
+                }
+            }
+            const int spec_share_b = strata::ds4::s19::mixed_spec_share(vmax, nn, n_spec_b, spec_iso.enabled);
             const auto cancel_all = [&] {
                 std::fprintf(stderr, "ds4: %s\n", err.c_str());
                 for (Act* a : need) {
@@ -2738,15 +2877,24 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::vector<std::vector<float>> confs((size_t) nn);
             std::vector<char> tried((size_t) nn, 0);
             std::vector<char> pld_used((size_t) nn, 0);
+            std::vector<char> rest_used((size_t) nn, 0);
             std::vector<int> rooms((size_t) nn, 1), dsv, dys, dix;   // (the ones that draft: conversation, y, index)
             bool any = false, failed = false;
             for (int i = 0; i < nn; ++i) {
                 Act& a = *need[(size_t) i];
-                int room = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.seq_pos(a.seq));
-                room = a.hold.clamp_room(std::max(1, std::min(room, share)), a.produced);
-                rooms[(size_t) i] = room;
                 const bool want_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
+                int room = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.seq_pos(a.seq));
+                const int slot_cap = (spec_iso.enabled && want_spec) ? spec_share_b : share;
+                room = a.hold.clamp_room(std::max(1, std::min(room, want_spec ? slot_cap : 1)), a.produced);
+                rooms[(size_t) i] = room;
                 if (!want_spec) continue;
+                if (spec_iso.enabled && g_rest.cfg.enabled && room > 2) {
+                    if (g_rest.propose(m.seq_tokens(a.seq), a.tok, room, drafts[(size_t) i]) > 0) {
+                        rest_used[(size_t) i] = 1;
+                        any = true;
+                        continue;
+                    }
+                }
                 if (g_suffix.cfg.enabled && g_suffix.cfg.try_before_dspark && room > 2) {
                     if (g_suffix.propose(a.seq, m.seq_tokens(a.seq), a.tok, std::min(room, g_spec_depth + 1),
                                          drafts[(size_t) i])) {
@@ -2855,9 +3003,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                             a.d_off += (long long) d.size();
                             a.d_acc += acc;
                             if (pld_used[(size_t) i]) g_suffix.record(a.seq, (int) d.size(), acc);
-                            a.cool = tried[(size_t) i] && !pld_used[(size_t) i] && d.empty();
+                            else if (rest_used[(size_t) i]) g_rest.record((int) d.size(), acc);
+                            a.cool = tried[(size_t) i] && !pld_used[(size_t) i] && !rest_used[(size_t) i] && d.empty();
                             a.got.assign(d.begin(), d.begin() + acc);
                             a.got.push_back(next);
+                            if (g_rest.cfg.enabled) g_rest.observe_emitted(a.seq, a.got.data(), (int) a.got.size());
                             std::reverse(a.got.begin(), a.got.end());
                             a.tok = a.got.back();
                             a.got.pop_back();
@@ -2874,6 +3024,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             a.t1 = now_ms();
             a.limit = a.r.max_new > 0 ? a.r.max_new : m.max_context() - (long long) a.r.ids.size();
             a.hold.init(a.r.hold_n, a.r.hold_end, a.r.hold_brake);
+            a.runaway.init(strata::ds4::s19::RunawayCfg::get(), a.r.ids.data(), a.r.ids.size());
             penalties(a.r);
             a.tok = m.sample(a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed, a.counter++);
         };
@@ -2894,8 +3045,11 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             if (a.P.done == a.r.ids.size()) start_answer(a);
         };
-        // a prompt whole in one piece joins the line ahead of the longer reads, behind the other one-piece prompts
-        const auto one_piece = [&](const Act* a) { return a->r.ids.size() - a->P.done <= read_piece; };
+        // a prompt whole in one piece (or short interactive <= short_prompt_max) joins ahead of longer reads
+        const auto one_piece = [&](const Act* a) {
+            const size_t rem = a->r.ids.size() > a->P.done ? a->r.ids.size() - a->P.done : 0u;
+            return rem <= read_piece || interleave.cfg.is_short_prompt(rem);
+        };
         const auto join_read = [&](Act* a) {
             if (!one_piece(a)) {
                 read_line.push_back(a);
@@ -3057,7 +3211,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                        no_pen_admit && r.ids.size() > a->P.done && (r.ids.size() - a->P.done <= pipe_pf_max);
             // Never run synchronous read_turn() inside admit() (kLine priority) while other prompts/answers are active,
             // preventing long/marked prompts (including CUA GENI with per-Act P.imgs) from starving queued/decoding agents!
-            if (!read_pieces && !defer_pipe_pf && read_line.empty() && acts.empty()) {
+            const size_t admit_rem = r.ids.size() > a->P.done ? r.ids.size() - a->P.done : 0u;
+            const bool chunk_for_interleave = interleave.should_chunk_admit(admit_rem, m.prompt_chunk());
+            if (!read_pieces && !chunk_for_interleave && !defer_pipe_pf && read_line.empty() && acts.empty()) {
                 read_turn(*a, r.ids.size(), false);
                 if (a->ended) {
                     in.forget(rid);
@@ -3221,6 +3377,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                 x->t1 = now_ms();
                                 x->limit = x->r.max_new > 0 ? x->r.max_new : m.max_context() - (long long) x->r.ids.size();
                                 x->hold.init(x->r.hold_n, x->r.hold_end, x->r.hold_brake);
+                                x->runaway.init(strata::ds4::s19::RunawayCfg::get(), x->r.ids.data(), x->r.ids.size());
                                 x->tok = toks[(size_t) samp_i++];
                                 pf_done.push_back(x);
                             } else if (sg.hit_cut) {
@@ -3397,7 +3554,19 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 read_line = std::move(rest);
             }
             Act* a = nullptr;
-            if (sched_srpt && read_line.size() > 1) {
+            int short_pick = -1;
+            if (interleave.cfg.enabled() && read_line.size() > 1) {
+                std::vector<size_t> rems;
+                rems.reserve(read_line.size());
+                for (const Act* cand : read_line) {
+                    rems.push_back(cand->r.ids.size() > cand->P.done ? cand->r.ids.size() - cand->P.done : 0u);
+                }
+                short_pick = interleave.pick_short_reader(rems);
+            }
+            if (short_pick >= 0) {
+                a = read_line[(size_t) short_pick];
+                read_line.erase(read_line.begin() + (long) short_pick);
+            } else if (sched_srpt && read_line.size() > 1) {
                 const double now = now_ms();
                 size_t bi = 0;
                 double bscore = 1e300;
@@ -3433,17 +3602,61 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                                    [](const std::unique_ptr<Act>& a) { return !a->reading; });
                 const bool ftf_ready = sched_ftf && answering && ftf_burst < ftf_max_burst &&
                                        std::any_of(read_line.begin(), read_line.end(), one_piece);
-                if (!read_line.empty() && (!answering || rounds >= read_rounds || ftf_ready)) {
+                bool has_long_r = false, has_short_r = false;
+                if (interleave.cfg.enabled()) {
+                    for (const Act* cand : read_line) {
+                        const size_t rem = cand->r.ids.size() > cand->P.done ? cand->r.ids.size() - cand->P.done : 0u;
+                        if (interleave.cfg.is_long_prefill(rem)) has_long_r = true;
+                        if (interleave.cfg.is_short_prompt(rem)) has_short_r = true;
+                    }
+                }
+                const auto turn_choice = interleave.choose_turn(
+                    !read_line.empty(), answering, has_long_r, has_short_r, rounds, read_rounds, ftf_ready);
+                if (turn_choice == strata::ds4::s19::TurnChoice::kPrefill) {
                     read_turn_next(answering);
                     rounds = 0;
                     if (answering) ++ftf_burst;
-                } else if (answering) {
+                } else if (turn_choice == strata::ds4::s19::TurnChoice::kDecode) {
                     round_turn();
                     ++rounds;
                     ftf_burst = 0;
                 }
                 settle();
             }, kTurn);
+        };
+        const auto exec_warm = [&](const std::string& wln) {
+            std::vector<int32_t> wids;
+            const std::string arg = wln.substr(5);
+            if (arg.rfind("ids_bin=", 0) == 0) (void) read_ids_bin(arg.substr(8), wids);
+            else wids = parse_ids(arg);
+            int dst_s = -1;
+            size_t restored = 0;
+            if (!quit && !interleave.quit_deferred && !wids.empty() && kv_host_cache.enabled() && acts.empty()) {
+                uint64_t best_u = UINT64_MAX;
+                for (int s = 0; s < nseq; ++s) {
+                    if (seq_rid[(size_t) s] >= 0) continue;
+                    if (seq_closed[(size_t) s] || seq_used[(size_t) s] < best_u) {
+                        best_u = seq_closed[(size_t) s] ? 0 : seq_used[(size_t) s];
+                        dst_s = s;
+                        if (seq_closed[(size_t) s]) break;
+                    }
+                }
+                if (dst_s >= 0) {
+                    pipe_drain();
+                    bind(dst_s);
+                    bool whole_w = false;
+                    std::vector<Pic> wpics;
+                    std::vector<strata::ds4::SlotPic> rpics;
+                    restored = kv_host_take(wids, wpics, 0, whole_w, rpics, nullptr, -1);
+                    if (restored > 0) {
+                        seq_closed[(size_t) dst_s] = false;
+                        m.seq_set_closed(dst_s, false);
+                        seq_used[(size_t) dst_s] = ++use_clock;
+                    }
+                }
+            }
+            std::printf("OK WARM %zu %d\n", restored, dst_s);
+            std::fflush(stdout);
         };
         // after every event: a STOP of a prompt waiting for its turn (ended now, the conversation before it kept), the
         // requests ended (their conversations to the requests waiting), then the next turn - or, none running, idle
@@ -3463,8 +3676,42 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 else finish_act(*a);
                 freed = true;
             }
+            bool woke_deferred = false;
+            if (!has_yielded_prefill()) {
+                if (interleave.quit_deferred) {
+                    quit = true;
+                    interleave.quit_deferred = false;
+                }
+                while (!deferred_warm.empty()) {
+                    std::string wln = std::move(deferred_warm.front());
+                    deferred_warm.pop_front();
+                    exec_warm(wln);
+                }
+                if (!deferred_vision.empty()) {
+                    std::vector<std::string> vbatch;
+                    while (!deferred_vision.empty()) {
+                        vbatch.push_back(std::move(deferred_vision.front()));
+                        deferred_vision.pop_front();
+                    }
+                    if (quit) {
+                        for (const std::string& vln : vbatch) {
+                            Req vr;
+                            if (parse_gen(vln, vr, true) && vr.rid >= 0) {
+                                std::printf("DONE %lld 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", vr.rid, vr.ids.size());
+                                std::fflush(stdout);
+                                in.forget(vr.rid);
+                            }
+                        }
+                    } else {
+                        for (auto it = vbatch.rbegin(); it != vbatch.rend(); ++it) {
+                            waiting.push_front(std::move(*it));
+                        }
+                        woke_deferred = true;
+                    }
+                }
+            }
             const bool woke_prefix = release_prefix_waiters();
-            if (freed || woke_prefix) admit_waiting();
+            if (freed || woke_prefix || woke_deferred) admit_waiting();
             if (!acts.empty()) {
                 queue_turn();
                 return;
@@ -3485,8 +3732,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             ++lines_taken;
             if (ln == "QUIT") {
                 pipe_drain();
-                quit = true;
                 in.stop_all.store(true);
+                if (interleave.should_defer_quit(has_yielded_prefill())) {
+                    interleave.quit_deferred = true;
+                } else {
+                    quit = true;
+                }
             } else if (ln.rfind("CLOSE ", 0) == 0 || ln.rfind("CLOSE_SLOT ", 0) == 0) {
                 const bool by_slot = ln.rfind("CLOSE_SLOT ", 0) == 0;
                 const long long id = std::atoll(ln.c_str() + (by_slot ? 11 : 6));
@@ -3514,42 +3765,20 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             } else if (ln.rfind("GEN ", 0) == 0 || ln.rfind("GENI ", 0) == 0 ||
                        ln.rfind("GENB ", 0) == 0 || ln.rfind("GENIB ", 0) == 0) {
                 settle_stop();   // (a request: the idle ends)
-                waiting.push_back(ln);
-                admit_waiting();
+                const bool is_vision = ln.rfind("GENI ", 0) == 0 || ln.rfind("GENIB ", 0) == 0;
+                if (is_vision && interleave.should_defer_vision(has_yielded_prefill())) {
+                    deferred_vision.push_back(ln);
+                } else {
+                    waiting.push_back(ln);
+                    admit_waiting();
+                }
             } else if (ln.rfind("WARM ", 0) == 0) {
                 // Pre-warm DS4SLOT2 Host-RAM L2 entry into an idle VRAM slot before user hits Enter (0 ms restore TTFT!)
-                std::vector<int32_t> wids;
-                const std::string arg = ln.substr(5);
-                if (arg.rfind("ids_bin=", 0) == 0) (void) read_ids_bin(arg.substr(8), wids);
-                else wids = parse_ids(arg);
-                int dst_s = -1;
-                size_t restored = 0;
-                if (!wids.empty() && kv_host_cache.enabled() && acts.empty()) {
-                    uint64_t best_u = UINT64_MAX;
-                    for (int s = 0; s < nseq; ++s) {
-                        if (seq_rid[(size_t) s] >= 0) continue;
-                        if (seq_closed[(size_t) s] || seq_used[(size_t) s] < best_u) {
-                            best_u = seq_closed[(size_t) s] ? 0 : seq_used[(size_t) s];
-                            dst_s = s;
-                            if (seq_closed[(size_t) s]) break;
-                        }
-                    }
-                    if (dst_s >= 0) {
-                        pipe_drain();
-                        bind(dst_s);
-                        bool whole_w = false;
-                        std::vector<Pic> wpics;
-                        std::vector<strata::ds4::SlotPic> rpics;
-                        restored = kv_host_take(wids, wpics, 0, whole_w, rpics, nullptr, -1);
-                        if (restored > 0) {
-                            seq_closed[(size_t) dst_s] = false;
-                            m.seq_set_closed(dst_s, false);
-                            seq_used[(size_t) dst_s] = ++use_clock;
-                        }
-                    }
+                if (interleave.should_defer_warm(has_yielded_prefill())) {
+                    deferred_warm.push_back(ln);
+                } else {
+                    exec_warm(ln);
                 }
-                std::printf("OK WARM %zu %d\n", restored, dst_s);
-                std::fflush(stdout);
             } else if (ln.rfind("REST_ADD ", 0) == 0) {
                 const std::string pth = ln.substr(9);
                 const bool ok_r = g_rest.static_sa.load_binary_file(pth, (size_t) g_rest.cfg.max_corpus);
