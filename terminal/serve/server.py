@@ -52,6 +52,15 @@ def _fast_json_loads(raw: bytes | str):
         except ValueError:
             pass
     return json.loads(raw)
+
+
+def _json_bytes(obj) -> bytes:
+    if _orjson is not None:
+        try:
+            return _orjson.dumps(obj)
+        except TypeError:
+            pass
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8")
 import math
 import os
 import platform
@@ -247,6 +256,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     card_roles_lines,
     conversation_cache_view,
     conversation_slots,
+    prompt_encoder_slots,
     cpu_isa_words,
     died_note,
     draft_costs_default,
@@ -311,6 +321,7 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
     SHARED_KEYS,
     SPLIT_KEYS,
     Server,
+    UnixServer,
     VISION_ON_DEMAND_BY_DEFAULT,
     VISION_RESERVE_MIB,
     _ON_DEMAND_NOT_WITH,
@@ -1053,6 +1064,9 @@ class StrataEngine:
         self.muse_engine = muse or muse_kind.is_muse_exe(exe)   # Muse Glimmer 30B (serve/muse_kind.py): the arch or program name says it
         self.dsv41_engine = dsv41_kind.is_dsv41_exe(exe)        # DeepSeek-V4.1-Flash-1214 (serve/dsv41_kind.py): direct GGUF + Engram + DSpark-3 + Vision
         self.dsv41_multi = 0                                     # READY ... multi=N: engine concurrent conversations (GEN rid=<id>)
+        self.dsv41_genb = bool(self.dsv41_engine and dsv41_kind.genb_supported(exe))
+        self.dsv41_rest_add = bool(self.dsv41_engine and dsv41_kind.rest_add_supported(exe))
+        self._last_rest_add = 0
         self.turn_id = dsv41_kind.fam.USER_TOKEN_ID if self.dsv41_engine else self.TURN_ID
         self._shape_muse = muse                               # restart() and the retries below build again from this instance
         self.stat = {}                   # the last request's STAT line (Ling / NemoChonk: lookahead hit rate, bytes per token, tok/s), see ling32_kind.parse_stat
@@ -1412,6 +1426,13 @@ class StrataEngine:
                 sample = parse_stage_in_flight_sample(line)
                 if sample is not None and self.proc is proc:
                     self.terminal_stage_sample = {**sample, "observed_monotonic": time.monotonic()}
+                continue
+            if line.startswith(("OK REST_ADD", "OK WARM")):
+                if line.startswith("OK REST_ADD ") and self.proc is proc:
+                    try:
+                        self._last_rest_add = int(line.split()[2])
+                    except (IndexError, ValueError):
+                        pass
                 continue
             if dsv41_multi and self._route_dsv41_multi(line, slot_q, slot_busy, dsv41_rids):
                 continue
@@ -1930,6 +1951,9 @@ class StrataEngine:
                 valid_mks = [int(x) for x in mks if isinstance(x, int) and not isinstance(x, bool) and x > 0]
                 if valid_mks:
                     keys += " marks=" + ",".join(str(x) for x in valid_mks)
+            tl = sampling.get("strata_dsv41_tail")
+            if isinstance(tl, int) and not isinstance(tl, bool) and tl > 0:
+                keys += f" tail={tl}"
             ck = sampling.get("prompt_cache_key")
             if isinstance(ck, str) and ck.strip():
                 keys += " cache_key=" + hashlib.sha256(ck.encode("utf-8")).hexdigest()[:24]
@@ -3320,6 +3344,36 @@ class StrataEngine:
                          "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
         return view
 
+    def _use_genb(self, n_ids: int) -> bool:
+        if not getattr(self, "dsv41_engine", False):
+            return False
+        raw = os.environ.get("STRATA_DS4_GENB", "").strip().lower()
+        if raw in ("0", "false", "no", "off"):
+            return False
+        enabled = True if raw in ("1", "true", "yes", "on") else bool(getattr(self, "dsv41_genb", False))
+        if not enabled:
+            return False
+        try:
+            min_toks = max(1, int(os.environ.get("STRATA_DS4_GENB_MIN_TOKS", "8192")))
+        except ValueError:
+            min_toks = 8192
+        return n_ids >= min_toks
+
+    def send_rest_add(self, bin_path: str) -> bool:
+        if not getattr(self, "dsv41_engine", False) or not getattr(self, "dsv41_rest_add", False):
+            return False
+        if not bin_path or any(c in bin_path for c in ("\n", "\r", " ")):
+            return False
+        if not self.alive() or self.proc is None or self.proc.stdin is None:
+            return False
+        try:
+            with self.wlock:
+                self.proc.stdin.write(f"REST_ADD {bin_path}\n")
+                self.proc.stdin.flush()
+            return True
+        except (OSError, ValueError):
+            return False
+
     def generate_dsv41_multi(self, ids, max_new, sampling, cancel, embeddings=None):
         """DeepSeek-V4.1-Flash-1214 `--parallel N` (READY ... multi=N): up to 128 conversations run at once in the engine.
         Every request carries `rid=<id>` in its GEN/GENI line; the engine tags lines with it (`T/PP/DONE/ERR <rid> ...`),
@@ -3333,6 +3387,7 @@ class StrataEngine:
         slot = rid = q = rid_map = None
         busy = claims = live_slots = used = held_slots = None
         done = sent = False
+        ids_bin = None
         setattr(cancel, "_strata_dsv41_last", None)
         self.progress, self.progress_ms, self.reused, self.prefill_tok_s_mean = None, 0, 0, None
         self.stat = {}
@@ -3385,7 +3440,13 @@ class StrataEngine:
                 dsv41=True,
             )
             line = f"{int(max_new)}{skeys} rid={rid}"
-            head = f"GENI {line} {embeddings}" if embeddings else f"GEN {line}"
+            if self._use_genb(len(ids)):
+                ids_bin = dsv41_kind.write_ids_bin(ids, tag=f"r{rid}")
+                wire_line = (f"GENIB {line} {embeddings} ids_bin={ids_bin}" if embeddings
+                             else f"GENB {line} ids_bin={ids_bin}")
+            else:
+                head = f"GENI {line} {embeddings}" if embeddings else f"GEN {line}"
+                wire_line = f"{head} {','.join(str(int(t)) for t in ids)}"
             now = time.time()
             live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
                     "state": "reading", "prompt_tokens": len(ids), "prompt_read": 0, "generated": 0,
@@ -3396,7 +3457,7 @@ class StrataEngine:
                 if slot < len(held_slots):
                     held_slots[slot] = []
                 used[slot] = now
-            self._send_for(born, f"{head} {','.join(str(int(t)) for t in ids)}")
+            self._send_for(born, wire_line)
             sent = True
             started = getattr(cancel, "_strata_queue_started", None)
             if started is not None:
@@ -3446,6 +3507,9 @@ class StrataEngine:
                 if line is None:
                     done = True
                     raise self._engine_died(born)
+                if ids_bin is not None:
+                    dsv41_kind.unlink_quiet(ids_bin)
+                    ids_bin = None
                 heard = time.monotonic()
                 beat = heard
                 if stall_state:
@@ -3507,6 +3571,9 @@ class StrataEngine:
                     done = True
                     raise ValueError(line[4:].strip())
         finally:
+            if ids_bin is not None:
+                dsv41_kind.unlink_quiet(ids_bin)
+                ids_bin = None
             if slot is not None:
                 if rid is not None and sent and not done:
                     if self.gen == born and self.alive() and self.proc is not None and self.can_stop:
@@ -3587,17 +3654,25 @@ class StrataEngine:
         self.lp_lines = LPLines(cancel)
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False), dsv41=getattr(self, 'dsv41_engine', False))} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False), dsv41=getattr(self, 'dsv41_engine', False))}"
+        skeys = self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False), dsv41=getattr(self, 'dsv41_engine', False))
+        ids_bin = None
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
-            head = "GEN 0 prefill=1"
-        line = f"{head} {','.join(str(int(t)) for t in ids)}\n"   # (a bad id stays the request's own ValueError)
+            line = f"GEN 0 prefill=1 {','.join(str(int(t)) for t in ids)}\n"
+        elif self._use_genb(len(ids)):
+            ids_bin = dsv41_kind.write_ids_bin(ids, tag="s0")
+            line = (f"GENIB {int(max_new)}{skeys} {embeddings} ids_bin={ids_bin}\n" if embeddings
+                    else f"GENB {int(max_new)}{skeys} ids_bin={ids_bin}\n")
+        else:
+            head = f"GENI {int(max_new)}{skeys} {embeddings}" if embeddings else f"GEN {int(max_new)}{skeys}"
+            line = f"{head} {','.join(str(int(t)) for t in ids)}\n"   # (a bad id stays the request's own ValueError)
         try:
             self.proc.stdin.write(line)
             self.proc.stdin.flush()
         except (OSError, ValueError, AttributeError, EngineDied):   # the pipe is gone: the engine died (not the client)
+            dsv41_kind.unlink_quiet(ids_bin)
+            ids_bin = None
             if getattr(self, "closing", False):         # #6055: or close() closed it (a write then raises ValueError)
                 raise EngineClosing("this instance is draining; retry against the next instance") from None
             raise self._engine_died(proc0) from None
@@ -3645,6 +3720,9 @@ class StrataEngine:
                 if line is None:
                     done = True
                     raise self._engine_died(proc0)
+                if ids_bin is not None:
+                    dsv41_kind.unlink_quiet(ids_bin)
+                    ids_bin = None
                 heard = time.monotonic()                  # any line is output: T, PP, RESUME, INFO ...
                 beat = heard
                 if stall_state:
@@ -3698,6 +3776,9 @@ class StrataEngine:
                     self._swallow_trailing_done(lines_q)  # an engine that ended the request on ERR may still print its DONE
                     raise ValueError(line[4:].strip())
         finally:
+            if ids_bin is not None:
+                dsv41_kind.unlink_quiet(ids_bin)
+                ids_bin = None
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
                 # the engine can be ended or restarted on another thread meanwhile: Engine.close() closes stdin (a
                 # write then raises ValueError) before it clears `proc` (None then) - the STOP has nobody to reach, and
@@ -6075,9 +6156,12 @@ class Service:
             from strata_tokenizer import PromptEncoder
             # one kept prompt per conversation the engine's cache can hold (--conversation-cache-slots); the
             # encoder's own default without that setting
-            slots = conversation_slots(engine)
+            slots = prompt_encoder_slots(engine)
             self.prompts = PromptEncoder(tokenizer, keep=slots) if slots is not None and slots > 0 \
                 else PromptEncoder(tokenizer)
+        self.http_keepalive: bool = os.environ.get("STRATA_HTTP_KEEPALIVE", "").strip().lower() in ("1", "true", "yes", "on")
+        self._rest_lock = threading.Lock()
+        self._rest_cache: dict = {}
 
     def set_family(self, family: str | None) -> None:
         """The model family (None: the Qwen form this server was written for)."""
@@ -7867,7 +7951,14 @@ class Service:
                 n = req["strata_prefix"].get("tokens", 0)
                 n = (n // chunk) * chunk if chunk > 0 else 0
                 req["strata_prefix"] = {"tokens": n} if n > 0 else {}
-        if req is not None and (self.dsv41 or self.family == "deepseek41") and not (had_images or gguf_images):
+        if isinstance(req, dict):
+            req.pop("strata_dsv41_shared", None)
+            req.pop("strata_dsv41_marks", None)
+            req.pop("strata_dsv41_tail", None)
+        if (isinstance(req, dict) and (self.dsv41 or self.family == "deepseek41")
+                and not getattr(self.engine, "split_engine", False)
+                and not (had_images or gguf_images)
+                and req.get("strata_checkpoint") is not False):
             explicit_shared = 0
             sp = req.get("strata_prefix")
             if isinstance(sp, dict) and isinstance(sp.get("tokens"), int) and sp["tokens"] > 0:
@@ -7875,11 +7966,19 @@ class Service:
             u_tid = getattr(self, "dsv41_user_token_id", None)
             if u_tid is None:
                 u_tid = dsv41_kind.user_token_id(self.tok)
-            sh_pos, mk_list = dsv41_kind.prefix_marks(ids, u_tid, explicit_shared=explicit_shared)
+            u_pos = (self.prompts.token_positions(ids, u_tid)
+                     if (u_tid is not None and not had_images and self.prompts is not None
+                         and hasattr(self.prompts, "token_positions"))
+                     else None)
+            sh_pos, mk_list, tl_pos = dsv41_kind.restore_hints(
+                ids, u_tid, explicit_shared=explicit_shared, pin_pos=explicit_shared, user_positions=u_pos,
+            )
             if sh_pos > 0:
                 req["strata_dsv41_shared"] = sh_pos
             if mk_list:
                 req["strata_dsv41_marks"] = mk_list
+            if tl_pos > 0:
+                req["strata_dsv41_tail"] = tl_pos
         if self.inkling:                       # the thinking level decides (a forced call skips the thinking)
             word, level = inkling_dialect.effort_of(kwargs)
             if isinstance(req, dict):
@@ -7889,6 +7988,25 @@ class Service:
         return ids, thinking_enabled(kwargs) and continuation_of(messages) != "answer", max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
+
+    def maybe_sync_rest_workspace(self, workspace: str | None, active_files: list[str] | None) -> int:
+        """Optionally tokenize allowlisted workspace active files and push `REST_ADD <bin>` to `strata-dsv41`."""
+        if not workspace or not active_files:
+            return 0
+        roots = dsv41_kind.allowed_rest_roots()
+        if not roots:
+            return 0
+        send_fn = getattr(self.engine, "send_rest_add", None)
+        if not callable(send_fn) or not getattr(self.engine, "dsv41_rest_add", False):
+            return 0
+        with self._rest_lock:
+            bin_path, n_toks = dsv41_kind.build_rest_corpus_bin(
+                self.tok, workspace, active_files, roots, cache_state=self._rest_cache,
+            )
+            if bin_path and n_toks > 0:
+                if send_fn(bin_path):
+                    return n_toks
+        return 0
 
     def resolve_prefix(self, spec, messages, tools, kwargs, ids, has_images=False) -> dict:
         """R1: `"strata_prefix"` marks the start of the prompt as a shared read-only prefix: a long document that many
@@ -9244,6 +9362,10 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                 "reply. Answer the user's original request in their language using the results already obtained. "
                 "Explain any gaps in the available evidence. Do not request or emit further tool calls."})
             yield "mcp", {"event": "limit", "max_rounds": max_rounds}
+        if isinstance(sampling, dict):
+            sampling.pop("strata_dsv41_shared", None)
+            sampling.pop("strata_dsv41_marks", None)
+            sampling.pop("strata_dsv41_tail", None)
         try:
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, cancel=cancel)
         except ClientGone:                                      # #1999: the client left while a picture was prepared
@@ -9603,7 +9725,8 @@ def _anthropic_disable_thinking_kwargs(kw: dict) -> dict:
 def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
         timeout = PEER_STALL_S
-        protocol_version = "HTTP/1.0"                       # non-SSE stays HTTP/1.0; _sse() upgrades per-response to HTTP/1.1 chunked (#8121)
+        KEEPALIVE_TIMEOUT_S = 30.0
+        protocol_version = "HTTP/1.0"                       # non-SSE stays HTTP/1.0 unless keep-alive negotiated; _sse() uses HTTP/1.1 chunked (#8121)
 
         record = None                                       # #332: this request's monitor record, if kept
         watch_done = None                                   # #430 #431: stops this request's disconnect watcher
@@ -9611,13 +9734,55 @@ def make_handler(svc: Service):
         body_read = False                                   # whether a handler took this request's body
         DRAIN_SECONDS = 5                                   # the longest an unread body is read and dropped
 
+        def setup(self):
+            self._is_unix = not isinstance(self.client_address, tuple) or len(self.client_address) < 2
+            if self._is_unix:
+                self.client_address = ("127.0.0.1", 0)
+            super().setup()
+            if not self._is_unix:
+                try:
+                    if self.connection.family in (socket.AF_INET, socket.AF_INET6):
+                        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+
         def log_message(self, fmt, *args):
             pass
 
+        def parse_request(self):
+            ok = super().parse_request()
+            if ok and self.timeout:
+                try:
+                    self.connection.settimeout(self.timeout)
+                except OSError:
+                    pass
+            return ok
+
+        def _wants_keepalive(self, code: int = 200) -> bool:
+            if getattr(self, "_sse_writer", None) is not None or getattr(self, "_force_close", False):
+                return False
+            if code >= 400:
+                return False
+            if getattr(self, "request_version", "HTTP/1.0") < "HTTP/1.1":
+                return False
+            if getattr(self, "command", None) not in ("GET", "HEAD", "OPTIONS", "DELETE") and not self.body_read:
+                return False
+            hdrs = getattr(self, "headers", None)
+            if hdrs is None:
+                return False
+            conn = (hdrs.get("Connection") or "").lower()
+            if "close" in conn:
+                return False
+            return ("keep-alive" in conn) or bool(getattr(svc, "http_keepalive", False))
+
         def handle_one_request(self):
             self.answer_started = False
+            self.body_read = False
             self._sse_writer = None
             self._raw_wfile = None
+            self._keepalive = False
+            self._force_close = False
+            self.protocol_version = "HTTP/1.0"
             try:
                 super().handle_one_request()
             finally:
@@ -9631,9 +9796,22 @@ def make_handler(svc: Service):
                     self._raw_wfile = None
                     self.protocol_version = "HTTP/1.0"
                 self._drain_body()
+                if self._keepalive and not self.close_connection:
+                    self.protocol_version = "HTTP/1.0"
+                    try:
+                        idle_s = min(self.KEEPALIVE_TIMEOUT_S, self.timeout) if self.timeout else self.KEEPALIVE_TIMEOUT_S
+                        self.connection.settimeout(idle_s)
+                    except OSError:
+                        self.close_connection = True
+                else:
+                    self.close_connection = True
 
         def send_response(self, code, message=None):
             self.answer_started = True                 # a malformed-request answer can only replace one not yet begun
+            if getattr(self, "_sse_writer", None) is None and self.protocol_version != "HTTP/1.1" and self._wants_keepalive(code):
+                self._keepalive = True
+                self.protocol_version = "HTTP/1.1"
+                self.close_connection = False
             super().send_response(code, message)
 
         def _chunked(self) -> bool:
@@ -9742,6 +9920,8 @@ def make_handler(svc: Service):
             if not super().parse_request():
                 return False
             host = self.headers.get("Host")
+            if getattr(self, "_is_unix", False) and (not host or host.lower() in ("localhost", "127.0.0.1", "unix")):
+                return True
             if svc.api_key or host_allowed(host, svc.host_names, "*" in svc.allowed_hosts):
                 return True
             print(f"[strata] refused a request for Host {host!r} from {self.client_address[0]}: not a name this server "
@@ -9779,11 +9959,15 @@ def make_handler(svc: Service):
             return False
 
         def end_headers(self):
-            # HTTP/1.0 without keep-alive: the server closes the connection after every response.  Say so, or a
-            # client that pools connections (.NET's SocketsHttpHandler) can put its next request on this socket
-            # before the close reaches it, and that request fails with "response ended prematurely" without the
-            # server ever reading it (a .NET agent app, 2026-10-03: 25 of ~1000 requests, 1-24 ms after the previous answer).
-            self.send_header("Connection", "close")
+            has_conn = any(h.lower().startswith(b"connection:") for h in getattr(self, "_headers_buffer", ()))
+            if getattr(self, "_keepalive", False) and getattr(self, "_sse_writer", None) is None and not self.close_connection:
+                if not has_conn:
+                    self.send_header("Connection", "keep-alive")
+                    self.send_header("Keep-Alive", f"timeout={int(self.KEEPALIVE_TIMEOUT_S)}, max=1000")
+            elif not has_conn:
+                # HTTP/1.0 or SSE without keep-alive: close after this response and advertise it explicitly so pooled
+                # clients (.NET SocketsHttpHandler) never reuse a closing socket.
+                self.send_header("Connection", "close")
             super().end_headers()
 
         def _watch_client(self, cancel: threading.Event) -> None:
@@ -9860,7 +10044,7 @@ def make_handler(svc: Service):
                 error = {**obj["error"], "type": anthropic_error_type(code, obj["error"].get("type"))}
                 obj = {"type": "error", **obj, "error": error, "request_id": request_id}
                 headers = {**(headers or {}), "request-id": request_id}
-            body = json.dumps(obj, ensure_ascii=False).encode()
+            body = _json_bytes(obj)
             if self.record is not None:
                 if len(body) > 1_048_576:
                     raw = body[:1_048_576].decode("utf-8", errors="replace")
@@ -10520,6 +10704,22 @@ def make_handler(svc: Service):
                                                                  code="model_not_found")
                                        if path == "/v1/responses" else {"error": model_err})
                             return
+                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                    req.pop("_strata_rest_workspace", None)
+                    req.pop("_strata_rest_active_files", None)
+                    r_ws, r_files = dsv41_kind.sanitize_rest_headers(
+                        self.headers.get("X-Strata-Workspace"),
+                        self.headers.get("X-Strata-Active-Files"),
+                    )
+                    if r_ws is not None:
+                        req["_strata_rest_workspace"] = r_ws
+                    if r_files:
+                        req["_strata_rest_active_files"] = r_files
+                    if r_ws and r_files and hasattr(svc, "maybe_sync_rest_workspace"):
+                        try:
+                            svc.maybe_sync_rest_workspace(r_ws, r_files)
+                        except Exception:
+                            pass
                 if path in ("/completion", "/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     self.record = svc.begin_request(path, req)
                 if path == "/v1/responses":
@@ -10807,6 +11007,8 @@ def make_handler(svc: Service):
 
         def _sse(self):
             self._note(http_status=200)
+            self._keepalive = False
+            self._force_close = True
             self.protocol_version = "HTTP/1.1"
             self.close_connection = True
             self.send_response(200)
@@ -11011,9 +11213,9 @@ def make_handler(svc: Service):
                         tail = {"id": c["id"], "object": c["object"], "created": c["created"], "model": c["model"],
                                 "choices": [], "usage": c["usage"]}
                         for part in (head, tail):
-                            self.wfile.write(b"data: " + json.dumps(part, ensure_ascii=False).encode() + b"\n\n")
+                            self.wfile.write(b"data: " + _json_bytes(part) + b"\n\n")
                     else:
-                        self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                        self.wfile.write(b"data: " + _json_bytes(c) + b"\n\n")
                     self.wfile.flush()
                 self.wfile.write(b"data: [DONE]\n\n")
             except OSError as e:
@@ -11061,7 +11263,7 @@ def make_handler(svc: Service):
             try:
                 for e in events:
                     self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
-                                     json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                                     _json_bytes(e) + b"\n\n")
                     self.wfile.flush()
             except OSError:
                 self._note(outcome="disconnected")
@@ -11147,7 +11349,7 @@ def make_handler(svc: Service):
 
             def send(e):
                 self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
-                                 json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                                 _json_bytes(e) + b"\n\n")
 
             try:
                 for e in items:
@@ -11416,7 +11618,7 @@ def make_handler(svc: Service):
                     else:
                         name, e = item
                         self.wfile.write(f"event: {name}\n".encode() + b"data: " +
-                                         json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                                         _json_bytes(e) + b"\n\n")
                         last_ping = time.monotonic()
                     self.wfile.flush()
             except OSError as e:
@@ -11637,6 +11839,18 @@ def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
     httpd.svc = svc
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd
+
+
+def serve_uds(svc: Service, uds_path: str | os.PathLike):
+    """Start an optional local POSIX Unix Domain Socket HTTP listener (`--uds`) for zero-TCP-stack local IPC."""
+    if UnixServer is None:
+        raise RuntimeError("Unix domain sockets are not supported on this platform")
+    svc.host_names = host_names_for("127.0.0.1", svc.allowed_hosts, svc.trusted_origins)
+    svc.start_telemetry()
+    uds = UnixServer(str(uds_path), make_handler(svc))
+    uds.svc = svc
+    threading.Thread(target=uds.serve_forever, daemon=True, name="strata-uds").start()
+    return uds
 
 
 def refresh_qwen4_gguf_profile(cfg: dict, env: dict) -> None:
@@ -12185,6 +12399,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="the mock engine's answer (default: a short greeting); given more than once, requests get "
                          "them in turn and the last one repeats")
     ap.add_argument("--port", type=int, default=8095)
+    ap.add_argument("--uds", default=None,
+                    help="optional POSIX Unix domain socket path for zero-TCP local IPC (or STRATA_UDS)")
+    ap.add_argument("--http-keepalive", action="store_true",
+                    help="enable HTTP/1.1 Keep-Alive on non-SSE routes by default (or STRATA_HTTP_KEEPALIVE=1)")
     ap.add_argument("--ready-file", help="write a JSON instance record once the API is bound and model state is known")
     ap.add_argument("--owner-fd", type=int, help=argparse.SUPPRESS)
     ap.add_argument("--shutdown-timeout", type=float, default=None,
@@ -12839,7 +13057,19 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
               f"chat: {', '.join(hub.servers)}", flush=True)
         hub.start()
         atexit.register(hub.close)                      # the servers Strata started end with it
+    if a.http_keepalive or cfg.get("http_keepalive") is True:
+        svc.http_keepalive = True
     httpd = serve(svc, host=a.host, port=a.port)
+    uds_path = a.uds or cfg.get("uds") or os.environ.get("STRATA_UDS", "").strip() or None
+    uds_httpd = None
+    if uds_path:
+        try:
+            uds_httpd = serve_uds(svc, uds_path)
+            print(f"[strata] Unix socket ready: unix://{uds_path} (mode 0600)", flush=True)
+        except OSError as e:
+            httpd.shutdown()
+            httpd.server_close()
+            raise SystemExit(f"[strata] could not bind --uds {uds_path}: {e}")
     bound_port = httpd.server_address[1]               # --port 0: report the port the OS actually assigned
     svc.start_idle_unload()
     svc.start_vision_idle()
@@ -12915,7 +13145,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             # #6055: without --shutdown-timeout there is no wait, but a request that arrives while the engine closes is
             # still refused (503 server_draining, retry elsewhere) instead of being accepted and cut off with 0 tokens
             svc.begin_drain()
-        closers =[httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
+        closers = [httpd.shutdown, uds_httpd.shutdown if uds_httpd is not None else None,
+                   uds_httpd.server_close if uds_httpd is not None else None,
+                   getattr(engine, "close", None), vision.shutdown if vision else None,
                    hub.close if hub is not None else None]
         try:
             for close in filter(None, closers):

@@ -68,6 +68,48 @@ class Server(ThreadingHTTPServer):
         super().server_close()
 
 
+if hasattr(socket, "AF_UNIX") and hasattr(socketserver, "UnixStreamServer"):
+    class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        """Threaded HTTP server over a local POSIX Unix Domain Socket (--uds)."""
+
+        daemon_threads = True
+        request_queue_size = Server.request_queue_size
+
+        def server_bind(self):
+            import stat
+            p = Path(self.server_address)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if p.exists() or p.is_symlink():
+                st = p.lstat()
+                if not stat.S_ISSOCK(st.st_mode):
+                    raise OSError(f"refusing to replace non-socket path: {p}")
+                p.unlink()
+            super().server_bind()
+            try:
+                os.chmod(p, 0o600)
+            except OSError:
+                pass
+            self.server_name = "localhost"
+            self.server_port = 0
+
+        def handle_error(self, request, client_address):
+            if not isinstance(sys.exc_info()[1], ConnectionError):
+                super().handle_error(request, client_address)
+
+        def server_close(self):
+            import stat
+            path = self.server_address
+            super().server_close()
+            try:
+                p = Path(path)
+                if p.exists() and stat.S_ISSOCK(p.lstat().st_mode):
+                    p.unlink()
+            except OSError:
+                pass
+else:
+    UnixServer = None
+
+
 def warn_tight_ram(arena_mib) -> None:
     """The model's experts live in RAM (INFO arena_mib, engine 0.1.10+).  With less than ~6 GB left beside them for the
     system, the engine and this server, Linux ends the engine mid-answer when memory runs out (issue #27) and Windows

@@ -22,6 +22,7 @@ if sys.platform == "win32":
 
 import bisect
 import json
+import os
 import pathlib
 import sys
 import threading
@@ -619,19 +620,141 @@ class PromptEncoder:
     `max_special_len`.
     """
 
-    def __init__(self, tok, keep: int = 4):
-        self.tok, self.keep = tok, keep
+    _MILESTONES = (
+        256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288,
+        16384, 24576, 32768, 49152, 65536, 98304, 131072, 196608, 262144,
+        393216, 524288, 786432, 1048576, 1572864, 2097152, 3145728, 4194304, 8388608,
+    )
+    _ANCHOR_WIN = 128
+
+    @staticmethod
+    def _default_max_bytes() -> int:
+        raw = os.environ.get("STRATA_PROMPT_CACHE_MIB", "").strip()
+        if raw:
+            try:
+                mib = int(raw)
+                return max(0, mib) << 20
+            except ValueError:
+                pass
+        return 512 << 20
+
+    @staticmethod
+    def _entry_bytes(entry) -> int:
+        return len(entry[0]) + 16 * len(entry[2]) + 16 * len(entry[3])
+
+    @staticmethod
+    def _scan_token_positions(ids: list[int], target_id: int, start: int = 0, stop: int | None = None) -> list[int]:
+        end = len(ids) if stop is None else min(len(ids), stop)
+        out: list[int] = []
+        idx = ids.index
+        pos = start
+        while pos < end:
+            try:
+                pos = idx(target_id, pos, end)
+            except ValueError:
+                break
+            out.append(pos)
+            pos += 1
+        return out
+
+    def __init__(self, tok, keep: int = 4, max_bytes: int | None = None):
+        self.tok, self.keep = tok, max(1, int(keep))
+        self.max_bytes = self._default_max_bytes() if max_bytes is None else max(0, int(max_bytes))
         # (text, plain spans, ids, mark ends, mark counts)
         self.entries: list[tuple[str, tuple, list[int], list[int], list[int]]] = []
+        self._index: dict[tuple[int, int], list[int]] = {}
+        self._token_pos: dict[int, dict[int, list[int]]] = {}
+        self._tracked_ids: set[int] = set()
+        self._tls = threading.local()
         self.lock = threading.Lock()
         self._cold_lock = threading.Lock()
         self.last_reused = 0                            # characters taken from an earlier prompt (for tests)
 
-    def _find_best(self, entries, text: str, plain: tuple, margin: int):
+    def _rebuild_index_locked(self) -> None:
+        if self.max_bytes > 0 and len(self.entries) > 1:
+            kept = []
+            total = 0
+            for e in self.entries:
+                eb = self._entry_bytes(e)
+                if kept and total + eb > self.max_bytes:
+                    continue
+                kept.append(e)
+                total += eb
+            self.entries = kept
+        idx_map: dict[tuple[int, int], list[int]] = {}
+        ms = self._MILESTONES
+        win = self._ANCHOR_WIN
+        live_ids: set[int] = set()
+        for i, e in enumerate(self.entries):
+            live_ids.add(id(e[2]))
+            s = e[0]
+            n = len(s)
+            if n < ms[0]:
+                continue
+            j = bisect.bisect_right(ms, n) - 1
+            lo_j = max(0, j - 2)
+            for k in range(j, lo_j - 1, -1):
+                m = ms[k]
+                key = (m, hash(s[m - win:m]))
+                bucket = idx_map.get(key)
+                if bucket is None:
+                    idx_map[key] = [i]
+                else:
+                    bucket.append(i)
+        self._index = idx_map
+        if self._token_pos:
+            for dead in [k for k in self._token_pos if k not in live_ids]:
+                self._token_pos.pop(dead, None)
+
+    def _find_best(self, entries, text: str, plain: tuple, margin: int, index=None):
         src, cut_k = None, -1
         n_text = len(text)
+        if not entries:
+            return src, cut_k
         # Early-exit on large prompts once a kept entry leaves <= 2048 chars to encode.
         good_enough = n_text - 2048 if n_text > 8192 else n_text
+        if index is not None and len(entries) > 8 and n_text >= self._MILESTONES[0]:
+            ms = self._MILESTONES
+            win = self._ANCHOR_WIN
+            checked: set[int] = set()
+            j = bisect.bisect_right(ms, n_text) - 1
+            for mk in range(j, -1, -1):
+                m = ms[mk]
+                if src is not None and src[3][cut_k] >= m:
+                    break
+                bucket = index.get((m, hash(text[m - win:m])))
+                if not bucket:
+                    continue
+                cap = 8 if len(bucket) <= 8 else 4
+                seen_in_bucket = 0
+                for idx in bucket:
+                    if idx in checked or idx >= len(entries):
+                        continue
+                    checked.add(idx)
+                    e = entries[idx]
+                    same = plain_agree_until(e[1], plain, common_prefix_len(e[0], text))
+                    k = bisect.bisect_right(e[3], same - margin) - 1
+                    if k >= 0 and (src is None or e[3][k] > src[3][cut_k]):
+                        src, cut_k = e, k
+                        if e[3][k] >= good_enough:
+                            return src, cut_k
+                    seen_in_bucket += 1
+                    if seen_in_bucket >= cap:
+                        break
+            # Fallback: inspect a few most recent entries (or all if small) when no milestone hit matched.
+            fallback_cap = len(entries) if len(entries) <= 16 else 4
+            for idx in range(fallback_cap):
+                if idx in checked:
+                    continue
+                e = entries[idx]
+                same = plain_agree_until(e[1], plain, common_prefix_len(e[0], text))
+                k = bisect.bisect_right(e[3], same - margin) - 1
+                if k >= 0 and (src is None or e[3][k] > src[3][cut_k]):
+                    src, cut_k = e, k
+                    if e[3][k] >= good_enough:
+                        return src, cut_k
+            return src, cut_k
+
         for e in entries:
             same = plain_agree_until(e[1], plain, common_prefix_len(e[0], text))
             k = bisect.bisect_right(e[3], same - margin) - 1   # the last boundary c with c <= same - margin
@@ -645,8 +768,9 @@ class PromptEncoder:
         plain = tuple(sorted(plain))
         with self.lock:
             entries = self.entries                      # replaced, never changed in place
+            index = self._index
         margin = max(1, self.tok.max_special_len - 1)
-        src, cut_k = self._find_best(entries, text, plain, margin)
+        src, cut_k = self._find_best(entries, text, plain, margin, index)
         # If a large prompt misses (or leaves a large uncached suffix), serialize the cold prefix encode so
         # concurrent requests sharing a large prefix encode it once instead of redundantly under the GIL.
         need_cold = len(text) > 8192 and (src is None or (len(text) - src[3][cut_k]) > 8192)
@@ -654,7 +778,8 @@ class PromptEncoder:
             with self._cold_lock:
                 with self.lock:
                     entries = self.entries
-                src, cut_k = self._find_best(entries, text, plain, margin)
+                    index = self._index
+                src, cut_k = self._find_best(entries, text, plain, margin, index)
                 if src is None or (len(text) - src[3][cut_k]) > 8192:
                     return self._encode_with(text, plain, store, src, cut_k)
         return self._encode_with(text, plain, store, src, cut_k)
@@ -664,6 +789,8 @@ class PromptEncoder:
             ids, marks = self.tok.encode_marked(text, parse_special=True, plain=plain)
             ends, counts = [m[0] for m in marks], [m[1] for m in marks]
             self.last_reused = 0
+            reuse_n = 0
+            tail = ids
         else:
             c, n = src[3][cut_k], src[4][cut_k]
             rest = tuple((max(x - c, 0), y - c) for x, y in plain if y > c)
@@ -672,19 +799,77 @@ class PromptEncoder:
             ends = src[3][:cut_k + 1] + [c + m[0] for m in marks]
             counts = src[4][:cut_k + 1] + [n + m[1] for m in marks]
             self.last_reused = c
+            reuse_n = n
+
+        pos_map: dict[int, list[int]] = {}
+        with self.lock:
+            tracked = tuple(self._tracked_ids)
+            src_pos_map = self._token_pos.get(id(src[2])) if src is not None else None
+        if tracked:
+            for tid in tracked:
+                if src_pos_map is not None and tid in src_pos_map:
+                    prev = src_pos_map[tid]
+                    cut_i = bisect.bisect_left(prev, reuse_n)
+                    tpos = self._scan_token_positions(tail, tid)
+                    pos_map[tid] = prev[:cut_i] + [reuse_n + p for p in tpos]
+                else:
+                    pos_map[tid] = self._scan_token_positions(ids, tid)
+
         if not store:
+            self._tls.last_ret = (ids, len(ids), pos_map, None)
             return ids
-        # every rendered prompt starts with the template's header, so sharing a special boundary does not make two
-        # prompts one conversation: only the entry whose text is mostly reused is replaced
-        old = src if src is not None and 2 * src[3][cut_k] > len(src[0]) else None
+        # Only replace `src` when the new prompt truly continues `src` (matches `src` up to at most a short trailing
+        # open-turn tail), so concurrent sibling agents sharing a large system prompt (>50% of Turn 1) never evict each other.
+        old = None
+        if src is not None:
+            c = src[3][cut_k]
+            src_len = len(src[0])
+            tail_tol = min(64, max(self.tok.max_special_len, src_len // 4))
+            req = max(1, src_len - tail_tol)
+            if 2 * c > src_len and len(text) >= req:
+                if c >= req or (
+                    text[req - 1] == src[0][req - 1]
+                    and src[0][c:req] == text[c:req]
+                    and plain_agree_until(src[1], plain, req) >= req
+                ):
+                    old = src
         with self.lock:
             self.entries = [(text, plain, ids, ends, counts)] + [e for e in self.entries if e is not old][:self.keep - 1]
-        return list(ids)
+            if pos_map:
+                self._token_pos[id(ids)] = pos_map
+            self._rebuild_index_locked()
+        ret = list(ids)
+        self._tls.last_ret = (ret, len(ret), pos_map, id(ids))
+        return ret
+
+    def token_positions(self, ids: list[int], target_id: int) -> list[int]:
+        """Return all indices where `ids[i] == target_id`, reusing incrementally maintained positions when available."""
+        if not ids:
+            return []
+        target_id = int(target_id)
+        last = getattr(self._tls, "last_ret", None)
+        if last is not None and last[0] is ids and last[1] == len(ids):
+            pos_map = last[2]
+            entry_key = last[3]
+            cached = pos_map.get(target_id)
+            if cached is not None:
+                return list(cached)
+            found = self._scan_token_positions(ids, target_id)
+            pos_map[target_id] = found
+            with self.lock:
+                self._tracked_ids.add(target_id)
+                if entry_key is not None and any(id(e[2]) == entry_key for e in self.entries):
+                    self._token_pos.setdefault(entry_key, {})[target_id] = found
+            return list(found)
+        with self.lock:
+            self._tracked_ids.add(target_id)
+        return self._scan_token_positions(ids, target_id)
 
     def forget(self, ids: list[int]) -> None:
         """The prompt with these ids was refused: it is not kept."""
         with self.lock:
             self.entries = [e for e in self.entries if e[2] != ids]
+            self._rebuild_index_locked()
 
 
 # ------------------------------------------------------------------ the pack's tokenizer/ directory
