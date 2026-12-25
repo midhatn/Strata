@@ -1296,10 +1296,17 @@ __global__ void __launch_bounds__(128, 3) indexer_m8n8k4_regkey_kernel(
     const int nt = t_end - t0;
     if (nt <= 0) return;
 
+    int ln_max = 0;
+    for (int rt = 0; rt < nt; ++rt) {
+        int ln_r, lk_r;
+        rows_at(lim, t0 + rt, ln_r, lk_r);
+        if (ln_r > ln_max) ln_max = ln_r;
+    }
+
     uint4 kb[16];
     float my_ksc = 0.0f;
     const bool key_in_bounds = (key_idx < n);
-    if (key_in_bounds) {
+    if (key_in_bounds && key_idx < ln_max) {
         const uint8_t* kr = kv_row_ptr(kc, kc_pfx, kc_pfx_n, key_idx, kv_row_bytes(kKvFp4p, HD));
         const uint32_t sc4 = ld_cs_u32(kr + 64);
         const uint32_t emax = max(max(sc4 & 0xffu, (sc4 >> 8) & 0xffu),
@@ -6257,7 +6264,7 @@ sparse_attn_v8_h32_kernel(const float* __restrict__ q, const uint16_t* __restric
     __shared__ uint32_t sm_e4m3[256];
     __shared__ __align__(16) __half Ps[32][24];
     __shared__ float qf[32], m_run[32], den[32], ts[32];
-    __shared__ int tile_sel[BK];
+    __shared__ int tile_sel[2][BK];
 
     const int tid = (int) threadIdx.x;
     const int wp = tid >> 5, lane = tid & 31;
@@ -6361,13 +6368,13 @@ sparse_attn_v8_h32_kernel(const float* __restrict__ q, const uint16_t* __restric
     const int sr = tid >> 5, seg = tid & 31;
     const __half2 h1024 = __float2half2_rn(1024.0f);
     struct Raw16 { uint4 a[2]; uint32_t sc; int kind; };
-    auto load_sel = [&](int t0, int nt) {
+    auto load_sel = [&](int t0, int nt, int sbuf) {
         if (tid < nt) {
             const int jg = r_beg + t0 + tid;
-            tile_sel[tid] = (jg >= n_win) ? sl[jg - n_win] : -1;
+            tile_sel[sbuf][tid] = (jg >= n_win) ? sl[jg - n_win] : -1;
         }
     };
-    auto fetch16 = [&](int t0, int nt, Raw16& r) {
+    auto fetch16 = [&](int t0, int nt, int sbuf, Raw16& r) {
         if (sr >= nt) { r.kind = 0; return; }
         const int jg = r_beg + t0 + sr;
         if (jg < n_win) {
@@ -6376,7 +6383,7 @@ sparse_attn_v8_h32_kernel(const float* __restrict__ q, const uint16_t* __restric
             r.a[0] = ld_cs_u4(src + 0);
             r.a[1] = ld_cs_u4(src + 1);
         } else {
-            const uint8_t* rr = kv_row_ptr(ckv, ckv_pfx, ckv_pfx_n, tile_sel[sr], crow);
+            const uint8_t* rr = kv_row_ptr(ckv, ckv_pfx, ckv_pfx_n, tile_sel[sbuf][sr], crow);
             r.kind = 2;
             const uint2 c2 = ld_cs_u2(rr + seg * 8);
             r.a[0].x = c2.x;
@@ -6415,17 +6422,20 @@ sparse_attn_v8_h32_kernel(const float* __restrict__ q, const uint16_t* __restric
         }
     };
 
-    load_sel(0, min(BK, n_loc));
+    int sbuf = 0;
+    load_sel(0, min(BK, n_loc), 0);
     __syncthreads();
     Raw16 cur;
-    fetch16(0, min(BK, n_loc), cur);
+    fetch16(0, min(BK, n_loc), 0, cur);
 
     for (int t0 = 0; t0 < n_loc; t0 += BK) {
         const int nt = min(BK, n_loc - t0);
+        const int nbuf = sbuf ^ 1;
         store16(cur);
-        if (t0 + BK < n_loc) load_sel(t0 + BK, min(BK, n_loc - (t0 + BK)));
+        if (t0 + BK < n_loc) load_sel(t0 + BK, min(BK, n_loc - (t0 + BK)), nbuf);
         __syncthreads();
-        if (t0 + BK < n_loc) fetch16(t0 + BK, min(BK, n_loc - (t0 + BK)), cur);
+        if (t0 + BK < n_loc) fetch16(t0 + BK, min(BK, n_loc - (t0 + BK)), nbuf, cur);
+        sbuf = nbuf;
 
         // Phase 1: QK^T (2 independent accumulators sh+sl_acc per warp, 1x KVs read)
         {
@@ -6588,7 +6598,7 @@ sparse_attn_v8_h16_kernel(const float* __restrict__ q, const uint16_t* __restric
     __shared__ uint32_t sm_e4m3[256];
     __shared__ __align__(16) __half Ps[16][36];
     __shared__ float qf[16], m_run[16], den[16], ts[16];
-    __shared__ int tile_sel[BK];
+    __shared__ int tile_sel[2][BK];
 
     const int tid = (int) threadIdx.x;
     const int wp = tid >> 5, lane = tid & 31;
@@ -6690,13 +6700,13 @@ sparse_attn_v8_h16_kernel(const float* __restrict__ q, const uint16_t* __restric
     const int sr = tid >> 4, seg = tid & 15;
     const __half2 h1024 = __float2half2_rn(1024.0f);
     struct Raw32 { uint4 a[4]; uint32_t sc16; int kind; };
-    auto load_sel = [&](int t0, int nt) {
+    auto load_sel = [&](int t0, int nt, int sbuf) {
         if (tid < nt) {
             const int jg = r_beg + t0 + tid;
-            tile_sel[tid] = (jg >= n_win) ? sl[jg - n_win] : -1;
+            tile_sel[sbuf][tid] = (jg >= n_win) ? sl[jg - n_win] : -1;
         }
     };
-    auto fetch32 = [&](int t0, int nt, Raw32& r) {
+    auto fetch32 = [&](int t0, int nt, int sbuf, Raw32& r) {
         if (sr >= nt) { r.kind = 0; return; }
         const int jg = r_beg + t0 + sr;
         if (jg < n_win) {
@@ -6707,7 +6717,7 @@ sparse_attn_v8_h16_kernel(const float* __restrict__ q, const uint16_t* __restric
             r.a[2] = ld_cs_u4(src + 2);
             r.a[3] = ld_cs_u4(src + 3);
         } else {
-            const uint8_t* rr = kv_row_ptr(ckv, ckv_pfx, ckv_pfx_n, tile_sel[sr], crow);
+            const uint8_t* rr = kv_row_ptr(ckv, ckv_pfx, ckv_pfx_n, tile_sel[sbuf][sr], crow);
             r.kind = 2;
             r.a[0] = ld_cs_u4(rr + seg * 16);
             r.sc16 = ld_cs_u16(rr + 256 + seg * 2);
@@ -6747,17 +6757,20 @@ sparse_attn_v8_h16_kernel(const float* __restrict__ q, const uint16_t* __restric
         }
     };
 
-    load_sel(0, min(BK, n_loc));
+    int sbuf = 0;
+    load_sel(0, min(BK, n_loc), 0);
     __syncthreads();
     Raw32 cur;
-    fetch32(0, min(BK, n_loc), cur);
+    fetch32(0, min(BK, n_loc), 0, cur);
 
     for (int t0 = 0; t0 < n_loc; t0 += BK) {
         const int nt = min(BK, n_loc - t0);
+        const int nbuf = sbuf ^ 1;
         store32(cur);
-        if (t0 + BK < n_loc) load_sel(t0 + BK, min(BK, n_loc - (t0 + BK)));
+        if (t0 + BK < n_loc) load_sel(t0 + BK, min(BK, n_loc - (t0 + BK)), nbuf);
         __syncthreads();
-        if (t0 + BK < n_loc) fetch32(t0 + BK, min(BK, n_loc - (t0 + BK)), cur);
+        if (t0 + BK < n_loc) fetch32(t0 + BK, min(BK, n_loc - (t0 + BK)), nbuf, cur);
+        sbuf = nbuf;
 
         // Phase 1: QK^T (4 barriers total per 32-key tile!)
         {
