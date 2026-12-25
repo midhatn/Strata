@@ -659,6 +659,20 @@ if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s20_mla_test.cpp")
   add_test(NAME ds4_s20_mla_test COMMAND ds4_s20_mla_test)
 endif()
 
+# Host Wave S21 Track 1 layer-concentrated CPU expert placement policy test (zero GPU required).
+if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s21_vram_concentrate_test.cpp")
+  add_executable(ds4_s21_vram_concentrate_test "${_dsv41_tests_dir}/ds4_s21_vram_concentrate_test.cpp")
+  target_include_directories(ds4_s21_vram_concentrate_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${_dsv41_engine_root}/include"
+  )
+  if(MSVC)
+    target_compile_options(ds4_s21_vram_concentrate_test PRIVATE /utf-8)
+  endif()
+  set_target_properties(ds4_s21_vram_concentrate_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME ds4_s21_vram_concentrate_test COMMAND ds4_s21_vram_concentrate_test)
+endif()
+
 # Wave S17 StreamMemOps + Copy-Engine TBO + Fused DSpark Graph CUDA test.
 if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND EXISTS "${_dsv41_tests_dir}/ds4_s17_sync_test.cu")
   add_executable(ds4_s17_sync_test "${_dsv41_tests_dir}/ds4_s17_sync_test.cu")

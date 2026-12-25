@@ -17,6 +17,7 @@
 #include "ds4_vram_s16.cuh"
 #include "ds4_vram_s17.cuh"
 #include "ds4_vram_s19.cuh"
+#include "ds4_vram_s21.hpp"
 #include "ds4_idx_split_s17.cuh"
 #include "ds4_mla_s20.cuh"
 #include "ds4_d2h_guard.cuh"
@@ -10131,10 +10132,77 @@ struct Model::Impl {
             {
             std::vector<double> want_m(gnm, 0.0);
             auto ep_div_of = [](const Layer& l) -> double { return l.ep > 1 ? (double) l.ep : 1.0; };
+            bool grp_has_ep_trunk = false;
+            int grp_trunk_cnt = 0;
             for (const Layer& l : L)
-                if (l.grp == (int) gi && !l.mtp && !l.cpu_only)
+                if (l.grp == (int) gi && !l.mtp && !l.cpu_only) {
+                    if (l.ep > 1) grp_has_ep_trunk = true;
+                    ++grp_trunk_cnt;
                     for (int m = 0; m < l.nm && (size_t) m < gnm; ++m)
                         want_m[(size_t) m] += (double) unit(member(l, m)) * ((double) l.n_exp / ep_div_of(l));
+                }
+            const int conc_mode = strata::ds4::vram_s21::cpu_exp_concentrate_mode();
+            bool grp_has_deficit = false;
+            for (size_t m = 0; m < gnm; ++m)
+                if (want_m[m] > mem_rem[m] + 1e-6) grp_has_deficit = true;
+            if (conc_mode > 0 && !grp_has_ep_trunk && grp_has_deficit && grp_trunk_cnt >= 2) {
+                const bool fsg_taps_on = strata::ds4::s20::FsgS20Cfg::get().fsg_taps;
+                // Preserve exact tail_k floor for borrowing groups so concentration never shrinks prompt chunk size.
+                int min_vram_floor = 0;
+                if (chunk > 0) {
+                    int k_max = 0;
+                    bool any_b = false;
+                    for (int di_i : groups[gi].mem) {
+                        if ((size_t) di_i >= chunks.size() || chunks[(size_t) di_i] == nullptr || !chunks[(size_t) di_i]->borrow)
+                            continue;
+                        any_b = true;
+                        size_t step = 0;
+                        for (const Layer& l : L)
+                            for (int m = 0; m < l.nm; ++m)
+                                if (member(l, m).dev == di_i && !l.mtp)
+                                    step += align256(unit(member(l, m)));
+                        if (step > 0) {
+                            const size_t need = borrow_need(*chunks[(size_t) di_i], chunk) + 256;
+                            k_max = std::max(k_max, (int) ((need + step - 1) / step));
+                        }
+                    }
+                    if (any_b) min_vram_floor = k_max + 4;
+                }
+                std::vector<Layer*> conc_ptrs;
+                std::vector<strata::ds4::vram_s21::ConcLayerInput> conc_in;
+                for (Layer& l : L) {
+                    if (l.grp != (int) gi || l.mtp) continue;
+                    if (l.cpu_only || l.n_exp <= 0) {
+                        l.n_vram = 0;
+                        continue;
+                    }
+                    strata::ds4::vram_s21::ConcLayerInput ci;
+                    ci.il = l.il;
+                    ci.pass = l.pass;
+                    ci.n_exp = l.n_exp;
+                    const bool is_dt = (g.n_mtp > 0) &&
+                        (std::find(g.d_targets.begin(), g.d_targets.end(), l.il) != g.d_targets.end());
+                    ci.non_fsg = (l.eg >= 0) || l.kv_src || l.ix_src || (is_dt && !fsg_taps_on);
+                    ci.unit.assign(gnm, 0.0);
+                    for (int m = 0; m < l.nm; ++m) {
+                        const Layer& x = member(l, m);
+                        for (size_t gm = 0; gm < gnm; ++gm) {
+                            if (groups[gi].mem[gm] == x.dev) {
+                                ci.unit[gm] += (double) unit(x);
+                                break;
+                            }
+                        }
+                    }
+                    const size_t p_off = (size_t) l.il * (size_t) g.n_exp;
+                    const uint32_t* prow = (p_off + (size_t) l.n_exp <= prof.size()) ? (prof.data() + p_off) : nullptr;
+                    ci.cold_cum = strata::ds4::vram_s21::build_cold_cum(prow, l.n_exp);
+                    conc_ptrs.push_back(&l);
+                    conc_in.push_back(std::move(ci));
+                }
+                const auto cres = strata::ds4::vram_s21::concentrate_group_experts(conc_in, mem_rem, min_vram_floor, conc_mode);
+                for (size_t ci = 0; ci < conc_ptrs.size(); ++ci)
+                    conc_ptrs[ci]->n_vram = cres.n_vram[ci];
+            } else {
             double frac = want > 0 ? 1.0 : 0.0;
             for (size_t m = 0; m < gnm; ++m)
                 if (want_m[m] > 0.0) frac = std::min(frac, std::max(0.0, mem_rem[m]) / want_m[m]);
@@ -10231,6 +10299,7 @@ struct Model::Impl {
                     add_mem(*ll, 1);
                     fill_all();
                 }
+            }
             }
             }
         }
@@ -10471,16 +10540,38 @@ struct Model::Impl {
                         }
                     }
                     // Trim 1 expert from the group's largest-n_main layer (trunk preferred) to stay group-consistent
-                    int best_li = -1, best_main = 4;
-                    for (int pass_mtp = 0; pass_mtp < 2 && best_li < 0; ++pass_mtp) {
+                    int best_li = -1;
+                    if (strata::ds4::vram_s21::cpu_exp_concentrate_mode() > 0) {
+                        const bool fsg_taps_on = strata::ds4::s20::FsgS20Cfg::get().fsg_taps;
+                        std::vector<strata::ds4::vram_s21::SlabTrimCand> tcands;
                         for (size_t li = 0; li < L.size(); ++li) {
                             const Layer& l = L[li];
-                            if (l.grp != (int) gi || (pass_mtp == 0 && l.mtp)) continue;
+                            if (l.grp != (int) gi) continue;
                             const int ns = std::min(l.n_vram, l.n_exp);
                             const int nm_main = (l.ep > 1) ? ns : (ns - std::min(ns, n_tail[li]));
-                            if (nm_main > best_main) {
-                                best_main = nm_main;
-                                best_li = (int) li;
+                            const bool is_dt = (g.n_mtp > 0) &&
+                                (std::find(g.d_targets.begin(), g.d_targets.end(), l.il) != g.d_targets.end());
+                            strata::ds4::vram_s21::SlabTrimCand c;
+                            c.li = (int) li;
+                            c.mtp = l.mtp;
+                            c.is_partial = (ns < l.n_exp);
+                            c.non_fsg = (l.eg >= 0) || l.kv_src || l.ix_src || (is_dt && !fsg_taps_on);
+                            c.nm_main = nm_main;
+                            tcands.push_back(c);
+                        }
+                        best_li = strata::ds4::vram_s21::pick_slab_trim_victim(tcands, 4);
+                    } else {
+                        int best_main = 4;
+                        for (int pass_mtp = 0; pass_mtp < 2 && best_li < 0; ++pass_mtp) {
+                            for (size_t li = 0; li < L.size(); ++li) {
+                                const Layer& l = L[li];
+                                if (l.grp != (int) gi || (pass_mtp == 0 && l.mtp)) continue;
+                                const int ns = std::min(l.n_vram, l.n_exp);
+                                const int nm_main = (l.ep > 1) ? ns : (ns - std::min(ns, n_tail[li]));
+                                if (nm_main > best_main) {
+                                    best_main = nm_main;
+                                    best_li = (int) li;
+                                }
                             }
                         }
                     }
@@ -10657,6 +10748,42 @@ struct Model::Impl {
                 cudaSetDevice(devs[(size_t) x.dev].id);
                 CK(cudaMemcpy(x.vram_tab, tab.data(), tab.size() * 8, cudaMemcpyHostToDevice));
             }
+        }
+        if (const int cm = strata::ds4::vram_s21::cpu_exp_concentrate_mode(); cm > 0) {
+            const bool fsg_taps_on = strata::ds4::s20::FsgS20Cfg::get().fsg_taps;
+            std::vector<strata::ds4::vram_s21::FsgLayerSummary> fsum;
+            std::string vstr;
+            int n_vic = 0, tot_cpu = 0;
+            double mass_sum = 0.0;
+            for (const Layer& l : L) {
+                if (l.mtp || l.cpu_only || l.n_exp <= 0) continue;
+                const bool is_dt = (g.n_mtp > 0) &&
+                    (std::find(g.d_targets.begin(), g.d_targets.end(), l.il) != g.d_targets.end());
+                const bool non_fsg = (l.eg >= 0) || l.kv_src || l.ix_src || (is_dt && !fsg_taps_on);
+                const bool full_v = (l.n_slots >= l.n_exp);
+                fsum.push_back({l.il, l.grp, l.pass, non_fsg, full_v});
+                if (!full_v) {
+                    const int ce = l.n_exp - l.n_slots;
+                    tot_cpu += ce;
+                    ++n_vic;
+                    if (n_vic <= 12) {
+                        if (!vstr.empty()) vstr += ",";
+                        vstr += "L" + std::to_string(l.il) + ":" + std::to_string(ce);
+                    }
+                    const size_t p_off = (size_t) l.il * (size_t) g.n_exp;
+                    const uint32_t* prow = (p_off + (size_t) l.n_exp <= prof.size()) ? (prof.data() + p_off) : nullptr;
+                    const auto cc = strata::ds4::vram_s21::build_cold_cum(prow, l.n_exp);
+                    if ((size_t) ce < cc.size()) mass_sum += cc[(size_t) ce];
+                }
+            }
+            if (n_vic > 12) vstr += ",...";
+            const auto fst = strata::ds4::vram_s21::compute_fsg_stats(fsum);
+            const double avg_mass_pct = fst.total_trunk > 0 ? (100.0 * mass_sum / (double) fst.total_trunk) : 0.0;
+            std::fprintf(stderr,
+                         "ds4: DS4_CPU_EXP_CONCENTRATE=%d: %d/%d trunk layers full VRAM, %d victim(s) [%s] (%d CPU experts), "
+                         "%d multi-layer FSG span(s) (%d layers), est. CPU routing mass %.3f%%\n",
+                         cm, fst.full_trunk, fst.total_trunk, n_vic, vstr.c_str(), tot_cpu,
+                         fst.multi_spans, fst.multi_span_layers, avg_mass_pct);
         }
         return true;
     }
