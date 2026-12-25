@@ -3354,13 +3354,20 @@ struct Model::Impl {
         d.vmm_arena.gran = gran;
         d.vmm_arena.peer_id = -1;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-        if (d.grp >= 0 && (size_t) d.grp < groups.size() && groups[(size_t) d.grp].mem.size() == 2) {
+        if (d.grp >= 0 && (size_t) d.grp < groups.size() && groups[(size_t) d.grp].mem.size() >= 2 &&
+            (groups[(size_t) d.grp].mem.size() & 1u) == 0u) {
             const Group& G = groups[(size_t) d.grp];
-            const Dev& peer = devs[(size_t) (G.mem[0] == (int) (&d - devs.data()) ? G.mem[1] : G.mem[0])];
-            int c01 = 0, c10 = 0;
-            cudaDeviceCanAccessPeer(&c01, d.id, peer.id);
-            cudaDeviceCanAccessPeer(&c10, peer.id, d.id);
-            if (c01 && c10) d.vmm_arena.peer_id = peer.id;
+            const int self_di = (int) (&d - devs.data());
+            int peer_di = -1;
+            for (size_t k = 0; k < G.mem.size(); ++k)
+                if (G.mem[k] == self_di) { peer_di = G.mem[k ^ 1u]; break; }
+            if (peer_di >= 0) {
+                const Dev& peer = devs[(size_t) peer_di];
+                int c01 = 0, c10 = 0;
+                cudaDeviceCanAccessPeer(&c01, d.id, peer.id);
+                cudaDeviceCanAccessPeer(&c10, peer.id, d.id);
+                if (c01 && c10) d.vmm_arena.peer_id = peer.id;
+            }
         }
 #endif
         d.vmm_arena.enabled = true;
@@ -3470,7 +3477,8 @@ struct Model::Impl {
     }
     // VRAM slot s of layer l, member x's part of it: u bytes a slot in its own allocation, the tail's xstep apart
     static uint8_t* sat(const Layer& l, const Layer& x, int s, size_t u) {
-        return s < l.n_main ? x.vram_base + (size_t) s * u : x.xbase + (size_t) (s - l.n_main) * x.xstep;
+        const int nm = (l.ep > 1) ? x.ep_n_main : l.n_main;
+        return s < nm ? x.vram_base + (size_t) s * u : x.xbase + (size_t) (s - nm) * x.xstep;
     }
     // the members of a group of nm that take heads: the most the heads and the wo_a groups split among evenly (64
     // heads and 8 groups: 9 -> 8, 7 or 6 -> 4, 5 -> 4, 3 -> 2); the first members the rest, only their FFN share
@@ -3948,7 +3956,8 @@ struct Model::Impl {
         return di < kv_vmm_owner.size() && kv_vmm_owner[di] >= 0 && kv_vmm_owner[di] != (int) di;
     }
     bool kv_shared_grp(int grp) const {
-        return grp >= 0 && (size_t) grp < groups.size() && groups[(size_t) grp].mem.size() == 2 &&
+        return grp >= 0 && (size_t) grp < groups.size() && groups[(size_t) grp].mem.size() >= 2 &&
+               (groups[(size_t) grp].mem.size() & 1u) == 0u &&
                (size_t) groups[(size_t) grp].mem[1] < kv_vmm_owner.size() &&
                kv_vmm_slave((size_t) groups[(size_t) grp].mem[1]);
     }
@@ -3965,11 +3974,13 @@ struct Model::Impl {
     void tp_p2p_kv_sync(Dev& d, int mi, int* topk_ptr, size_t n_ints, cudaStream_t s) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
         const Group& G = groups[(size_t) d.grp];
-        if (G.mem.size() != 2 || !G.p2p_ok) return;
-        Dev& d0 = devs[(size_t) G.mem[0]];
-        Dev& d1 = devs[(size_t) G.mem[1]];
+        if (G.mem.size() < 2 || (G.mem.size() & 1u) != 0u || !G.p2p_ok) return;
+        const size_t p0 = (size_t) (mi & ~1);
+        if (p0 + 1 >= G.mem.size()) return;
+        Dev& d0 = devs[(size_t) G.mem[p0]];
+        Dev& d1 = devs[(size_t) G.mem[p0 + 1]];
         const unsigned seq = ++d.p2p_kv_seq;
-        if (mi == 0) {
+        if ((mi & 1) == 0) {
             const int threads = (n_ints == 0) ? 32 : 256;
             const int blocks = (n_ints == 0) ? 1 : (int) std::min<size_t>(16u, std::max<size_t>(1u, (n_ints + 65535u) / 65536u));
             tp_p2p_kv_push_k<<<blocks, threads, 0, s>>>(topk_ptr, n_ints, d0.p2p_kv_dst, d0.p2p_kv_ready,
@@ -4035,7 +4046,15 @@ struct Model::Impl {
                devs[(size_t) groups[(size_t) grp].mem[0]].s16_flags != nullptr &&
                devs[(size_t) groups[(size_t) grp].mem[1]].s16_flags != nullptr;
     }
-    bool win_tp_shared_grp(int grp) const { return win_tp_share_on() && s16_p2p_pair(grp); }
+    bool s16_p2p_subpairs(int grp) const {
+        if (!o.threads || grp < 0 || (size_t) grp >= groups.size()) return false;
+        const Group& G = groups[(size_t) grp];
+        if (G.mem.size() < 2 || (G.mem.size() & 1u) != 0u || !G.p2p_ok) return false;
+        for (int di : G.mem)
+            if (devs[(size_t) di].s16_flags == nullptr) return false;
+        return true;
+    }
+    bool win_tp_shared_grp(int grp) const { return win_tp_share_on() && s16_p2p_subpairs(grp); }
     bool tp_gate0_grp(int grp) const { return tp_gate0_on() && s16_p2p_pair(grp); }
     bool tp_hc0_grp(int grp) const { return tp_hc0_on() && s16_p2p_pair(grp); }
     bool wqa_wkv_p2p_grp(int grp) const { return wqa_wkv_fused_on() && s16_p2p_pair(grp); }
@@ -4043,8 +4062,10 @@ struct Model::Impl {
     void s16_win_signal(Dev& d, int mi, cudaStream_t s, bool is_chunk = false) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
         const Group& G = groups[(size_t) d.grp];
-        if (G.mem.size() != 2 || !G.p2p_ok || mi != 1) return;
-        Dev& d0 = devs[(size_t) G.mem[0]];
+        if (G.mem.size() < 2 || (G.mem.size() & 1u) != 0u || !G.p2p_ok || (mi & 1) != 1) return;
+        const size_t p0 = (size_t) (mi & ~1);
+        if (p0 >= G.mem.size()) return;
+        Dev& d0 = devs[(size_t) G.mem[p0]];
         const unsigned sq = is_chunk ? ++d.s16_chunk_seq : ++d.ar_seq;
         const unsigned* sp = is_chunk ? nullptr : d.mtp_ar_ptr;
         const unsigned off = (!is_chunk && d.mtp_ar_ptr != nullptr) ? ++d.mtp_ar_off : 0u;
@@ -4057,7 +4078,7 @@ struct Model::Impl {
     void s16_win_wait(Dev& d, int mi, cudaStream_t s, bool is_chunk = false) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
         const Group& G = groups[(size_t) d.grp];
-        if (G.mem.size() != 2 || !G.p2p_ok || mi != 0) return;
+        if (G.mem.size() < 2 || (G.mem.size() & 1u) != 0u || !G.p2p_ok || (mi & 1) != 0) return;
         const unsigned sq = is_chunk ? ++d.s16_chunk_seq : ++d.ar_seq;
         const unsigned* sp = is_chunk ? nullptr : d.mtp_ar_ptr;
         const unsigned off = (!is_chunk && d.mtp_ar_ptr != nullptr) ? ++d.mtp_ar_off : 0u;
@@ -5691,21 +5712,28 @@ struct Model::Impl {
             const int p2p_req = pe != nullptr ? std::atoi(pe) : 1;
             if (p2p_req > 0) {
                 for (Group& G : groups) {
-                    if (G.mem.size() != 2) continue;
-                    Dev& d0 = devs[(size_t) G.mem[0]];
-                    Dev& d1 = devs[(size_t) G.mem[1]];
-                    int c01 = 0, c10 = 0;
-                    cudaDeviceCanAccessPeer(&c01, d0.id, d1.id);
-                    cudaDeviceCanAccessPeer(&c10, d1.id, d0.id);
-                    if (c01 && c10) {
+                    if (G.mem.size() < 2 || (G.mem.size() & 1u) != 0u) continue;
+                    bool all_pairs_ok = true;
+                    for (size_t p = 0; p < G.mem.size(); p += 2) {
+                        Dev& d0 = devs[(size_t) G.mem[p]];
+                        Dev& d1 = devs[(size_t) G.mem[p + 1]];
+                        int c01 = 0, c10 = 0;
+                        cudaDeviceCanAccessPeer(&c01, d0.id, d1.id);
+                        cudaDeviceCanAccessPeer(&c10, d1.id, d0.id);
+                        if (!c01 || !c10) { all_pairs_ok = false; break; }
                         cudaSetDevice(d0.id);
                         cudaError_t e0 = cudaDeviceEnablePeerAccess(d1.id, 0);
                         if (e0 == cudaErrorPeerAccessAlreadyEnabled) { (void) cudaGetLastError(); e0 = cudaSuccess; }
                         cudaSetDevice(d1.id);
                         cudaError_t e1 = cudaDeviceEnablePeerAccess(d0.id, 0);
                         if (e1 == cudaErrorPeerAccessAlreadyEnabled) { (void) cudaGetLastError(); e1 = cudaSuccess; }
-                        if (e0 == cudaSuccess && e1 == cudaSuccess) {
-                            G.p2p_ok = true;
+                        if (e0 != cudaSuccess || e1 != cudaSuccess) { all_pairs_ok = false; break; }
+                    }
+                    if (all_pairs_ok) {
+                        G.p2p_ok = true;
+                        for (size_t p = 0; p < G.mem.size(); p += 2) {
+                            Dev& d0 = devs[(size_t) G.mem[p]];
+                            Dev& d1 = devs[(size_t) G.mem[p + 1]];
                             if (tp_idx0_on() || kv_tp_share_on()) {
                                 // Allocate tiny P2P control words via standard cudaMalloc (peer-accessible over NVLink)
                                 if (!dalloc(d0, d0.p2p_kv_dst, 1, err) ||
@@ -5755,11 +5783,13 @@ struct Model::Impl {
             if (kv_tp_share_on() && kv_pool_want && !host_m && o.threads) {
                 int n_pairs = 0;
                 for (const Group& G : groups) {
-                    if (G.mem.size() == 2 && G.p2p_ok) {
-                        const int d0 = G.mem[0], d1 = G.mem[1];
-                        kv_vmm_owner[(size_t) d1] = d0;
-                        kv_vmm_peer[(size_t) d0] = d1;
-                        ++n_pairs;
+                    if (G.mem.size() >= 2 && (G.mem.size() & 1u) == 0u && G.p2p_ok) {
+                        for (size_t p = 0; p < G.mem.size(); p += 2) {
+                            const int d0 = G.mem[p], d1 = G.mem[p + 1];
+                            kv_vmm_owner[(size_t) d1] = d0;
+                            kv_vmm_peer[(size_t) d0] = d1;
+                            ++n_pairs;
+                        }
                     }
                 }
                 if (n_pairs > 0)
@@ -5774,12 +5804,12 @@ struct Model::Impl {
             }
             if (tp_comp0_on()) {
                 int np = 0;
-                for (size_t gi = 0; gi < groups.size(); ++gi) if (tp_comp0_grp((int) gi)) ++np;
+                for (size_t gi = 0; gi < groups.size(); ++gi) if (tp_comp0_grp((int) gi)) np += (int) (groups[gi].mem.size() / 2);
                 if (np > 0) std::fprintf(stderr, "ds4: DS4_TP_COMP0=1 active on %d NVLink TP=2 pair(s) (dead rank-1 compressor skipped, 0-ULP)\n", np);
             }
             if (win_tp_share_on()) {
                 int np = 0;
-                for (size_t gi = 0; gi < groups.size(); ++gi) if (win_tp_shared_grp((int) gi)) ++np;
+                for (size_t gi = 0; gi < groups.size(); ++gi) if (win_tp_shared_grp((int) gi)) np += (int) (groups[gi].mem.size() / 2);
                 if (np > 0) std::fprintf(stderr, "ds4: DS4_WIN_TP_SHARE=1 active on %d NVLink TP=2 pair(s) (peer-shared SWA rings, 0-ULP)\n", np);
             }
             if (tp_gate0_on()) {
@@ -6097,8 +6127,10 @@ struct Model::Impl {
                 }
         }
         for (Layer& l0 : L) {
-            if (l0.nm == 2 && win_tp_shared_grp(l0.grp)) {
-                member(l0, 1).win = member(l0, 0).win;
+            if (l0.nm >= 2 && (l0.nm & 1) == 0 && win_tp_shared_grp(l0.grp)) {
+                for (int m = 1; m < l0.nm; m += 2) {
+                    member(l0, m).win = member(l0, m - 1).win;
+                }
             }
         }
         if (dspark_q8_cnt.load(std::memory_order_relaxed) > 0) {
@@ -8926,7 +8958,7 @@ struct Model::Impl {
             l.sink += (size_t) l.ah0;
             for (int gi = 0; gi < l.ogn; ++gi)
                 if (!mat(d, A + "wo_a.slice." + std::to_string(l.og0 + gi), l.wo_a[gi], err, acct)) return false;
-            if (l.kv_src && (!tp_comp0_grp(l0.grp) || mi == 0)) {
+            if (l.kv_src && (!tp_comp0_grp(l0.grp) || (mi & 1) == 0)) {
                 const std::string C = A + "compressor.";
                 if (!mat(d, C + "wkv", l.c_wkv, err, acct) || !f32(d, C + "norm.weight", l.c_norm, err, acct)) return false;
                 if (l.ratio > 1 && !mat(d, C + "wgate", l.c_wgate, err, acct)) return false;
@@ -8974,7 +9006,7 @@ struct Model::Impl {
                     l.eg_w = qw;
                 }
             }
-            const bool win_slave = win_tp_shared_grp(l0.grp) && mi > 0;
+            const bool win_slave = win_tp_shared_grp(l0.grp) && (mi & 1) != 0;
             if (!win_slave && !dalloc(d, l.win, (size_t) g.win * win_rb(), err, &d.caches)) return false;
             const bool pld_bak = (std::getenv("DS4_PLD") != nullptr && std::atoi(std::getenv("DS4_PLD")) != 0) ||
                                  (std::getenv("DS4_SUFFIX") != nullptr && std::atoi(std::getenv("DS4_SUFFIX")) != 0);
@@ -8982,7 +9014,7 @@ struct Model::Impl {
                 if (!win_slave && !dalloc(d, l.ring_bak, (size_t) kWin * win_rb(), err)) return false;
                 // (--parallel: a multi step's verify windows share the window's rows - the ring's backups and the
                 //  compressor's rows by row - and each its own compressor snapshot, one a conversation; Project Maya #611)
-                if (l.kv_src && l.ratio > 1 && (!tp_comp0_grp(l0.grp) || mi == 0) &&
+                if (l.kv_src && l.ratio > 1 && (!tp_comp0_grp(l0.grp) || (mi & 1) == 0) &&
                     (!dalloc(d, l.c_snap, (size_t) 2 * l.ratio * g.hd * (size_t) std::max(1, o.seqs), err) ||
                      !dalloc(d, l.c_rows, (size_t) 2 * kWin * g.hd, err)))
                     return false;
@@ -9259,13 +9291,17 @@ struct Model::Impl {
             const double room_e = std::max(0.0, (double) fr - (double) dev_reserve(di)) * o.vram_experts;
             size_t need = borrow_need(c, chunk);
             double dev_exp = 0.0;
+            bool has_ep = false;
             for (const Layer& l : L)
                 for (int m = 0; m < l.nm; ++m)
-                    if (member(l, m).dev == (int) di && !l.cpu_only) dev_exp += (double) align256(unit(member(l, m))) * l.n_exp;
+                    if (member(l, m).dev == (int) di && !l.cpu_only) {
+                        if (l.ep > 1) has_ep = true;
+                        dev_exp += (double) align256(unit(member(l, m))) * ((double) l.n_exp / (double) std::max(1, l.ep));
+                    }
             const bool fits_all = room_e >= dev_exp + (double) need;
-            if (!fits_all && room_e >= 2.0 * (double) need) continue;   // (keep own room when all experts + chunk fit, or too tight to lend)
+            if (!has_ep && !fits_all && room_e >= 2.0 * (double) need) continue;   // (keep own room when all experts + chunk fit, or EP, or too tight to lend)
             // Tight-VRAM safeguard: shrink prompt chunk so borrow stays active (keeping 100% of VRAM for hot experts!)
-            if (!fits_all && o.prefill_chunk < 0 && std::getenv("DS4_CHUNK") == nullptr) {
+            if (!has_ep && !fits_all && o.prefill_chunk < 0 && std::getenv("DS4_CHUNK") == nullptr) {
                 int c_shrunk = chunk;
                 while (c_shrunk > 1024 && room_e < 2.0 * (double) borrow_need(c, c_shrunk)) c_shrunk /= 2;
                 const size_t need2 = borrow_need(c, c_shrunk);
@@ -9314,7 +9350,7 @@ struct Model::Impl {
         auto ucount = [](const Layer& l) {
             double s = 0;
             for (int m = 0; m < l.nm; ++m) s += (double) unit(member(l, m));
-            return s / l.nm;
+            return (s / l.nm) / (double) std::max(1, l.ep);
         };
         for (size_t gi = 0; gi < groups.size(); ++gi) {
             const size_t gnm = groups[gi].mem.size();
@@ -9715,13 +9751,20 @@ struct Model::Impl {
                         size_t need_b = 0;
                         for (size_t li = 0; li < L.size(); ++li) {
                             const Layer& l = L[li];
-                            if (l.grp != (int) gi || l.ep > 1) continue;
+                            if (l.grp != (int) gi) continue;
                             const int ns = std::min(l.n_vram, l.n_exp);
-                            const int nm_main = ns - std::min(ns, n_tail[li]);
+                            const int nm_main = (l.ep > 1) ? ns : (ns - std::min(ns, n_tail[li]));
                             if (nm_main <= 0) continue;
+                            // For l.ep > 1, each EP pair owns at most ceil(nm_main / ep) + 1 experts
+                            // (exact worst-case upper bound across arbitrary hot-profile orderings when n_vram < n_exp,
+                            //  and exact nm_main / ep when all experts fit).
+                            const int nm_alloc = (l.ep > 1)
+                                                     ? ((nm_main >= l.n_exp) ? ((l.n_exp + l.ep - 1) / l.ep)
+                                                                             : std::min(nm_main, (nm_main + l.ep - 1) / l.ep + 2))
+                                                     : nm_main;
                             for (int m = 0; m < l.nm; ++m) {
                                 const Layer& x = member(l, m);
-                                if (x.dev == di) need_b += align256((size_t) nm_main * unit(x));
+                                if (x.dev == di) need_b += align256((size_t) nm_alloc * unit(x));
                             }
                         }
                         slab_sz[mi] = need_b;
@@ -9743,15 +9786,19 @@ struct Model::Impl {
                             size_t off = 0;
                             for (size_t li = 0; li < L.size(); ++li) {
                                 Layer& l = L[li];
-                                if (l.grp != (int) gi || l.ep > 1) continue;
+                                if (l.grp != (int) gi) continue;
                                 const int ns = std::min(l.n_vram, l.n_exp);
-                                const int nm_main = ns - std::min(ns, n_tail[li]);
+                                const int nm_main = (l.ep > 1) ? ns : (ns - std::min(ns, n_tail[li]));
                                 if (nm_main <= 0) continue;
+                                const int nm_alloc = (l.ep > 1)
+                                                         ? ((nm_main >= l.n_exp) ? ((l.n_exp + l.ep - 1) / l.ep)
+                                                                                 : std::min(nm_main, (nm_main + l.ep - 1) / l.ep + 2))
+                                                         : nm_main;
                                 for (int m = 0; m < l.nm; ++m) {
                                     Layer& x = member(l, m);
                                     if (x.dev == di) {
                                         x.vram_base = (uint8_t*) slabs[mi] + off;
-                                        off += align256((size_t) nm_main * unit(x));
+                                        off += align256((size_t) nm_alloc * unit(x));
                                     }
                                 }
                             }
@@ -9773,9 +9820,9 @@ struct Model::Impl {
                     for (int pass_mtp = 0; pass_mtp < 2 && best_li < 0; ++pass_mtp) {
                         for (size_t li = 0; li < L.size(); ++li) {
                             const Layer& l = L[li];
-                            if (l.grp != (int) gi || l.ep > 1 || (pass_mtp == 0 && l.mtp)) continue;
+                            if (l.grp != (int) gi || (pass_mtp == 0 && l.mtp)) continue;
                             const int ns = std::min(l.n_vram, l.n_exp);
-                            const int nm_main = ns - std::min(ns, n_tail[li]);
+                            const int nm_main = (l.ep > 1) ? ns : (ns - std::min(ns, n_tail[li]));
                             if (nm_main > best_main) {
                                 best_main = nm_main;
                                 best_li = (int) li;
@@ -9811,7 +9858,23 @@ struct Model::Impl {
                 l.n_vram = l.n_slots;
                 l.spare_vram = -1;
             }
-            for (int i = 0; i < l.n_vram; ++i) l.slot[(size_t) order[(size_t) i]] = i;
+            if (l.ep > 1 && l.n_vram < l.n_exp) {
+                // Balanced hot-expert selection across EP pairs: cap each pair at ceil(l.n_vram / l.ep)
+                // so every pair fits strictly inside its slab allocation with zero overflow.
+                const int pair_cap = (l.n_vram + l.ep - 1) / l.ep;
+                std::vector<int> pcnt((size_t) l.ep, 0);
+                int assigned = 0;
+                for (int idx = 0; idx < l.n_exp && assigned < l.n_vram; ++idx) {
+                    const int e = order[(size_t) idx];
+                    const int p_id = (e + l.il) % l.ep;
+                    if (pcnt[(size_t) p_id] < pair_cap) {
+                        l.slot[(size_t) e] = assigned++;
+                        ++pcnt[(size_t) p_id];
+                    }
+                }
+            } else {
+                for (int i = 0; i < l.n_vram; ++i) l.slot[(size_t) order[(size_t) i]] = i;
+            }
             // (the last n_tail slots - the coldest of them, and the cache's spare - in the device's tail region)
             l.n_main = (l.ep > 1) ? l.n_slots : (l.n_slots - std::min(l.n_slots, n_tail[(size_t) (&l - &L[0])]));
             l.pv_n = l.n_slots;
@@ -12738,7 +12801,7 @@ struct Model::Impl {
             for (size_t i = 0; i < L.size(); ++i)
                 for (int m = 0; m < L[i].nm; ++m) {
                     const Layer& l = member(L[i], m);
-                    size_t per_s = (win_tp_shared_grp(L[i].grp) && m > 0) ? 0u : win_sz;
+                    size_t per_s = (win_tp_shared_grp(L[i].grp) && (m & 1) != 0) ? 0u : win_sz;
                     if (l.c_kv != nullptr) per_s += align256((size_t) l.ratio * g.hd * sizeof(float));
                     if (l.c_score != nullptr) per_s += align256((size_t) l.ratio * g.hd * sizeof(float));
                     seq_pool_bytes[(size_t) l.dev] += (size_t) (n - 1) * per_s;
@@ -12767,8 +12830,8 @@ struct Model::Impl {
                             continue;
                         }
                         uint8_t*& cur = seq_pool_cur[(size_t) l.dev];
-                        if (win_tp_shared_grp(L[i].grp) && m > 0) {
-                            q.win[k] = q.win[(size_t) sq_base[i]];
+                        if (win_tp_shared_grp(L[i].grp) && (m & 1) != 0) {
+                            q.win[k] = q.win[(size_t) sq_base[i] + (size_t) (m - 1)];
                         } else {
                             q.win[k] = cur;
                             cur += win_sz;
@@ -12895,7 +12958,7 @@ struct Model::Impl {
                 for (size_t i = 0; i < L.size(); ++i)
                     for (int m = 0; m < L[i].nm; ++m) {
                         const Layer& l = member(L[i], m);
-                        size_t per_s = (win_tp_shared_grp(L[i].grp) && m > 0) ? 0u : win_sz;
+                        size_t per_s = (win_tp_shared_grp(L[i].grp) && (m & 1) != 0) ? 0u : win_sz;
                         if (l.c_kv != nullptr) per_s += align256((size_t) l.ratio * g.hd * sizeof(float));
                         if (l.c_score != nullptr) per_s += align256((size_t) l.ratio * g.hd * sizeof(float));
                         bytes[(size_t) l.dev] += per_s;
@@ -12914,8 +12977,8 @@ struct Model::Impl {
                         continue;
                     }
                     uint8_t*& p = cur[(size_t) l.dev];
-                    if (win_tp_shared_grp(L[i].grp) && m > 0) {
-                        q.win[k] = q.win[(size_t) sq_base[i]];
+                    if (win_tp_shared_grp(L[i].grp) && (m & 1) != 0) {
+                        q.win[k] = q.win[(size_t) sq_base[i] + (size_t) (m - 1)];
                     } else {
                         q.win[k] = p;
                         p += win_sz;
@@ -13162,7 +13225,7 @@ struct Model::Impl {
                 Dev& d = devs[(size_t) lm.dev];
                 const size_t k = (size_t) sq_base[i] + (size_t) m;
                 cudaSetDevice(d.id);
-                const bool win_sl = win_tp_shared_grp(L[i].grp) && m > 0;
+                const bool win_sl = win_tp_shared_grp(L[i].grp) && (m & 1) != 0;
                 if (use_ck) {
                     if (!win_sl && cudaMemcpyAsync(lm.win, best_ck->win[i].data(), copy_wb, cudaMemcpyHostToDevice, d.st) != cudaSuccess) {
                         err = "seq_copy_prefix: win H2D failed";
@@ -13722,7 +13785,7 @@ struct Model::Impl {
                 Layer& l = member(l0, m);
                 Dev& d = devs[(size_t) l.dev];
                 cudaSetDevice(d.id);
-                if (!(win_tp_shared_grp(l0.grp) && m > 0))
+                if (!(win_tp_shared_grp(l0.grp) && (m & 1) != 0))
                     cudaMemsetAsync(l.win, 0, (size_t) g.win * win_rb(), d.st);
                 if (l.c_kv) cudaMemsetAsync(l.c_kv, 0, (size_t) l.ratio * g.hd * 4, d.st);
                 if (l.c_score) cudaMemsetAsync(l.c_score, 0, (size_t) l.ratio * g.hd * 4, d.st);
@@ -13875,7 +13938,7 @@ struct Model::Impl {
                 cudaSetDevice(d.id);
                 const size_t full_wb = c.win[i].size();
                 const size_t valid_wb = std::min(full_wb, (size_t) strata::ds4::swa_valid_ring_rows(c.pos, g.win) * win_rb());
-                if (!(win_tp_shared_grp(L[i].grp) && m > 0)) {
+                if (!(win_tp_shared_grp(L[i].grp) && (m & 1) != 0)) {
                     if (valid_wb > 0) cudaMemcpyAsync(l.win, c.win[i].data(), valid_wb, cudaMemcpyHostToDevice, d.st);
                     if (valid_wb < full_wb) cudaMemsetAsync(l.win + valid_wb, 0, full_wb - valid_wb, d.st);
                 }
@@ -13896,12 +13959,14 @@ struct Model::Impl {
             }
         for (size_t gi = 0; gi < groups.size(); ++gi)
             if (win_tp_shared_grp((int) gi)) {
-                Dev& d0 = devs[(size_t) groups[gi].mem[0]];
-                Dev& d1 = devs[(size_t) groups[gi].mem[1]];
-                cudaSetDevice(d0.id);
-                cudaEventRecord(d0.ev_out, d0.st);
-                cudaSetDevice(d1.id);
-                cudaStreamWaitEvent(d1.st, d0.ev_out, 0);
+                for (size_t p = 0; p + 1 < groups[gi].mem.size(); p += 2) {
+                    Dev& d0 = devs[(size_t) groups[gi].mem[p]];
+                    Dev& d1 = devs[(size_t) groups[gi].mem[p + 1]];
+                    cudaSetDevice(d0.id);
+                    cudaEventRecord(d0.ev_out, d0.st);
+                    cudaSetDevice(d1.id);
+                    cudaStreamWaitEvent(d1.st, d0.ev_out, 0);
+                }
             }
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
@@ -14447,7 +14512,7 @@ struct Model::Impl {
                 const Dev& dm = devs[(size_t) lm.dev];
                 cudaSetDevice(dm.id);
                 const size_t valid_wb = std::min(wb, (size_t) strata::ds4::swa_valid_ring_rows(n_pos, g.win) * win_rb());
-                if (!(win_tp_shared_grp(l.grp) && m > 0)) {
+                if (!(win_tp_shared_grp(l.grp) && (m & 1) != 0)) {
                     if ((valid_wb > 0 && cudaMemcpyAsync(lm.win, data + lay_win_off[i], valid_wb, cudaMemcpyHostToDevice, dm.st) != cudaSuccess) ||
                         (valid_wb < wb && cudaMemsetAsync(lm.win + valid_wb, 0, wb - valid_wb, dm.st) != cudaSuccess)) {
                         err = l.name + "window ring: " + cudaGetErrorString(cudaGetLastError());
@@ -18422,7 +18487,7 @@ struct Model::Impl {
                 return false;
             }
             for (int m = 0; m < l0.nm; ++m) {
-                if (win_tp_shared_grp(l0.grp) && m > 0) continue;
+                if (win_tp_shared_grp(l0.grp) && (m & 1) != 0) continue;
                 Layer& lm = member(l0, m);
                 Dev& dm = devs[(size_t) lm.dev];
                 cudaSetDevice(dm.id);
@@ -18444,12 +18509,14 @@ struct Model::Impl {
             }
         }
         if (g.n_mtp > 0 && win_tp_shared_grp(L[(size_t) g.nl].grp)) {
-            Dev& d0 = devs[(size_t) member(L[(size_t) g.nl], 0).dev];
-            Dev& d1 = devs[(size_t) member(L[(size_t) g.nl], 1).dev];
-            cudaSetDevice(d0.id);
-            CK(cudaEventRecord(d0.ev_out, d0.st));
-            cudaSetDevice(d1.id);
-            CK(cudaStreamWaitEvent(d1.st, d0.ev_out, 0));
+            for (int m = 0; m + 1 < L[(size_t) g.nl].nm; m += 2) {
+                Dev& d0 = devs[(size_t) member(L[(size_t) g.nl], m).dev];
+                Dev& d1 = devs[(size_t) member(L[(size_t) g.nl], m + 1).dev];
+                cudaSetDevice(d0.id);
+                CK(cudaEventRecord(d0.ev_out, d0.st));
+                cudaSetDevice(d1.id);
+                CK(cudaStreamWaitEvent(d1.st, d0.ev_out, 0));
+            }
         }
         cudaSetDevice(d.id);
         return true;
@@ -20129,7 +20196,7 @@ struct Model::Impl {
         std::vector<RingBatch> rb(devs.size());
         for (int il = 0; il < g.nl; ++il)
             for (int m = 0; m < L[(size_t) il].nm; ++m) {
-                if (win_tp_shared_grp(L[(size_t) il].grp) && m > 0) continue;
+                if (win_tp_shared_grp(L[(size_t) il].grp) && (m & 1) != 0) continue;
                 Layer& l = member(L[(size_t) il], m);
                 RingBatch& b = rb[(size_t) l.dev];
                 if (b.n == kMaxRingBatch) {   // (more layers on a device than a batch takes: this one alone)
@@ -20147,12 +20214,14 @@ struct Model::Impl {
             }
         for (size_t gi = 0; gi < groups.size(); ++gi)
             if (win_tp_shared_grp((int) gi)) {
-                Dev& d0 = devs[(size_t) groups[gi].mem[0]];
-                Dev& d1 = devs[(size_t) groups[gi].mem[1]];
-                cudaSetDevice(d0.id);
-                cudaEventRecord(d0.ev_out, d0.st);
-                cudaSetDevice(d1.id);
-                cudaStreamWaitEvent(d1.st, d0.ev_out, 0);
+                for (size_t p = 0; p + 1 < groups[gi].mem.size(); p += 2) {
+                    Dev& d0 = devs[(size_t) groups[gi].mem[p]];
+                    Dev& d1 = devs[(size_t) groups[gi].mem[p + 1]];
+                    cudaSetDevice(d0.id);
+                    cudaEventRecord(d0.ev_out, d0.st);
+                    cudaSetDevice(d1.id);
+                    cudaStreamWaitEvent(d1.st, d0.ev_out, 0);
+                }
             }
         for (int il = 0; il < g.nl; ++il)
             for (int m = 0; m < L[(size_t) il].nm; ++m) {
@@ -20296,7 +20365,7 @@ struct Model::Impl {
                 }
             }
         }
-        const bool do_comp_p = l.kv_src && (!tp_comp0_grp(l.grp) || mi == 0);
+        const bool do_comp_p = l.kv_src && (!tp_comp0_grp(l.grp) || (mi & 1) == 0);
         if (do_comp_p && !gemm(d, c, l.c_wkv, c.x16, D, T, c.ckr, HD, 0.0f, err)) return false;
         if (do_comp_p && l.ratio > 1 && !gemm(d, c, l.c_wgate, c.x16, D, T, c.cgr, HD, 0.0f, err)) return false;
         prof_mark(d, 6);
@@ -20309,10 +20378,10 @@ struct Model::Impl {
             fq.eps = g.eps;
             finish(c.qr, T, g.q_lora, g.q_lora, fq, s);
             x3::rows_f16(c.qr, g.q_lora, nullptr, T, g.q_lora, c.qr16, s);
-            const bool win_sh_p = (nm == 2) && win_tp_shared_grp(l.grp);
+            const bool win_sh_p = win_tp_shared_grp(l.grp);
             // the window rows: the ring's (positions p0 - win ..) then the chunk's
             ring_to_ext(l.win, c.ext, p0, g.win, HD, s);
-            if (win_sh_p && mi == 1) s16_win_signal(d, mi, s, /*is_chunk=*/true);
+            if (win_sh_p && (mi & 1) == 1) s16_win_signal(d, mi, s, /*is_chunk=*/true);
             Finish fk;
             fk.w = l.kv_norm;
             fk.eps = g.eps;
@@ -20332,7 +20401,7 @@ struct Model::Impl {
                 if (wp.snap_t[i] > 0) ext_to_ring(c.ext, sw, p0, g.win, wp.snap_t[i], HD, s, nullptr);
             }
             if (win_sh_p) {
-                if (mi == 0) {
+                if ((mi & 1) == 0) {
                     s16_win_wait(d, mi, s, /*is_chunk=*/true);
                     ext_to_ring(c.ext, l.win, p0, g.win, T, HD, s, nullptr);
                 }
@@ -23409,11 +23478,11 @@ struct Model::Impl {
             } else
 #endif
             ring_to_ext(A.win, d.ext, l.mtp ? (int64_t) g.win : p0, g.win, HD, s);   // (a block's ring: its rows as they lie)
-            if (win_sh_c && mi == 1) s16_win_signal(d, mi, s, /*is_chunk=*/false);
+            if (win_sh_c && (mi & 1) == 1) s16_win_signal(d, mi, s, /*is_chunk=*/false);
             finish(kvr, T, HD, HD, fk, s);
             if (!l.mtp) {
                 if (win_sh_c) {
-                    if (mi == 0) {
+                    if ((mi & 1) == 0) {
                         s16_win_wait(d, mi, s, /*is_chunk=*/false);
                         ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak + (size_t) r0 * win_rb() : nullptr);
                     }
@@ -23446,7 +23515,7 @@ struct Model::Impl {
             const int64_t g_first = p0 / R;              // the first group whose last position is >= p0
             const int64_t g_end = (p0 + T) / R;          // groups completed by p0 + T - 1
             const int ng = (int) std::max<int64_t>(0, g_end - g_first);
-            if (l.kv_src && (!tp_comp0_grp(l.grp) || mi == 0)) {
+            if (l.kv_src && (!tp_comp0_grp(l.grp) || (mi & 1) == 0)) {
                 if (R == 1) {
                     Finish fc;
                     fc.w = l.c_norm;
@@ -23668,7 +23737,7 @@ struct Model::Impl {
         const int64_t g_first = p0 / R;
         const int64_t g_end = (p0 + T) / R;
         const int ng = (int) std::max<int64_t>(0, g_end - g_first);
-        if (l.kv_src && (!tp_comp0_grp(l.grp) || mi == 0)) {
+        if (l.kv_src && (!tp_comp0_grp(l.grp) || (mi & 1) == 0)) {
             if (R == 1) {
                 Finish fc;
                 fc.w = l.c_norm;
@@ -23984,7 +24053,7 @@ struct Model::Impl {
         if (!used_ind_runs)
 #endif
         ring_to_ext_runs(rr, d.mext, g.win, HD, s);
-        if (win_sh_m && mi == 1) s16_win_signal(d, mi, s, /*is_chunk=*/false);
+        if (win_sh_m && (mi & 1) == 1) s16_win_signal(d, mi, s, /*is_chunk=*/false);
         Finish fk;
         fk.w = l.kv_norm;
         fk.eps = g.eps;
@@ -24005,7 +24074,7 @@ struct Model::Impl {
         }
         if (!l.mtp) {
             if (win_sh_m) {
-                if (mi == 0) {
+                if ((mi & 1) == 0) {
                     s16_win_wait(d, mi, s, /*is_chunk=*/false);
                     ext_to_ring_runs(rr, d.mext, g.win, HD, s);
                 }
@@ -24360,7 +24429,7 @@ struct Model::Impl {
                 if (l.wqa_sharded) CK(cudaMemsetAsync(d.qr, 0, (size_t) T * (size_t) g.q_lora * sizeof(float), s));
                 if (l.wkv_sharded) CK(cudaMemsetAsync(d.kvr, 0, (size_t) T * (size_t) HD * sizeof(float), s));
             }
-            const bool do_comp_d = l.kv_src && (!tp_comp0_grp(l.grp) || mi == 0);
+            const bool do_comp_d = l.kv_src && (!tp_comp0_grp(l.grp) || (mi & 1) == 0);
             x3::MvJob j[4];
             int nj = 0;
             j[nj++] = job(l.wq_a, d.x, l.wqa_sharded ? d.qr + l.wqa_off : d.qr, T, D, g.q_lora);
@@ -27735,7 +27804,7 @@ struct Model::Impl {
         auto run_member = [&](int m, std::string& merr) {
             for (int il = 0; il < g.n_mtp; ++il) {
                 Layer& l0 = L[(size_t) (g.nl + il)];
-                if (win_tp_shared_grp(l0.grp) && m > 0) continue;
+                if (win_tp_shared_grp(l0.grp) && (m & 1) != 0) continue;
                 if (l0.dev != d_dev) {
                     merr = "the DSpark blocks are split across devices";
                     return;
@@ -27780,12 +27849,14 @@ struct Model::Impl {
             }
         }
         if (g.n_mtp > 0 && win_tp_shared_grp(L[(size_t) g.nl].grp)) {
-            Dev& d0 = devs[(size_t) member(L[(size_t) g.nl], 0).dev];
-            Dev& d1 = devs[(size_t) member(L[(size_t) g.nl], 1).dev];
-            cudaSetDevice(d0.id);
-            CK(cudaEventRecord(d0.ev_out, d0.st));
-            cudaSetDevice(d1.id);
-            CK(cudaStreamWaitEvent(d1.st, d0.ev_out, 0));
+            for (int m = 0; m + 1 < L[(size_t) g.nl].nm; m += 2) {
+                Dev& d0 = devs[(size_t) member(L[(size_t) g.nl], m).dev];
+                Dev& d1 = devs[(size_t) member(L[(size_t) g.nl], m + 1).dev];
+                cudaSetDevice(d0.id);
+                CK(cudaEventRecord(d0.ev_out, d0.st));
+                cudaSetDevice(d1.id);
+                CK(cudaStreamWaitEvent(d1.st, d0.ev_out, 0));
+            }
         }
         cudaSetDevice(d.id);
         return true;
@@ -27986,7 +28057,7 @@ struct Model::Impl {
                     Layer& l = member(L[(size_t) il], mi);
                     Dev& d = devs[(size_t) l.dev];
                     const size_t k = (size_t) sq_base[(size_t) il] + (size_t) mi;
-                    if (!(win_tp_shared_grp(L[(size_t) il].grp) && mi > 0)) {
+                    if (!(win_tp_shared_grp(L[(size_t) il].grp) && (mi & 1) != 0)) {
                         uint8_t* bak = l.ring_bak + (size_t) r.r0 * win_rb();
                         RingBatch& b = rb[(size_t) l.dev];
                         if (b.n == kMaxRingBatch) {   // (more layers on a device than a batch takes: this one alone)
@@ -28015,12 +28086,14 @@ struct Model::Impl {
                 }
             for (size_t gi = 0; gi < groups.size(); ++gi)
                 if (win_tp_shared_grp((int) gi)) {
-                    Dev& d0 = devs[(size_t) groups[gi].mem[0]];
-                    Dev& d1 = devs[(size_t) groups[gi].mem[1]];
-                    cudaSetDevice(d0.id);
-                    cudaEventRecord(d0.ev_out, d0.st);
-                    cudaSetDevice(d1.id);
-                    cudaStreamWaitEvent(d1.st, d0.ev_out, 0);
+                    for (size_t p = 0; p + 1 < groups[gi].mem.size(); p += 2) {
+                        Dev& d0 = devs[(size_t) groups[gi].mem[p]];
+                        Dev& d1 = devs[(size_t) groups[gi].mem[p + 1]];
+                        cudaSetDevice(d0.id);
+                        cudaEventRecord(d0.ev_out, d0.st);
+                        cudaSetDevice(d1.id);
+                        cudaStreamWaitEvent(d1.st, d0.ev_out, 0);
+                    }
                 }
         }
         q.pos = r.p0 + keep;

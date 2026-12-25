@@ -5077,11 +5077,14 @@ static bool try_launch_bsoa_set(const SetArgs& a, cudaStream_t s, const int* h_b
 //     2: 4 <= r <= 8 -> skinny_m8_win (persistent OCC=4)
 //     3: r >= 9      -> regdirect_win<BM=16> (persistent OCC=3/4)
 //   buf[0..3] = bucket counts, buf[4..7] = bucket exclusive offsets into buf[16..]
-//   When no_flute == 1 (T > 409 without Q8 scratch), all 1 <= r <= 8 route to bucket 2 (skinny_m8).
+//   flags bit 0 (no_flute): route 1 <= r <= 3 to bucket 2 (skinny_m8).
+//   flags bit 1 (use_m16):  enable bucket 3 (regdirect_win<BM=16>) for r >= 9; when 0, r >= 9 routes to bucket 2.
 __global__ void build_win_buckets_kernel(const int* __restrict__ grp_start, const int* __restrict__ n_groups_ptr,
-                                         int max_g, int no_flute, int* __restrict__ buf) {
+                                         int max_g, int flags, int* __restrict__ buf) {
     const int lane = (int) threadIdx.x;
     if (lane >= 32) return;
+    const bool no_flute = (flags & 1) != 0;
+    const bool use_m16 = (flags & 2) != 0;
     int ng = (n_groups_ptr != nullptr) ? *n_groups_ptr : max_g;
     if (ng > max_g) ng = max_g;
     if (ng > 4080) ng = 4080;
@@ -5092,7 +5095,7 @@ __global__ void build_win_buckets_kernel(const int* __restrict__ grp_start, cons
         int b = -1;
         if (g < ng) {
             const int r = grp_start[g + 1] - grp_start[g];
-            if (r >= 9) b = 3;
+            if (use_m16 && r >= 9) b = 3;
             else if (r >= 4 || (no_flute && r >= 1)) b = 2;
             else if (r >= 2) b = 1;
             else if (r == 1) b = 0;
@@ -5119,7 +5122,7 @@ __global__ void build_win_buckets_kernel(const int* __restrict__ grp_start, cons
         int b = -1;
         if (g < ng) {
             const int r = grp_start[g + 1] - grp_start[g];
-            if (r >= 9) b = 3;
+            if (use_m16 && r >= 9) b = 3;
             else if (r >= 4 || (no_flute && r >= 1)) b = 2;
             else if (r >= 2) b = 1;
             else if (r == 1) b = 0;
@@ -5568,9 +5571,10 @@ static void dispatch_bsoa_decode_t(const Args& a, int groups, int ne_max, int de
         const unsigned sl = ds.slot.fetch_add(1u, std::memory_order_relaxed) % (unsigned) kRingSlots;
         int* buf = reinterpret_cast<int*>(ds.d_ring + (size_t) sl * kMaxTiles);
         const int max_g = std::min(groups, 4080);
-        const int no_flute = has_q8 ? 0 : 1;
+        const bool use_m16 = (ne_max >= 48);
+        const int bflags = (has_q8 ? 0 : 1) | (use_m16 ? 2 : 0);
         strata_ds4_launch(build_win_buckets_kernel, dim3(1u), 32u, 0, s,
-                          a.grp_start, a.n_groups, max_g, no_flute, buf);
+                          a.grp_start, a.n_groups, max_g, bflags, buf);
         const int* bkt_list = buf + 16;
 
         if (has_q8) {
@@ -5597,7 +5601,7 @@ static void dispatch_bsoa_decode_t(const Args& a, int groups, int ne_max, int de
                 strata_ds4_launch(iq_bsoa_skinny_m8_win_kernel<TY, GU, false>, (unsigned) gr_m8, 128, 0, s,
                                   a, bkt_list, buf + 2, buf + 6, max_g);
         }
-        if (ne_max >= 9) {
+        if (use_m16) {
             const int gr_m16 = std::min(GU ? 240 : 320, std::max(1, max_g * gx));
             strata_ds4_launch(iq_bsoa_regdirect_win_kernel<TY, GU, false>, (unsigned) gr_m16, 128, 0, s,
                               a, bkt_list, buf + 3, buf + 7, max_g);

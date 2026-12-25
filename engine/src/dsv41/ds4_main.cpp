@@ -2451,10 +2451,14 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         size_t in_air = pipe_wait.size();
         for (const PipeGroup& pg : pipe_q) in_air += pg.acts.size();
         for (const PipeGroup& pg : pipe_p0) in_air += pg.acts.size();
-        static const int pipe_spec_off_at = [] {
+        static const int pipe_spec_off_at_env = [] {
             const char* v = std::getenv("DS4_PIPE_SPEC_OFF_AT");
             if (v == nullptr) v = std::getenv("STRATA_DS4_PIPE_SPEC_OFF_AT");
-            return v != nullptr ? std::max(0, std::atoi(v)) : 8;
+            return v != nullptr ? std::max(0, std::atoi(v)) : -1;
+        }();
+        static const bool spipe_adapt_env = [] {
+            const char* v = std::getenv("DS4_PIPE_SPEC_ADAPTIVE");
+            return v != nullptr && std::atoi(v) != 0;
         }();
         static const int64_t pipe_spec_long_ctx = [] {
             const char* v = std::getenv("DS4_PIPE_SPEC_LONG_CTX");
@@ -2464,7 +2468,16 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const char* v = std::getenv("DS4_PIPE_SPEC_LONG_OFF_AT");
             return v != nullptr ? std::max(0, std::atoi(v)) : 16;
         }();
-        int eff_spec_off_at = pipe_spec_off_at;
+        int eff_spec_off_at = pipe_spec_off_at_env;
+        if (eff_spec_off_at < 0) {
+            if (spipe_adapt_env && m.pipe_spec_ready()) {
+                const int nsl_sp = std::min(8, m.pipe_spec_slots());
+                const int max_g = std::min(32, std::max(1, m.verify_max()));
+                eff_spec_off_at = std::min(16, nsl_sp * max_g + 1);
+            } else {
+                eff_spec_off_at = 8;
+            }
+        }
         if (eff_spec_off_at > 0 && pipe_spec_long_ctx > 0 && pipe_spec_long_off_at > eff_spec_off_at) {
             int64_t max_pos = 0;
             for (const Act* a : need) max_pos = std::max(max_pos, m.seq_pos(a->seq));
