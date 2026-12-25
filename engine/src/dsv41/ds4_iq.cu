@@ -4090,20 +4090,32 @@ __device__ __forceinline__ int fast_div_u32(int n_in, const FastDiv& f) {
     return (int) ((t + ((n - t) >> f.sh1)) >> f.sh2);
 }
 
-// Pure-VRAM tile builder for Block-SoA prefill: 3-bucket routing (full BM=32 OCC=4 tiles + remainder <=8 -> skinny_m8, 9..16 -> BM=16, 17..31 -> BM=32).
+// Pure-VRAM tile builder for Block-SoA prefill: 4-bucket routing (BM=64 OCC=3 for r>32 when o64>=0, else BM=32 OCC=4;
+// remainder <=8 -> skinny_m8, 9..16 -> BM=16, 17..32 -> BM=32, 33..64 -> BM=64).
 __global__ void build_v100_bsoa_tiles_kernel(const int* __restrict__ bounds, int n_exp, int skip_le, int skip_ge,
-                                             int2* __restrict__ out, int o8, int o16, int o32) {
+                                             int2* __restrict__ out, int o8, int o16, int o32, int o64) {
     if (threadIdx.x != 0) return;
     for (int e = 0; e < n_exp; ++e) {
         const int r = bounds[e + 1] - bounds[e];
         if (r <= skip_le || (skip_ge > 0 && r >= skip_ge)) continue;
         int off = 0;
-        for (; off + 32 <= r; off += 32) out[o32++] = make_int2(e, off);
-        const int rem = r - off;
-        if (rem > 0) {
-            if (rem <= 8) out[o8++] = make_int2(e, off);
-            else if (rem <= 16) out[o16++] = make_int2(e, off);
-            else out[o32++] = make_int2(e, off);
+        if (o64 >= 0) {
+            for (; off + 64 <= r; off += 64) out[o64++] = make_int2(e, off);
+            const int rem = r - off;
+            if (rem > 0) {
+                if (rem <= 8) out[o8++] = make_int2(e, off);
+                else if (rem <= 16) out[o16++] = make_int2(e, off);
+                else if (rem <= 32) out[o32++] = make_int2(e, off);
+                else out[o64++] = make_int2(e, off);
+            }
+        } else {
+            for (; off + 32 <= r; off += 32) out[o32++] = make_int2(e, off);
+            const int rem = r - off;
+            if (rem > 0) {
+                if (rem <= 8) out[o8++] = make_int2(e, off);
+                else if (rem <= 16) out[o16++] = make_int2(e, off);
+                else out[o32++] = make_int2(e, off);
+            }
         }
     }
 }
@@ -4120,7 +4132,7 @@ iq_bsoa_regdirect_kernel(const SetArgs a, const int2* __restrict__ tiles, int ch
     constexpr int kBK = 64;
     constexpr int LDX = kBK + 8;   // 72 halfs (16B aligned)
     constexpr int M_TILES = BM / 16;   // 1 (BM=16), 2 (BM=32), 4 (BM=64)
-    constexpr bool DOUBLE_BUF = (BM <= 32);
+    constexpr bool DOUBLE_BUF = (BM <= 64);
     constexpr int EPI_M = (BM > 32) ? 32 : BM;
     constexpr int EPI_MT = EPI_M / 16;
     constexpr int EPI_PASSES = M_TILES / EPI_MT;
@@ -4241,40 +4253,38 @@ iq_bsoa_regdirect_kernel(const SetArgs a, const int2* __restrict__ tiles, int ch
     commit_sx(sx_all, sx_pf);
     __syncthreads();
 
+    // Zero-SEL own/peer HMMA.884 scheduling: quadpairs in mma.m8n8k4 are independent, so acc[im][0] holds
+    // own weights (n_tile = is_hi) and acc[im][1] holds partner weights (n_tile = 1 ^ is_hi), remapped once in epilogue.
+    // Eliminates all 64 SEL/ch and overlaps SHFL.BFLY latency behind own-weight HMMA instructions (0-ULP exact).
     auto step_mma_w4 = [&](const uint4& w, const __half* sx_cur, int kk) {
+        const uint4 a0 = *reinterpret_cast<const uint4*>(sx_cur + q_m * LDX + kk);
         const uint32_t px0 = __shfl_xor_sync(0xffffffffu, w.x, 4);
         const uint32_t py0 = __shfl_xor_sync(0xffffffffu, w.y, 4);
-        const uint32_t b0x = is_hi ? px0 : w.x, b0y = is_hi ? py0 : w.y;
-        const uint32_t b1x = is_hi ? w.x : px0, b1y = is_hi ? w.y : py0;
         const uint32_t px1 = __shfl_xor_sync(0xffffffffu, w.z, 4);
         const uint32_t py1 = __shfl_xor_sync(0xffffffffu, w.w, 4);
-        const uint32_t c0x = is_hi ? px1 : w.z, c0y = is_hi ? py1 : w.w;
-        const uint32_t c1x = is_hi ? w.z : px1, c1y = is_hi ? w.w : py1;
-        // 1x 128-bit LDS.U.128 per M-tile (replaces 2x LDS.64!)
-        const uint4 a0 = *reinterpret_cast<const uint4*>(sx_cur + q_m * LDX + kk);
-        bsoa_mma_m8n8k4(acc[0][0], a0.x, a0.y, b0x, b0y);
-        bsoa_mma_m8n8k4(acc[0][1], a0.x, a0.y, b1x, b1y);
-        bsoa_mma_m8n8k4(acc[0][0], a0.z, a0.w, c0x, c0y);
-        bsoa_mma_m8n8k4(acc[0][1], a0.z, a0.w, c1x, c1y);
+        bsoa_mma_m8n8k4(acc[0][0], a0.x, a0.y, w.x, w.y);
+        bsoa_mma_m8n8k4(acc[0][0], a0.z, a0.w, w.z, w.w);
+        bsoa_mma_m8n8k4(acc[0][1], a0.x, a0.y, px0, py0);
+        bsoa_mma_m8n8k4(acc[0][1], a0.z, a0.w, px1, py1);
         if constexpr (M_TILES >= 2) {
             const uint4 a1 = *reinterpret_cast<const uint4*>(sx_cur + (16 + q_m) * LDX + kk);
-            bsoa_mma_m8n8k4(acc[1][0], a1.x, a1.y, b0x, b0y);
-            bsoa_mma_m8n8k4(acc[1][1], a1.x, a1.y, b1x, b1y);
-            bsoa_mma_m8n8k4(acc[1][0], a1.z, a1.w, c0x, c0y);
-            bsoa_mma_m8n8k4(acc[1][1], a1.z, a1.w, c1x, c1y);
+            bsoa_mma_m8n8k4(acc[1][0], a1.x, a1.y, w.x, w.y);
+            bsoa_mma_m8n8k4(acc[1][0], a1.z, a1.w, w.z, w.w);
+            bsoa_mma_m8n8k4(acc[1][1], a1.x, a1.y, px0, py0);
+            bsoa_mma_m8n8k4(acc[1][1], a1.z, a1.w, px1, py1);
         }
         if constexpr (M_TILES == 4) {
             const uint4 a2 = *reinterpret_cast<const uint4*>(sx_cur + (32 + q_m) * LDX + kk);
-            bsoa_mma_m8n8k4(acc[2][0], a2.x, a2.y, b0x, b0y);
-            bsoa_mma_m8n8k4(acc[2][1], a2.x, a2.y, b1x, b1y);
-            bsoa_mma_m8n8k4(acc[2][0], a2.z, a2.w, c0x, c0y);
-            bsoa_mma_m8n8k4(acc[2][1], a2.z, a2.w, c1x, c1y);
+            bsoa_mma_m8n8k4(acc[2][0], a2.x, a2.y, w.x, w.y);
+            bsoa_mma_m8n8k4(acc[2][0], a2.z, a2.w, w.z, w.w);
+            bsoa_mma_m8n8k4(acc[2][1], a2.x, a2.y, px0, py0);
+            bsoa_mma_m8n8k4(acc[2][1], a2.z, a2.w, px1, py1);
             if (has_m3) {
                 const uint4 a3 = *reinterpret_cast<const uint4*>(sx_cur + (48 + q_m) * LDX + kk);
-                bsoa_mma_m8n8k4(acc[3][0], a3.x, a3.y, b0x, b0y);
-                bsoa_mma_m8n8k4(acc[3][1], a3.x, a3.y, b1x, b1y);
-                bsoa_mma_m8n8k4(acc[3][0], a3.z, a3.w, c0x, c0y);
-                bsoa_mma_m8n8k4(acc[3][1], a3.z, a3.w, c1x, c1y);
+                bsoa_mma_m8n8k4(acc[3][0], a3.x, a3.y, w.x, w.y);
+                bsoa_mma_m8n8k4(acc[3][0], a3.z, a3.w, w.z, w.w);
+                bsoa_mma_m8n8k4(acc[3][1], a3.x, a3.y, px0, py0);
+                bsoa_mma_m8n8k4(acc[3][1], a3.z, a3.w, px1, py1);
             }
         }
     };
@@ -4405,7 +4415,7 @@ iq_bsoa_regdirect_kernel(const SetArgs a, const int2* __restrict__ tiles, int ch
                 const int rm1 = im_l * 16 + qp_m + r1_off;
 #pragma unroll
                 for (int in = 0; in < 2; ++in) {
-                    const int cn0 = wn + in * 16 + qp_n + col0;
+                    const int cn0 = wn + (in ^ is_hi) * 16 + qp_n + col0;
                     const float* d = acc[im][in];
                     so[rm0 * LDO + cn0 + 0] = d[0]; so[rm0 * LDO + cn0 + 1] = d[1];
                     so[rm0 * LDO + cn0 + 4] = d[4]; so[rm0 * LDO + cn0 + 5] = d[5];
@@ -4435,7 +4445,7 @@ iq_bsoa_regdirect_kernel(const SetArgs a, const int2* __restrict__ tiles, int ch
             const int rm1 = im * 16 + qp_m + r1_off;
 #pragma unroll
             for (int in = 0; in < 2; ++in) {
-                const int cn0 = n0 + wn + in * 16 + qp_n + col0;
+                const int cn0 = n0 + wn + (in ^ is_hi) * 16 + qp_n + col0;
                 if (cn0 + 5 >= N_mat) continue;
                 const float* d = acc[im][in];
                 if (rm0 < rows) {
@@ -5074,22 +5084,14 @@ iq_bsoa_regdirect_win_kernel(const Args a, const int* __restrict__ bkt_list,
                                 const uint32_t idx = ((qs_w >> (8 * il)) & 0xFFu) | (((qh >> (3 * il)) & 7u) << 8);
                                 const uint4 w = iq1_u16_to_u4(my_2b[idx], neg, dh2);
                                 const uint4 af4 = *reinterpret_cast<const uint4*>(sx_cur + q_m * LDX + sub * 32 + il * 8);
-                                {
-                                    const uint32_t px = __shfl_xor_sync(0xffffffffu, w.x, 4);
-                                    const uint32_t py = __shfl_xor_sync(0xffffffffu, w.y, 4);
-                                    const uint32_t b0x = is_hi ? px : w.x, b0y = is_hi ? py : w.y;
-                                    const uint32_t b1x = is_hi ? w.x : px, b1y = is_hi ? w.y : py;
-                                    bsoa_mma_m8n8k4(acc[0], af4.x, af4.y, b0x, b0y);
-                                    bsoa_mma_m8n8k4(acc[1], af4.x, af4.y, b1x, b1y);
-                                }
-                                {
-                                    const uint32_t px = __shfl_xor_sync(0xffffffffu, w.z, 4);
-                                    const uint32_t py = __shfl_xor_sync(0xffffffffu, w.w, 4);
-                                    const uint32_t b0x = is_hi ? px : w.z, b0y = is_hi ? py : w.w;
-                                    const uint32_t b1x = is_hi ? w.z : px, b1y = is_hi ? w.w : py;
-                                    bsoa_mma_m8n8k4(acc[0], af4.z, af4.w, b0x, b0y);
-                                    bsoa_mma_m8n8k4(acc[1], af4.z, af4.w, b1x, b1y);
-                                }
+                                const uint32_t px0 = __shfl_xor_sync(0xffffffffu, w.x, 4);
+                                const uint32_t py0 = __shfl_xor_sync(0xffffffffu, w.y, 4);
+                                const uint32_t px1 = __shfl_xor_sync(0xffffffffu, w.z, 4);
+                                const uint32_t py1 = __shfl_xor_sync(0xffffffffu, w.w, 4);
+                                bsoa_mma_m8n8k4(acc[0], af4.x, af4.y, w.x, w.y);
+                                bsoa_mma_m8n8k4(acc[0], af4.z, af4.w, w.z, w.w);
+                                bsoa_mma_m8n8k4(acc[1], af4.x, af4.y, px0, py0);
+                                bsoa_mma_m8n8k4(acc[1], af4.z, af4.w, px1, py1);
                             }
                         }
                         const int next_k = k_base + 64;
@@ -5119,22 +5121,14 @@ iq_bsoa_regdirect_win_kernel(const Args a, const int* __restrict__ bkt_list,
                                 const uint32_t idx7 = (aux32 >> (7 * il)) & 127u;
                                 const uint4 w = bsoa_apply_iq2_popc_scale(bsoa_unpack_iq2_0x6400(my_u64[gidx]), idx7, dh2);
                                 const uint4 af4 = *reinterpret_cast<const uint4*>(sx_cur + q_m * LDX + sub * 32 + il * 8);
-                                {
-                                    const uint32_t px = __shfl_xor_sync(0xffffffffu, w.x, 4);
-                                    const uint32_t py = __shfl_xor_sync(0xffffffffu, w.y, 4);
-                                    const uint32_t b0x = is_hi ? px : w.x, b0y = is_hi ? py : w.y;
-                                    const uint32_t b1x = is_hi ? w.x : px, b1y = is_hi ? w.y : py;
-                                    bsoa_mma_m8n8k4(acc[0], af4.x, af4.y, b0x, b0y);
-                                    bsoa_mma_m8n8k4(acc[1], af4.x, af4.y, b1x, b1y);
-                                }
-                                {
-                                    const uint32_t px = __shfl_xor_sync(0xffffffffu, w.z, 4);
-                                    const uint32_t py = __shfl_xor_sync(0xffffffffu, w.w, 4);
-                                    const uint32_t b0x = is_hi ? px : w.z, b0y = is_hi ? py : w.w;
-                                    const uint32_t b1x = is_hi ? w.z : px, b1y = is_hi ? w.w : py;
-                                    bsoa_mma_m8n8k4(acc[0], af4.z, af4.w, b0x, b0y);
-                                    bsoa_mma_m8n8k4(acc[1], af4.z, af4.w, b1x, b1y);
-                                }
+                                const uint32_t px0 = __shfl_xor_sync(0xffffffffu, w.x, 4);
+                                const uint32_t py0 = __shfl_xor_sync(0xffffffffu, w.y, 4);
+                                const uint32_t px1 = __shfl_xor_sync(0xffffffffu, w.z, 4);
+                                const uint32_t py1 = __shfl_xor_sync(0xffffffffu, w.w, 4);
+                                bsoa_mma_m8n8k4(acc[0], af4.x, af4.y, w.x, w.y);
+                                bsoa_mma_m8n8k4(acc[0], af4.z, af4.w, w.z, w.w);
+                                bsoa_mma_m8n8k4(acc[1], af4.x, af4.y, px0, py0);
+                                bsoa_mma_m8n8k4(acc[1], af4.z, af4.w, px1, py1);
                             }
                         }
                         const int next_k = k_base + 64;
@@ -5153,7 +5147,7 @@ iq_bsoa_regdirect_win_kernel(const Args a, const int* __restrict__ bkt_list,
                 constexpr int LDO = kTileBN + 4;
 #pragma unroll
                 for (int in = 0; in < 2; ++in) {
-                    const int cn0 = wn + in * 16 + qp_n + col0;
+                    const int cn0 = wn + (in ^ is_hi) * 16 + qp_n + col0;
                     const float* d = acc[in];
                     so[rm0 * LDO + cn0 + 0] = d[0]; so[rm0 * LDO + cn0 + 1] = d[1];
                     so[rm0 * LDO + cn0 + 4] = d[4]; so[rm0 * LDO + cn0 + 5] = d[5];
@@ -5186,7 +5180,7 @@ iq_bsoa_regdirect_win_kernel(const Args a, const int* __restrict__ bkt_list,
             } else {
 #pragma unroll
                 for (int in = 0; in < 2; ++in) {
-                    const int cn0 = n0 + wn + in * 16 + qp_n + col0;
+                    const int cn0 = n0 + wn + (in ^ is_hi) * 16 + qp_n + col0;
                     if (cn0 + 5 >= N_mat) continue;
                     const float* d = acc[in];
                     if (rm0 < rows) {
@@ -5209,37 +5203,60 @@ iq_bsoa_regdirect_win_kernel(const Args a, const int* __restrict__ bkt_list,
 #endif
 }
 
+static bool bsoa_bm64_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("DS4_BSOA_BM64");
+        return (e == nullptr || e[0] == '\0') ? true : (std::atoi(e) != 0);
+    }();
+    return on;
+}
+
 template <int TY, bool GU>
 static bool dispatch_bsoa_set(const SetArgs& a, cudaStream_t s, int dev, const int* h_bounds) {
     const int n_out = GU ? a.n_ff : a.n_embd;
     const int gx = (n_out + (GU ? 63 : 127)) / (GU ? 64 : 128);
+    const bool use_bm64 = bsoa_bm64_enabled();
     if (h_bounds != nullptr) {
-        int n8 = 0, n16 = 0, n32 = 0;
+        int n8 = 0, n16 = 0, n32 = 0, n64 = 0;
         for (int e = 0; e < a.n_exp; ++e) {
             const int r = h_bounds[e + 1] - h_bounds[e];
             if (r <= a.skip_le || (a.skip_ge > 0 && r >= a.skip_ge)) continue;
-            n32 += (r >> 5);
-            const int rem = r & 31;
-            if (rem > 0) {
-                if (rem <= 8) ++n8;
-                else if (rem <= 16) ++n16;
-                else ++n32;
+            if (use_bm64) {
+                n64 += (r >> 6);
+                const int rem = r & 63;
+                if (rem > 0) {
+                    if (rem <= 8) ++n8;
+                    else if (rem <= 16) ++n16;
+                    else if (rem <= 32) ++n32;
+                    else ++n64;
+                }
+            } else {
+                n32 += (r >> 5);
+                const int rem = r & 31;
+                if (rem > 0) {
+                    if (rem <= 8) ++n8;
+                    else if (rem <= 16) ++n16;
+                    else ++n32;
+                }
             }
         }
-        const int total = n8 + n16 + n32;
+        const int total = n8 + n16 + n32 + n64;
         if (total == 0) return true;
         if (total <= kMaxTiles) {
             DevState& ds = g_dev[dev];
             const unsigned sl = ds.slot.fetch_add(1u, std::memory_order_relaxed) % (unsigned) kRingSlots;
             int2* dt = ds.d_ring + (size_t) sl * kMaxTiles;
             strata_ds4_launch(build_v100_bsoa_tiles_kernel, dim3(1u), 32u, 0, s,
-                              a.bounds, a.n_exp, a.skip_le, a.skip_ge, dt, 0, n8, n8 + n16);
+                              a.bounds, a.n_exp, a.skip_le, a.skip_ge, dt,
+                              0, n8, n8 + n16, use_bm64 ? (n8 + n16 + n32) : -1);
             if (n8 > 0)
                 strata_ds4_launch(iq_bsoa_skinny_m8_set_kernel<TY, GU>, dim3((unsigned) gx, (unsigned) n8), 128, 0, s, a, dt);
             if (n16 > 0)
                 strata_ds4_launch(iq_bsoa_regdirect_kernel<TY, GU, 16, 4>, dim3((unsigned) gx, (unsigned) n16), 128, 0, s, a, dt + n8, 1);
             if (n32 > 0)
                 strata_ds4_launch(iq_bsoa_regdirect_kernel<TY, GU, 32, 4>, dim3((unsigned) gx, (unsigned) n32), 128, 0, s, a, dt + n8 + n16, 1);
+            if (n64 > 0)
+                strata_ds4_launch(iq_bsoa_regdirect_kernel<TY, GU, 64, 3>, dim3((unsigned) gx, (unsigned) n64), 128, 0, s, a, dt + n8 + n16 + n32, 1);
             return true;
         }
     }
@@ -5247,9 +5264,12 @@ static bool dispatch_bsoa_set(const SetArgs& a, cudaStream_t s, int dev, const i
         strata_ds4_launch(iq_bsoa_skinny_m8_set_kernel<TY, GU>, dim3((unsigned) gx, (unsigned) a.n_exp), 128, 0, s, a, nullptr);
     } else if (a.max_rows <= 16) {
         strata_ds4_launch(iq_bsoa_regdirect_kernel<TY, GU, 16, 4>, dim3((unsigned) gx, (unsigned) a.n_exp), 128, 0, s, a, nullptr, 1);
-    } else {
+    } else if (!use_bm64 || a.max_rows <= 32) {
         const int ch = (a.max_rows + 31) >> 5;
         strata_ds4_launch(iq_bsoa_regdirect_kernel<TY, GU, 32, 4>, dim3((unsigned) gx, (unsigned) (a.n_exp * ch)), 128, 0, s, a, nullptr, ch);
+    } else {
+        const int ch = (a.max_rows + 63) >> 6;
+        strata_ds4_launch(iq_bsoa_regdirect_kernel<TY, GU, 64, 3>, dim3((unsigned) gx, (unsigned) (a.n_exp * ch)), 128, 0, s, a, nullptr, ch);
     }
     return true;
 }
@@ -5690,6 +5710,7 @@ static void cfg_bsoa_one() {
     };
     carve(iq_bsoa_regdirect_kernel<TY, GU, 16, 4>, carve_reg);
     carve(iq_bsoa_regdirect_kernel<TY, GU, 32, 4>, carve_reg);
+    carve(iq_bsoa_regdirect_kernel<TY, GU, 64, 3>, carve_reg);
     carve(iq_bsoa_skinny_m8_set_kernel<TY, GU>);
     carve(iq_bsoa_skinny_m8_win_kernel<TY, GU, false>);
     carve(iq_bsoa_skinny_m8_win_kernel<TY, GU, true>);
