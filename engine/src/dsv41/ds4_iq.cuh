@@ -160,6 +160,19 @@ int mma884_mask();
 bool gemm_q5k_mma884(const uint8_t* w, size_t ld, int k, int n, int ncol,
                      const float* xf, size_t xf_cs, uint16_t* xh_scratch, size_t xh_bytes,
                      float* y, size_t ycs, const float* bias, float alpha, bool reuse_xh, cudaStream_t s);
+struct Q5kBatchJob {
+    const uint8_t* w = nullptr;
+    size_t ld = 0;
+    const float* xf = nullptr;
+    size_t xf_cs = 0;
+    float* y = nullptr;
+    size_t y_cs = 0;
+    const float* bias = nullptr;
+    float alpha = 1.0f;
+    int n = 0;
+};
+bool gemm_q5k_batch(const Q5kBatchJob* jobs, int nj, int k, int ncol,
+                    uint16_t* xh_scratch, size_t xh_bytes, cudaStream_t s);
 bool gemm_q5k_swiglu_mma884(const uint8_t* w1, size_t ld1, const uint8_t* w3, size_t ld3,
                             int k, int n, int ncol, float limit,
                             const float* xf, size_t xf_cs, uint16_t* xh_scratch, size_t xh_bytes,
