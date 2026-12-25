@@ -743,7 +743,7 @@ __global__ void __launch_bounds__(kThreads) q8_mv_kernel(const BfJobs J) {
 
 // Narrow-N B=1 Q8_0 Split-K=4 GEMV (4 warps/row = 2 rows/CTA, Fetch128Q8 LDG.E.EF.128, 0 B extra VRAM, 0 atomics)
 // Boosts wkv (N=512: 64->256 CTAs) and wq_a (N=1280: 160->640 CTAs).
-__global__ void __launch_bounds__(kThreads, 4) q8_mv_sk4_kernel(const BfJobs J) {
+__global__ void __launch_bounds__(kThreads, 5) q8_mv_sk4_kernel(const BfJobs J) {
     __shared__ __align__(16) uint32_t stage[kWarps][32 * kQ8Bytes / 4];
     __shared__ float red[2][4];
     const BfJob& b = J.j[blockIdx.y];
@@ -788,7 +788,104 @@ __global__ void __launch_bounds__(kThreads, 4) q8_mv_sk4_kernel(const BfJobs J) 
     }
 }
 
-// Multi-column Q8_0 GEMV (NC >= 2, staged): CTA-shared bank-conflict-free sm_xq/sm_xd + single pipelined Fetch<34>
+struct Q8GrpB1Args {
+    BfJobs J;
+    int row_off[x3::kMaxMvJobs + 1];
+    int nj;
+};
+
+// Flattened 1D-grid B=1 Q8_0 Split-K=5 GEMV (5 warps/row = 160t/CTA, 100% load-balanced for K=5120 nb=160 = 5x32,
+// Fetch128Q8 LDG.E.EF.128, ZERO dead tail CTAs across heterogeneous {wq_a(1280), wkv(512), c_wkv(512), c_wgate(512)}!)
+__global__ void __launch_bounds__(160, 8) q8_mv_sk5_grouped_kernel(const Q8GrpB1Args A) {
+    __shared__ __align__(16) uint32_t stage[5][32 * kQ8Bytes / 4];
+    __shared__ float red[5];
+    const int flat_row = (int) blockIdx.x;
+    if (flat_row >= A.row_off[A.nj]) return;
+    int job = 0;
+#pragma unroll
+    for (int i = 1; i < x3::kMaxMvJobs; ++i) {
+        if (i < A.nj && flat_row >= A.row_off[i]) job = i;
+    }
+    const BfJob& b = A.J.j[job];
+    const int row = flat_row - A.row_off[job];
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    const int nb = b.k >> 5;
+    const uint8_t* w = (const uint8_t*) b.w + (size_t) row * b.ld;
+    float acc = 0.0f;
+    Fetch128Q8 F;
+    const int b_init = warp * 32;
+    if (b_init < nb) {
+        F.load(w, b_init, 32);
+        for (int b0 = b_init; b0 < nb; b0 += 160) {
+            F.store(stage[warp]);
+            if (b0 + 160 < nb) F.load(w, b0 + 160, 32);
+            const int kb = b0 + lane;
+            int v[8];
+            const float dw = q8_words_s(stage[warp], lane, v);
+            const int4* xp = (const int4*) (b.xq + (size_t) kb * 32);
+            const int4 xa = xp[0], xb = xp[1];
+            int sum = __dp4a(v[0], xa.x, 0);
+            sum = __dp4a(v[1], xa.y, sum);
+            sum = __dp4a(v[2], xa.z, sum);
+            sum = __dp4a(v[3], xa.w, sum);
+            sum = __dp4a(v[4], xb.x, sum);
+            sum = __dp4a(v[5], xb.y, sum);
+            sum = __dp4a(v[6], xb.z, sum);
+            sum = __dp4a(v[7], xb.w, sum);
+            acc = fmaf(dw * b.xd[kb], (float) sum, acc);
+        }
+    }
+    const float wsum = warp_sum(acc);
+    if (lane == 0) red[warp] = wsum;
+    __syncthreads();
+    if (warp == 0 && lane == 0) {
+        const float tot = (red[0] + red[1]) + (red[2] + red[3]) + red[4];
+        b.y[row] = b.alpha * tot + (b.bias != nullptr ? b.bias[row] : 0.0f);
+    }
+}
+
+// Flattened 1D-grid B=1 Q8_0 1-warp/row GEMV (4 rows/CTA = 128t, 10 CTAs/SM = 40 warps/SM,
+// Fetch128Q8 LDG.E.EF.128, 0 barriers, 0 dead tail CTAs, 5-iter pipelined HBM2 overlap!)
+__global__ void __launch_bounds__(128, 10) q8_mv_grouped_b1_kernel(const Q8GrpB1Args A) {
+    __shared__ __align__(16) uint32_t stage[4][32 * kQ8Bytes / 4];
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    const int flat_row = (int) blockIdx.x * 4 + warp;
+    if (flat_row >= A.row_off[A.nj]) return;
+    int job = 0;
+#pragma unroll
+    for (int i = 1; i < x3::kMaxMvJobs; ++i) {
+        if (i < A.nj && flat_row >= A.row_off[i]) job = i;
+    }
+    const BfJob& b = A.J.j[job];
+    const int row = flat_row - A.row_off[job];
+    const int nb = b.k >> 5;
+    const uint8_t* w = (const uint8_t*) b.w + (size_t) row * b.ld;
+    float acc = 0.0f;
+    Fetch128Q8 F;
+    F.load(w, 0, 32);
+    for (int b0 = 0; b0 < nb; b0 += 32) {
+        F.store(stage[warp]);
+        if (b0 + 32 < nb) F.load(w, b0 + 32, 32);
+        const int kb = b0 + lane;
+        int v[8];
+        const float dw = q8_words_s(stage[warp], lane, v);
+        const int4* xp = (const int4*) (b.xq + (size_t) kb * 32);
+        const int4 xa = xp[0], xb = xp[1];
+        int sum = __dp4a(v[0], xa.x, 0);
+        sum = __dp4a(v[1], xa.y, sum);
+        sum = __dp4a(v[2], xa.z, sum);
+        sum = __dp4a(v[3], xa.w, sum);
+        sum = __dp4a(v[4], xb.x, sum);
+        sum = __dp4a(v[5], xb.y, sum);
+        sum = __dp4a(v[6], xb.z, sum);
+        sum = __dp4a(v[7], xb.w, sum);
+        acc = fmaf(dw * b.xd[kb], (float) sum, acc);
+    }
+    const float v = warp_sum(acc);
+    if (lane == 0) b.y[row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+}
+
+// Multi-column Q8_0 GEMV (NC >= 2, staged): CTA-shared bank-conflict-free sm_xq/sm_xd + Fetch128Q8 LDG.E.EF.128 fast path
 // across NR output rows per warp (keeps register count <= 64 and eliminates redundant global/L1 activation loads).
 template <int NC, int NR>
 __global__ void __launch_bounds__(kThreads, NR == 2 ? 4 : 3) q8_mv_sm_kernel(const BfJobs J) {
@@ -803,6 +900,7 @@ __global__ void __launch_bounds__(kThreads, NR == 2 ? 4 : 3) q8_mv_sm_kernel(con
     const int wp = tid >> 5, lane = tid & 31;
     const int row0 = row_base + wp * NR;
     const int nb = b.k / 32;
+    const bool vec16 = (((uintptr_t) b.w & 15u) == 0u) && ((b.ld & 15u) == 0u) && ((nb & 31) == 0);
 
     float acc[NR][NC];
 #pragma unroll
@@ -810,12 +908,10 @@ __global__ void __launch_bounds__(kThreads, NR == 2 ? 4 : 3) q8_mv_sm_kernel(con
 #pragma unroll
         for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
 
-    Fetch<kQ8Bytes> F;
-    if (nb > 0 && row0 < b.n) F.load((const uint8_t*) b.w + (size_t) row0 * b.ld, 0, min(32, nb));
-
-    for (int b0 = 0; b0 < nb; b0 += 32) {
-        const int nbk = min(32, nb - b0);
-        if (nbk == 32) {
+    if (vec16) {
+        Fetch128Q8 F16;
+        if (nb > 0 && row0 < b.n) F16.load((const uint8_t*) b.w + (size_t) row0 * b.ld, 0, 32);
+        for (int b0 = 0; b0 < nb; b0 += 32) {
             const int tot = b.ncol * 64;
             for (int idx = tid; idx < tot; idx += kThreads) {
                 const int c = idx >> 6, f = idx & 63;
@@ -826,29 +922,16 @@ __global__ void __launch_bounds__(kThreads, NR == 2 ? 4 : 3) q8_mv_sm_kernel(con
                 const int c = idx >> 5, f = idx & 31;
                 sm_xd[c][f] = __ldg(b.xd + (size_t) c * nb + b0 + f);
             }
-        } else {
-            const int n_i4 = nbk * 2;
-#pragma unroll 1
-            for (int c = 0; c < b.ncol; ++c) {
-                if (tid < n_i4)
-                    sm_xq[c][tid & 1][tid >> 1] = __ldg((const int4*) (b.xq + (size_t) c * b.k + (size_t) b0 * 32) + tid);
-                if (tid < nbk)
-                    sm_xd[c][tid] = __ldg(b.xd + (size_t) c * nb + b0 + tid);
-            }
-        }
-        __syncthreads();
-
+            __syncthreads();
 #pragma unroll
-        for (int r = 0; r < NR; ++r) {
-            const int row = row0 + r;
-            if (row < b.n) {
-                F.store(stage[wp]);
-                if (r + 1 < NR && row + 1 < b.n) {
-                    F.load((const uint8_t*) b.w + (size_t) (row + 1) * b.ld, b0, nbk);
-                } else if (b0 + 32 < nb && row0 < b.n) {
-                    F.load((const uint8_t*) b.w + (size_t) row0 * b.ld, b0 + 32, min(32, nb - b0 - 32));
-                }
-                if (lane < nbk) {
+            for (int r = 0; r < NR; ++r) {
+                const int row = row0 + r;
+                if (row < b.n) {
+                    F16.store(stage[wp]);
+                    if (r + 1 < NR && row + 1 < b.n)
+                        F16.load((const uint8_t*) b.w + (size_t) (row + 1) * b.ld, b0, 32);
+                    else if (b0 + 32 < nb && row0 < b.n)
+                        F16.load((const uint8_t*) b.w + (size_t) row0 * b.ld, b0 + 32, 32);
                     int v[8];
                     const float dw = q8_words_s(stage[wp], lane, v);
 #pragma unroll
@@ -868,8 +951,67 @@ __global__ void __launch_bounds__(kThreads, NR == 2 ? 4 : 3) q8_mv_sm_kernel(con
                         }
                 }
             }
+            __syncthreads();
         }
-        __syncthreads();
+    } else {
+        Fetch<kQ8Bytes> F;
+        if (nb > 0 && row0 < b.n) F.load((const uint8_t*) b.w + (size_t) row0 * b.ld, 0, min(32, nb));
+        for (int b0 = 0; b0 < nb; b0 += 32) {
+            const int nbk = min(32, nb - b0);
+            if (nbk == 32) {
+                const int tot = b.ncol * 64;
+                for (int idx = tid; idx < tot; idx += kThreads) {
+                    const int c = idx >> 6, f = idx & 63;
+                    sm_xq[c][f & 1][f >> 1] = __ldg((const int4*) (b.xq + (size_t) c * b.k + (size_t) b0 * 32) + f);
+                }
+                const int totd = b.ncol * 32;
+                for (int idx = tid; idx < totd; idx += kThreads) {
+                    const int c = idx >> 5, f = idx & 31;
+                    sm_xd[c][f] = __ldg(b.xd + (size_t) c * nb + b0 + f);
+                }
+            } else {
+                const int n_i4 = nbk * 2;
+#pragma unroll 1
+                for (int c = 0; c < b.ncol; ++c) {
+                    if (tid < n_i4)
+                        sm_xq[c][tid & 1][tid >> 1] = __ldg((const int4*) (b.xq + (size_t) c * b.k + (size_t) b0 * 32) + tid);
+                    if (tid < nbk)
+                        sm_xd[c][tid] = __ldg(b.xd + (size_t) c * nb + b0 + tid);
+                }
+            }
+            __syncthreads();
+#pragma unroll
+            for (int r = 0; r < NR; ++r) {
+                const int row = row0 + r;
+                if (row < b.n) {
+                    F.store(stage[wp]);
+                    if (r + 1 < NR && row + 1 < b.n)
+                        F.load((const uint8_t*) b.w + (size_t) (row + 1) * b.ld, b0, nbk);
+                    else if (b0 + 32 < nb && row0 < b.n)
+                        F.load((const uint8_t*) b.w + (size_t) row0 * b.ld, b0 + 32, min(32, nb - b0 - 32));
+                    if (lane < nbk) {
+                        int v[8];
+                        const float dw = q8_words_s(stage[wp], lane, v);
+#pragma unroll
+                        for (int c = 0; c < NC; ++c)
+                            if (c < b.ncol) {
+                                const int4 xa = sm_xq[c][0][lane];
+                                const int4 xb = sm_xq[c][1][lane];
+                                int sum = __dp4a(v[0], xa.x, 0);
+                                sum = __dp4a(v[1], xa.y, sum);
+                                sum = __dp4a(v[2], xa.z, sum);
+                                sum = __dp4a(v[3], xa.w, sum);
+                                sum = __dp4a(v[4], xb.x, sum);
+                                sum = __dp4a(v[5], xb.y, sum);
+                                sum = __dp4a(v[6], xb.z, sum);
+                                sum = __dp4a(v[7], xb.w, sum);
+                                acc[r][c] = fmaf(dw * sm_xd[c][lane], (float) sum, acc[r][c]);
+                            }
+                    }
+                }
+            }
+            __syncthreads();
+        }
     }
 
 #pragma unroll
@@ -1916,16 +2058,46 @@ void mv_launch(int f, const BfJobs& J, int nj, int max_n, int max_k, bool vec, c
                 strata_ds4_launch(q8_mv_sm_kernel<NC, 1>, grid, kThreads, 0, s, J);
             } else {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-                bool all_sk4 = (NC == 1 && max_n <= 1024 && max_k >= 2048);
-                for (int i = 0; all_sk4 && i < nj; ++i) {
-                    const BfJob& bj = J.j[i];
-                    if (((uintptr_t) bj.w & 15u) != 0 || (bj.ld & 15u) != 0 || ((bj.k / 32) & 31) != 0 || bj.k < 2048)
-                        all_sk4 = false;
-                }
-                if (all_sk4) {
-                    const dim3 gsk4((unsigned) ((max_n + 1) / 2), (unsigned) nj);
-                    strata_ds4_launch(q8_mv_sk4_kernel, gsk4, kThreads, 0, s, J);
-                    return;
+                if constexpr (NC == 1) {
+                    bool all_vec16 = true;
+                    bool all_sk5 = true;
+                    int tot_rows = 0;
+                    for (int i = 0; i < nj; ++i) {
+                        const BfJob& bj = J.j[i];
+                        const int nb = bj.k >> 5;
+                        if (((uintptr_t) bj.w & 15u) != 0 || (bj.ld & 15u) != 0 || (nb & 31) != 0 || nb <= 0) {
+                            all_vec16 = false;
+                            all_sk5 = false;
+                        } else if (nb % 160 != 0) {
+                            all_sk5 = false;
+                        }
+                        tot_rows += bj.n;
+                    }
+                    if (all_sk5 && tot_rows <= 1024) {
+                        Q8GrpB1Args ga{};
+                        ga.J = J;
+                        ga.nj = nj;
+                        int off = 0;
+                        for (int i = 0; i < nj; ++i) { ga.row_off[i] = off; off += J.j[i].n; }
+                        ga.row_off[nj] = off;
+                        strata_ds4_launch(q8_mv_sk5_grouped_kernel, dim3((unsigned) tot_rows), 160, 0, s, ga);
+                        return;
+                    }
+                    if (all_vec16 && nj >= 2) {
+                        Q8GrpB1Args ga{};
+                        ga.J = J;
+                        ga.nj = nj;
+                        int off = 0;
+                        for (int i = 0; i < nj; ++i) { ga.row_off[i] = off; off += J.j[i].n; }
+                        ga.row_off[nj] = off;
+                        strata_ds4_launch(q8_mv_grouped_b1_kernel, dim3((unsigned) ((tot_rows + 3) / 4)), 128, 0, s, ga);
+                        return;
+                    }
+                    if (all_vec16 && max_n <= 1024 && max_k >= 2048) {
+                        const dim3 gsk4((unsigned) ((max_n + 1) / 2), (unsigned) nj);
+                        strata_ds4_launch(q8_mv_sk4_kernel, gsk4, kThreads, 0, s, J);
+                        return;
+                    }
                 }
 #endif
                 strata_ds4_launch(q8_mv_kernel<NC, true>, grid, kThreads, 0, s, J);
@@ -2051,6 +2223,35 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
                         bj[i].n = m.n;
                     }
                     if (all_q5k_same && iq::gemm_q5k_batch(bj, n, b_k, b_col, reinterpret_cast<uint16_t*>(sc->mq), xh_cap, s)) {
+                        check("mv");
+                        return true;
+                    }
+                }
+                // Batch homogeneous Q8_0 multi-jobs (e.g. {wq_a(1280), wkv(512), c_wkv(512), c_wgate(512)}) into 1 launch!
+                if (n >= 2 && (mask & 2) != 0) {
+                    const x3::Mat& m0 = *jobs[0].m;
+                    const int b_k = m0.k, b_col = jobs[0].ncol;
+                    bool all_q8_same = (m0.fmt == kFmtQ8_0 && b_col >= min_m && b_k >= 64 && (b_k & 63) == 0);
+                    iq::Q5kBatchJob bj[x3::kMaxMvJobs];
+                    for (int i = 0; all_q8_same && i < n; ++i) {
+                        const x3::MvJob& q = jobs[i];
+                        const x3::Mat& m = *q.m;
+                        if (m.fmt != kFmtQ8_0 || m.k != b_k || q.ncol != b_col ||
+                            m.raw == nullptr || q.xf == nullptr || q.y == nullptr) {
+                            all_q8_same = false;
+                            break;
+                        }
+                        bj[i].w = (const uint8_t*) m.raw;
+                        bj[i].ld = row_stride(m);
+                        bj[i].xf = q.xf;
+                        bj[i].xf_cs = q.ncol > 1 ? q.xf_cs : (size_t) m.k;
+                        bj[i].y = q.y;
+                        bj[i].y_cs = q.y_cs;
+                        bj[i].bias = q.bias;
+                        bj[i].alpha = q.alpha;
+                        bj[i].n = m.n;
+                    }
+                    if (all_q8_same && iq::gemm_q8_0_batch(bj, n, b_k, b_col, reinterpret_cast<uint16_t*>(sc->mq), xh_cap, s)) {
                         check("mv");
                         return true;
                     }

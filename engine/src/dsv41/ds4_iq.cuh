@@ -180,6 +180,8 @@ bool gemm_q5k_swiglu_mma884(const uint8_t* w1, size_t ld1, const uint8_t* w3, si
 bool gemm_q8_0_mma884(const uint8_t* w, size_t ld, int k, int n, int ncol,
                       const float* xf, size_t xf_cs, uint16_t* xh_scratch, size_t xh_bytes,
                       float* y, size_t ycs, const float* bias, float alpha, bool reuse_xh, cudaStream_t s);
+bool gemm_q8_0_batch(const Q5kBatchJob* jobs, int nj, int k, int ncol,
+                     uint16_t* xh_scratch, size_t xh_bytes, cudaStream_t s);
 bool gemm_bf16_mma884(const uint16_t* w, size_t ld, int k, int n, int ncol,
                       const float* xf, size_t xf_cs, uint16_t* xh_scratch, size_t xh_bytes,
                       float* y, size_t ycs, const float* bias, float alpha, bool reuse_xh, cudaStream_t s);
