@@ -101,6 +101,10 @@ class ChatTemplate:
         self._is_nemochonk = tool_format == "nemochonk"  # NemoChonk-Nano-95B-A7B (serve/nemochonk_dialect.py): Tekken v15, `[TOOL_CALLS]NAME[ARGS]{json}`
         self._is_muse = tool_format == "muse"            # Muse Glimmer: ATEM calls and `to=NAME` channel headers
         self._is_dsml = tool_format == "dsml"            # DeepSeek-V4.1-Flash-1214: `<｜DSML｜ calls>` parallel tool calls
+        self._fast_v41 = False
+        if self._is_dsml:
+            from serve import dsml as _dsml
+            self._fast_v41 = (self.source == _dsml.fixture_template_source())
         self._muse_flat_warned = False
         from serve import qwen4_dialect as _qwen4_dialect
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
@@ -160,6 +164,10 @@ class ChatTemplate:
                                    "keeping its qualified examples (the model may repeat the namespace)")
         if self._is_dsml and "drop_thinking" not in kwargs:
             kwargs = dict(kwargs, drop_thinking=False)
+        if self._fast_v41 and all(isinstance(m, Mapping) for m in messages):
+            from serve import dsml as _dsml
+            return _dsml.render_v41_prompt(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                                           **kwargs)
         return template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                **kwargs)
 

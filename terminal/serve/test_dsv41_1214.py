@@ -238,5 +238,94 @@ class Dsv41SamplingKindAndVision(unittest.TestCase):
             self.assertIsNone(ds_pictures.DsPictures.from_config({**cfg, "ui_vision_enabled": False, "args": off_argv}))
 
 
+
+
+class FastV41TemplateParity(unittest.TestCase):
+    """Linear-time Python fast path for the official 1214 template matches Sandboxed Jinja2 bit-for-bit."""
+
+    def test_fast_path_matches_jinja_across_randomized_histories_and_errors(self):
+        import random
+        tpl = frontend.ChatTemplate(dsml.FIXTURE_TEMPLATE)
+        self.assertTrue(tpl._fast_v41)
+
+        def jinja_render(msgs, tools=None, add_generation_prompt=True, **kw):
+            prev = tpl._fast_v41
+            tpl._fast_v41 = False
+            try:
+                return tpl.render(msgs, tools=tools, add_generation_prompt=add_generation_prompt, **kw)
+            finally:
+                tpl._fast_v41 = prev
+
+        rng = random.Random(1214)
+        for _ in range(100):
+            n_tools = rng.choice([0, 1, 3])
+            tools = None
+            if n_tools:
+                tools = []
+                for t in range(n_tools):
+                    ns_kind = rng.choice(["none", "str", "dict", "prefix"])
+                    name = f"ns{t}::fn_{t}" if ns_kind == "prefix" else f"fn_{t}"
+                    entry = {"type": "function", "function": {"name": name, "description": f"D{t}", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}}}
+                    if ns_kind == "str":
+                        entry["namespace"] = f"myns_{t}"
+                    elif ns_kind == "dict":
+                        entry["namespace"] = {"name": f"myns_{t}", "description": f"ND{t}"}
+                    tools.append(entry)
+            msgs = []
+            if rng.random() < 0.7:
+                sm = {"role": "system", "content": rng.choice(["", "Sys", [{"type": "text", "text": "SB"}, {"type": "image"}]])}
+                if rng.random() < 0.25:
+                    sm["response_format"] = {"type": "json_schema", "schema": {"type": "object"}}
+                msgs.append(sm)
+            for st_i in range(rng.randint(1, 5)):
+                um = {"role": "user", "content": f"U{st_i}"} if rng.random() < 0.6 else {
+                    "role": "user", "content": [{"type": "text", "text": f"B{st_i}"}, {"type": "image_url", "image_url": {"url": "x"}}, {"type": "audio"}]
+                }
+                if rng.random() < 0.15:
+                    um["task"] = rng.choice(["action", "query", "domain", "read_url"])
+                msgs.append(um)
+                am = {"role": "assistant", "content": rng.choice(["", f"A{st_i}"]), "reasoning_content": f"R{st_i}"}
+                if rng.random() < 0.5:
+                    tcs = [{"id": f"c_{st_i}_{c}", "type": "function", "function": {"name": f"fn_{c}", "arguments": {"s": f"v{c}", "n": c, "b": True}}} for c in range(2)]
+                    am["tool_calls"] = tcs
+                    msgs.append(am)
+                    msgs.append({"role": "tool", "tool_call_id": f"c_{st_i}_1", "content": [{"type": "text", "text": "r1"}, {"type": "image"}]})
+                    msgs.append({"role": "tool", "tool_call_id": f"c_{st_i}_0", "content": "r0"})
+                else:
+                    msgs.append(am)
+            kw = {}
+            if rng.random() < 0.5:
+                kw["thinking_mode"] = rng.choice(["thinking", "chat"])
+            if rng.random() < 0.5:
+                kw["drop_thinking"] = rng.choice([True, False])
+            if rng.random() < 0.6:
+                kw["reasoning_effort"] = rng.choice(["none", "low", "high", "max", 1, 50, 100])
+            agp = rng.choice([True, False])
+            self.assertEqual(tpl.render(msgs, tools=tools, add_generation_prompt=agp, **kw),
+                             jinja_render(msgs, tools=tools, add_generation_prompt=agp, **kw))
+
+        # Error messages match verbatim
+        for emsgs, ekw in [
+            ([{"role": "user", "content": "hi"}], {"thinking_mode": "bad"}),
+            ([{"role": "user", "content": "hi"}], {"reasoning_effort": True}),
+            ([{"role": "user", "content": "x <｜deepseek_image｜>"}], {}),
+            ([{"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "f", "arguments": "{}"}}]}], {}),
+            ([{"role": "bogus", "content": "x"}], {}),
+        ]:
+            with self.assertRaises(frontend.TemplateRequestError) as e1:
+                jinja_render(emsgs, **ekw)
+            with self.assertRaises(frontend.TemplateRequestError) as e2:
+                tpl.render(emsgs, **ekw)
+            self.assertEqual(str(e1.exception), str(e2.exception))
+
+    def test_customized_template_falls_back_to_jinja(self):
+        with tempfile.TemporaryDirectory() as d:
+            custom = Path(d) / "custom.jinja"
+            custom.write_text(dsml.fixture_template_source() + "{#- custom -#}", encoding="utf-8")
+            tpl = frontend.ChatTemplate(custom)
+            self.assertFalse(tpl._fast_v41)
+            self.assertIn("<｜User｜>hi", tpl.render([{"role": "user", "content": "hi"}]))
+
+
 if __name__ == "__main__":
     unittest.main()

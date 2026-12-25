@@ -19,7 +19,8 @@ OutputParser behind it.
 """
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Mapping
+import json
 import re
 from pathlib import Path
 
@@ -444,3 +445,323 @@ def to_dsml_force(force: str | None) -> str | None:
     if name.endswith(">\n"):
         return head + f'{_OPEN} invoke name="{name[:-2]}">\n'
     return head + f'{_OPEN} invoke name="{name}'
+
+
+_V41_IMG = "<｜deepseek_image｜>"
+_V41_EFFORT_MAP = {"none": 75, "minimal": 50, "low": 50, "medium": 75, "high": 75, "xhigh": 75, "max": 100}
+_V41_TASK_TOKENS = {
+    "action": "<｜action｜>",
+    "query": "<｜query｜>",
+    "authority": "<｜authority｜>",
+    "domain": "<｜domain｜>",
+    "title": "<｜title｜>",
+    "read_url": "<｜read_url｜>",
+}
+_V41_TOOLS_HEAD = (
+    "## Tools\n\nYou have access to a set of tools to help answer the user's question. "
+    "You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n"
+    "<｜DSML｜ calls>\n"
+    "<｜DSML｜ invoke name=\"$TOOL_NAME\">\n"
+    "<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n"
+    "...\n"
+    "</｜DSML｜ invoke>\n"
+    "<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n"
+    "...\n"
+    "</｜DSML｜ invoke>\n"
+    "</｜DSML｜ calls>\n\n"
+    "String parameters should be specified as is and set `string=\"true\"`. "
+    "For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n"
+    "If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> "
+    "BEFORE any tool calls or final response.\n\n"
+    "Otherwise, output directly after </think> with tool calls or final response.\n\n"
+    "### Available Tool Schemas\n\n"
+)
+_V41_TOOLS_TAIL = "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n"
+_FIXTURE_SOURCE_CACHE: str | None = None
+
+
+def fixture_template_source() -> str:
+    global _FIXTURE_SOURCE_CACHE
+    if _FIXTURE_SOURCE_CACHE is None:
+        _FIXTURE_SOURCE_CACHE = FIXTURE_TEMPLATE.read_text(encoding="utf-8")
+    return _FIXTURE_SOURCE_CACHE
+
+
+def _v41_is_blocks(content) -> bool:
+    return isinstance(content, Iterable) and not isinstance(content, (str, bytes, Mapping))
+
+
+def _v41_tojson(x) -> str:
+    return json.dumps(x, ensure_ascii=False)
+
+
+def _v41_qualified_name(name: str, ns, err_cls) -> str:
+    if isinstance(ns, Mapping):
+        ns = ns.get("name")
+    parts = name.split("::", 1)
+    if len(parts) == 2:
+        if ns is not None and ns != parts[0]:
+            raise err_cls(f"Conflicting tool namespaces: {ns} != {parts[0]}")
+        ns, name = parts[0], parts[1]
+    if "::" in name:
+        raise err_cls(f"Tool name must not contain '::': {name}")
+    if ns is not None and "::" in ns:
+        raise err_cls(f"Tool namespace must not contain '::': {ns}")
+    return name if ns is None else f"{ns}::{name}"
+
+
+def _v41_joined_text(blocks, err_cls) -> str:
+    parts: list[str] = []
+    for b in blocks:
+        btype = b.get("type")
+        if btype == "text":
+            txt = b.get("text") or ""
+            if _V41_IMG in txt:
+                raise err_cls(f"Text block contains image placeholder {_V41_IMG}. Images should be separate content blocks.")
+            parts.append(txt)
+        elif btype in ("image", "image_url"):
+            parts.append(_V41_IMG)
+    return "\n\n".join(parts)
+
+
+def _v41_render_tools(tool_list, err_cls) -> str:
+    schemas: list[str] = []
+    for tool in tool_list:
+        fn = tool["function"] if "function" in tool else tool
+        ns = tool["namespace"] if ("namespace" in tool and tool["namespace"] is not None) else fn.get("namespace")
+        d = {k: v for k, v in fn.items() if k != "namespace"}
+        d["name"] = _v41_qualified_name(fn["name"], ns, err_cls)
+        if isinstance(ns, Mapping) and ns.get("description"):
+            d["description"] = f'{ns["description"]}\n{fn.get("description") or ""}'
+        schemas.append(_v41_tojson(d))
+    return _V41_TOOLS_HEAD + "\n".join(schemas) + _V41_TOOLS_TAIL
+
+
+def render_v41_prompt(messages, tools=None, add_generation_prompt: bool = False, **kwargs) -> str:
+    """Linear-time, bit-exact Python renderer for the official DeepSeek-V4.1 `chat_template.jinja`.
+
+    Avoids Sandboxed Jinja2's O(N^2) list-concatenation (`mns.list = mns.list + [msg]`) on long multi-turn
+    agentic histories while matching `fixtures/deepseek41/chat_template.jinja` character for character.
+    """
+    from serve.frontend import TemplateRequestError as err_cls
+
+    if "thinking_mode" in kwargs:
+        thinking_mode = kwargs["thinking_mode"]
+    elif "thinking" in kwargs and kwargs["thinking"] is not None:
+        thinking_mode = "thinking" if kwargs["thinking"] else "chat"
+    elif "enable_thinking" in kwargs and kwargs["enable_thinking"] is not None:
+        thinking_mode = "thinking" if kwargs["enable_thinking"] else "chat"
+    else:
+        thinking_mode = "chat" if kwargs.get("reasoning_effort") == "none" else "thinking"
+    if thinking_mode not in ("chat", "thinking"):
+        raise err_cls(f'Invalid thinking_mode `{thinking_mode}`, should be "chat" or "thinking"')
+
+    drop_thinking = kwargs["drop_thinking"] if "drop_thinking" in kwargs else True
+    reasoning_effort = kwargs.get("reasoning_effort")
+    if reasoning_effort is None:
+        reasoning_effort = "high"
+    if isinstance(reasoning_effort, str) and reasoning_effort in _V41_EFFORT_MAP:
+        budget = _V41_EFFORT_MAP[reasoning_effort]
+    elif isinstance(reasoning_effort, int) and not isinstance(reasoning_effort, bool) and 1 <= reasoning_effort <= 100:
+        budget = reasoning_effort
+    else:
+        raise err_cls(
+            f'Invalid reasoning effort: {reasoning_effort}, should be int within [1,100] or one of "low", "high", "max"'
+        )
+
+    # 1. Merge tool results and consecutive user turns into user messages of content_blocks (O(N))
+    mns_list: list[dict] = []
+    for msg in messages:
+        role = msg.get("role")
+        content = msg.get("content")
+        if role == "user" and msg.get("content_blocks") is not None:
+            content = msg["content_blocks"]
+        elif role == "tool" and msg.get("content_blocks") and not isinstance(content, str):
+            content = msg["content_blocks"]
+        is_blocks = _v41_is_blocks(content)
+        if isinstance(content, str) and _V41_IMG in content:
+            raise err_cls(
+                f"Message content contains image special token {_V41_IMG}. Images should be provided as image content blocks."
+            )
+        rc = msg["reasoning_content"] if msg.get("reasoning_content") is not None else msg.get("thinking")
+        if isinstance(rc, str) and _V41_IMG in rc:
+            raise err_cls(f"reasoning_content contains image special token {_V41_IMG}")
+        prev = mns_list[-1] if mns_list else None
+        if role == "tool":
+            tblock = {
+                "type": "tool_result",
+                "tool_use_id": msg.get("tool_call_id", ""),
+                "content": content if is_blocks else (content or ""),
+            }
+            if prev is not None and prev.get("role") == "user":
+                prev["content_blocks"].append(tblock)
+            else:
+                mns_list.append({"role": "user", "content_blocks": [tblock]})
+        elif role == "user":
+            blocks = list(content) if is_blocks else [{"type": "text", "text": content or ""}]
+            if prev is not None and prev.get("role") == "user" and prev.get("task") is None:
+                prev["content_blocks"].extend(blocks)
+            else:
+                nm = dict(msg)
+                nm["content_blocks"] = blocks
+                mns_list.append(nm)
+        else:
+            mns_list.append(msg)
+
+    # Attach top-level tools to leading system message or synthesize one
+    if tools:
+        if mns_list and mns_list[0].get("role") == "system":
+            if not mns_list[0].get("tools"):
+                mns_list[0] = {**mns_list[0], "tools": tools}
+        else:
+            mns_list.insert(0, {"role": "system", "content": "", "tools": tools})
+
+    # 2. Reorder tool results to match preceding assistant tool_calls order (O(N))
+    msgs: list[dict] = []
+    tc_order: dict[str, int] = {}
+    for m in mns_list:
+        role = m.get("role")
+        if role == "assistant" and m.get("tool_calls"):
+            tc_order = {}
+            for idx_tc, tc in enumerate(m["tool_calls"]):
+                tc_id = tc.get("id") or (tc.get("function") or {}).get("id", "")
+                if tc_id:
+                    tc_order[tc_id] = idx_tc
+            msgs.append(m)
+        elif role == "user" and m.get("content_blocks"):
+            cblocks = m["content_blocks"]
+            tr_blocks = [b for b in cblocks if b.get("type") == "tool_result"]
+            if len(tr_blocks) > 1:
+                sorted_tr = sorted(
+                    tr_blocks,
+                    key=lambda b: tc_order.get(b.get("tool_use_id", ""), 0) if b.get("tool_use_id", "") else 0,
+                )
+                it = iter(sorted_tr)
+                rb = [next(it) if b.get("type") == "tool_result" else b for b in cblocks]
+                msgs.append({**m, "content_blocks": rb})
+            else:
+                msgs.append(m)
+        else:
+            msgs.append(m)
+
+    last_user = -1
+    has_tools = False
+    for idx, m in enumerate(msgs):
+        role = m.get("role")
+        starts_turn = (role == "system" and idx > 0)
+        if role == "user":
+            cblocks = m.get("content_blocks") or []
+            starts_turn = (not cblocks) or any(b.get("type") in ("text", "image", "image_url") for b in cblocks)
+        if starts_turn:
+            last_user = idx
+        if m.get("tools"):
+            has_tools = True
+    effective_drop = bool(drop_thinking) and not has_tools
+    thinking = (thinking_mode == "thinking")
+
+    # 3. Render each message in O(total chars)
+    out: list[str] = ["<｜begin▁of▁sentence｜>"]
+    n_msgs = len(msgs)
+    for idx, m in enumerate(msgs):
+        role = m.get("role")
+        content = m.get("content")
+        if role != "user" and not isinstance(content, str) and m.get("content_blocks"):
+            content = m["content_blocks"]
+        if _v41_is_blocks(content):
+            content = _v41_joined_text(content, err_cls)
+
+        if idx == 0:
+            if thinking or role == "system":
+                out.append("<｜System｜>")
+            if thinking:
+                out.append(f"Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)\n\n")
+
+        if role == "system":
+            if idx > 0:
+                out.append("<｜System｜>")
+            if content:
+                out.append(str(content))
+            if m.get("tools"):
+                out.append("\n\n")
+                out.append(_v41_render_tools(m["tools"], err_cls))
+            if m.get("response_format"):
+                out.append("\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n")
+                out.append(_v41_tojson(m["response_format"]))
+
+        elif role == "user":
+            out.append("<｜User｜>")
+            up: list[str] = []
+            for b in m["content_blocks"]:
+                btype = b.get("type")
+                if btype == "text":
+                    txt = b.get("text") or ""
+                    if _V41_IMG in txt:
+                        raise err_cls(f"Text block contains image placeholder {_V41_IMG}. Images should be separate content blocks.")
+                    up.append(txt)
+                elif btype in ("image", "image_url"):
+                    up.append(_V41_IMG)
+                elif btype == "tool_result":
+                    tc_val = b.get("content", "")
+                    if _v41_is_blocks(tc_val):
+                        sub: list[str] = []
+                        for s_blk in tc_val:
+                            st = s_blk.get("type")
+                            if st == "text":
+                                txt = s_blk.get("text") or ""
+                                if _V41_IMG in txt:
+                                    raise err_cls(f"Text block contains image placeholder {_V41_IMG}. Images should be separate content blocks.")
+                                sub.append(txt)
+                            elif st in ("image", "image_url"):
+                                sub.append(_V41_IMG)
+                            else:
+                                sub.append(f"[Unsupported {st}]")
+                        tc_val = "\n\n".join(sub)
+                    up.append(f"<tool_result>{tc_val}</tool_result>")
+                else:
+                    up.append(f"[Unsupported {btype}]")
+            out.append("\n\n".join(up))
+
+        elif role == "latest_reminder":
+            out.append(f"<｜latest_reminder｜>{content}")
+
+        elif role == "assistant":
+            prev_has_task = idx > 0 and msgs[idx - 1].get("task") is not None
+            if thinking and not prev_has_task and (not effective_drop or idx > last_user):
+                rc = m["reasoning_content"] if m.get("reasoning_content") is not None else m.get("thinking")
+                out.append(f"{rc or ''}</think>")
+            if content:
+                out.append(str(content))
+            if m.get("tool_calls"):
+                tcs: list[str] = []
+                for tc in m["tool_calls"]:
+                    fn = tc["function"]
+                    args_raw = fn["arguments"]
+                    if isinstance(args_raw, str):
+                        raise err_cls("Tool call arguments must be a dict, not a JSON string")
+                    args = args_raw if isinstance(args_raw, Mapping) else {"arguments": args_raw}
+                    plines = [
+                        f'<{DSML} parameter name="{k}" string="{"true" if isinstance(v, str) else "false"}">{v if isinstance(v, str) else _v41_tojson(v)}</{DSML} parameter>'
+                        for k, v in args.items()
+                    ]
+                    name = _v41_qualified_name(fn["name"], tc.get("namespace") or fn.get("namespace"), err_cls)
+                    tcs.append(f'<{DSML} invoke name="{name}">\n' + "\n".join(plines) + f"\n</{DSML} invoke>")
+                out.append(f"\n\n<{DSML} calls>\n" + "\n".join(tcs) + f"\n</{DSML} calls>")
+            if not m.get("wo_eos", False):
+                out.append("<｜end▁of▁sentence｜>")
+
+        else:
+            raise err_cls(f"Unknown role: {role}")
+
+        is_last = (idx == n_msgs - 1)
+        if is_last or msgs[idx + 1].get("role") in ("assistant", "latest_reminder"):
+            task = m.get("task")
+            if task is not None:
+                if task not in _V41_TASK_TOKENS:
+                    raise err_cls(f"Invalid task: '{task}'")
+                if task == "action":
+                    out.append("<｜Assistant｜>" + ("<think>" if thinking else "</think>"))
+                out.append(_V41_TASK_TOKENS[task])
+            elif (role == "user" or (role == "system" and idx > 0)) and (add_generation_prompt or not is_last):
+                out.append("<｜Assistant｜>" + ("<think>" if thinking and (not effective_drop or idx >= last_user) else "</think>"))
+
+    return "".join(out)
