@@ -1972,6 +1972,9 @@ class StrataEngine:
             if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
                 keys += f" pin={pn}"
         if dsv41:
+            hb = sampling.get("_strata_hold_brake")
+            if isinstance(hb, int) and not isinstance(hb, bool) and hb > 0:
+                keys += f" hold_brake={hb}"
             sh = sampling.get("strata_dsv41_shared")
             if isinstance(sh, int) and not isinstance(sh, bool) and sh > 0:
                 keys += f" shared={sh}"
@@ -8735,11 +8738,16 @@ class Service:
                         ban_next_one = False
                         held = hold_end is not None and budget is not None and not was_banned_step
                         if held:   # the reasoning tokens left before the budget (at least one: a cut not yet clean)
-                            pass_sampling = {k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}   # (a copy: the hold is this pass's own)
+                            pass_sampling = {k: v for k, v in (sampling or {}).items()
+                                             if k not in (HOLD_KEY, "_strata_hold_brake")}   # (a copy: the hold is this pass's own)
                             pass_sampling[HOLD_KEY] = (max(1, int(budget) + (landing[1] if landing else 0) - thought),
                                                        int(hold_end))   # (soft landing: the grace's end)
-                        elif sampling and HOLD_KEY in sampling:   # (never a client's: strip it from a copy)
-                            pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
+                            if landing is not None and getattr(self.engine, "dsv41_engine", False):
+                                brake_target = int(landing[0]) if not noted else int(budget)
+                                pass_sampling["_strata_hold_brake"] = max(1, brake_target - thought)
+                        elif sampling and (HOLD_KEY in sampling or "_strata_hold_brake" in sampling):   # (never a client's: strip)
+                            pass_sampling = {k: v for k, v in sampling.items()
+                                             if k not in (HOLD_KEY, "_strata_hold_brake")}
                         else:
                             pass_sampling = sampling   # no hold: the engine gets the caller's own sampler object, as before P2
                         if (pass_n or os.environ.get("STRATA_INKLING_PROMPT_CKPT") == "0") and self.inkling and str((getattr(self.engine, "info", None) or {}).get("ckpt_key")) == "1":
@@ -9029,7 +9037,7 @@ class Service:
                                 prompt = prompt + seg + extra
                                 finish = "length"
                                 continue
-                        if (held and not (wrap or opens) and not cancel.is_set() and finish != "stop" and not repeated
+                        if (held and not (wrap or opens or note) and not cancel.is_set() and finish != "stop" and not repeated
                                 and not looped and n < max_new and segments and segments[-1].get("finish") == "hold"
                                 and len(segments) > segments_before):
                             # the engine stopped at the hold but the cut is not clean yet (a character split across
