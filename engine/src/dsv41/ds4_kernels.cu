@@ -196,6 +196,34 @@ __device__ __forceinline__ uint32_t ld_cs_u8(const void* p) {
     return (uint32_t) *reinterpret_cast<const uint8_t*>(p);
 #endif
 }
+__device__ __forceinline__ float ld_cs_f32(const void* p) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    float v;
+    asm volatile("ld.global.cs.f32 %0, [%1];" : "=f"(v) : "l"(p));
+    return v;
+#else
+    return *reinterpret_cast<const float*>(p);
+#endif
+}
+__device__ __forceinline__ ushort4 ld_cs_us4(const void* p) {
+    const uint2 q = ld_cs_u2(p);
+    return make_ushort4((uint16_t) (q.x & 0xffffu), (uint16_t) (q.x >> 16),
+                        (uint16_t) (q.y & 0xffffu), (uint16_t) (q.y >> 16));
+}
+__device__ __forceinline__ void st_cs_f32(void* p, float v) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.global.cs.f32 [%0], %1;" :: "l"(p), "f"(v));
+#else
+    *reinterpret_cast<float*>(p) = v;
+#endif
+}
+__device__ __forceinline__ void st_cs_u8(void* p, uint8_t v) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.global.cs.u8 [%0], %1;" :: "l"(p), "r"((uint32_t) v));
+#else
+    *reinterpret_cast<uint8_t*>(p) = v;
+#endif
+}
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
 // Volta/Turing mma.sync.aligned.m8n8k4 FP16->FP32 accumulator (sm_70..75 native HMMA.884)
@@ -616,7 +644,7 @@ __global__ void __launch_bounds__(kThreads) hc_mix_kernel(const float* __restric
     float acc = 0.0f, ss = 0.0f;
     for (int k = threadIdx.x * 4; k < hcdim; k += kThreads * 4) {
         const float4 hv = *(const float4*) (x + k);
-        const float4 wv = *(const float4*) (w + k);
+        const float4 wv = ld_cs_f4(w + k);
         acc += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
         ss += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
     }
@@ -730,7 +758,7 @@ __global__ void __launch_bounds__(kThreads) hc_mix_split_kernel(const float* __r
     float acc = 0.0f, ss = 0.0f;
     for (int k = threadIdx.x * 4; k < hcdim; k += kThreads * 4) {
         const float4 hv = *(const float4*) (x + k);
-        const float4 wv = *(const float4*) (w + k);
+        const float4 wv = ld_cs_f4(w + k);
         acc += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
         ss += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
     }
@@ -770,7 +798,7 @@ __global__ void __launch_bounds__(kThreads) hc_mix_16_kernel(const float* __rest
     float acc = 0.0f, ss = 0.0f;
     for (int k = threadIdx.x * 4; k < hcdim; k += kThreads * 4) {
         const float4 hv = *(const float4*) (x + k);
-        const ushort4 wv = *(const ushort4*) (w + k);
+        const ushort4 wv = ld_cs_us4(w + k);
         acc += hv.x * hc_unpack16<kFP16>(wv.x) + hv.y * hc_unpack16<kFP16>(wv.y) +
                hv.z * hc_unpack16<kFP16>(wv.z) + hv.w * hc_unpack16<kFP16>(wv.w);
         ss += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
@@ -793,7 +821,7 @@ __global__ void __launch_bounds__(kThreads) hc_mix_split_16_kernel(const float* 
     float acc = 0.0f, ss = 0.0f;
     for (int k = threadIdx.x * 4; k < hcdim; k += kThreads * 4) {
         const float4 hv = *(const float4*) (x + k);
-        const ushort4 wv = *(const ushort4*) (w + k);
+        const ushort4 wv = ld_cs_us4(w + k);
         acc += hv.x * hc_unpack16<kFP16>(wv.x) + hv.y * hc_unpack16<kFP16>(wv.y) +
                hv.z * hc_unpack16<kFP16>(wv.z) + hv.w * hc_unpack16<kFP16>(wv.w);
         ss += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
@@ -955,7 +983,7 @@ __global__ void __launch_bounds__(kThreads) gemv_f32_kernel(const float* __restr
     const float4* xv = (const float4*) (x + (size_t) t * k);
     float acc = 0.0f;
     for (int c = lane; c < k / 4; c += 32) {
-        const float4 a = w[c], b = xv[c];
+        const float4 a = ld_cs_f4(w + c), b = xv[c];
         acc = fmaf(a.x, b.x, acc);
         acc = fmaf(a.y, b.y, acc);
         acc = fmaf(a.z, b.z, acc);
@@ -975,7 +1003,7 @@ __global__ void __launch_bounds__(kThreads) gemv_bf16_f32_kernel(const uint16_t*
     const float4* xv = (const float4*) (x + (size_t) t * k);
     float acc = 0.0f;
     for (int c = lane; c < k / 4; c += 32) {
-        const uint2 q = w[c];
+        const uint2 q = ld_cs_u2(w + c);
         const float4 b = xv[c];
         acc = fmaf(__uint_as_float(q.x << 16), b.x, acc);
         acc = fmaf(__uint_as_float(q.x & 0xffff0000u), b.y, acc);
@@ -1934,7 +1962,7 @@ __global__ void __launch_bounds__(128, 4) indexer_m8n8k4_regkey_kernel(
         int ln, lk;
         rows_at(lim, t, ln, lk);
         if (key_in_bounds)
-            out[(long long) t * out_stride + local_idx] = (key_idx < ln) ? (score * my_ksc) : -INFINITY;
+            st_cs_f32(&out[(long long) t * out_stride + local_idx], (key_idx < ln) ? (score * my_ksc) : -INFINITY);
         if (rt + 1 < nt) {
             const int nxt_t = rmap.use_map ? (int) s_rmap[t0 + rt + 1] : (t0 + rt + 1);
             load_q(nxt_t, nxt);
@@ -2090,7 +2118,7 @@ __global__ void __launch_bounds__(256, 2) indexer_m8n8k4_stream_kernel(
         const float sa = (odd ? s1 : s0) + __shfl_xor_sync(0xffffffffu, odd ? s0 : s1, 1);
         const float sb = (odd ? s5 : s4) + __shfl_xor_sync(0xffffffffu, odd ? s4 : s5, 1);
         const float score = (is_lo ? sa : sb) + __shfl_xor_sync(0xffffffffu, is_lo ? sb : sa, 16);
-        if (idx < n_slice) out[(long long) t * out_stride + idx] = ok ? (score * my_ksc) : -INFINITY;
+        if (idx < n_slice) st_cs_f32(&out[(long long) t * out_stride + idx], ok ? (score * my_ksc) : -INFINITY);
     }
 #else
     (void) q; (void) w; (void) kc_arg; (void) kp_arg; (void) kp_n_arg; (void) k_rows;
@@ -2424,13 +2452,13 @@ __global__ void __launch_bounds__(128, 3) indexer_m8n8k4_regkey_cand_kernel(
             const float val = (key_idx < ln) ? (score * my_ksc) : -INFINITY;
             if (!has_dup) {
                 const int out_i = bi * 8 + j;
-                if (out_i < n) out[(long long) t * out_stride + out_i] = val;
+                if (out_i < n) st_cs_f32(&out[(long long) t * out_stride + out_i], val);
             } else {
                 for (int eid = head[my_blk]; eid != -1; eid = next[eid]) {
                     const uint32_t pk = entry[eid];
                     if ((int) (pk >> 16) == t) {
                         const int out_i = (int) (pk & 0xffffu) * 8 + j;
-                        if (out_i < n) out[(long long) t * out_stride + out_i] = val;
+                        if (out_i < n) st_cs_f32(&out[(long long) t * out_stride + out_i], val);
                     }
                 }
             }
@@ -2469,7 +2497,7 @@ __global__ void __launch_bounds__(256) indexer_m8n8k4_cand_sfx_kernel(
         const int b = cand[(size_t) t * cand_stride + bi];
         const int p = b * 8 + sub;
         if (p < 0 || p >= ln) {
-            if (h_grp == 0) out[(long long) t * out_stride + out_i] = -INFINITY;
+            if (h_grp == 0) st_cs_f32(&out[(long long) t * out_stride + out_i], -INFINITY);
             continue;
         }
         const uint8_t* const kc = (const uint8_t*) k_rows.p[t];
@@ -2504,7 +2532,7 @@ __global__ void __launch_bounds__(256) indexer_m8n8k4_cand_sfx_kernel(
         }
         part += __shfl_xor_sync(0xffffffffu, part, 8);
         part += __shfl_xor_sync(0xffffffffu, part, 16);
-        if (h_grp == 0) out[(long long) t * out_stride + out_i] = part;
+        if (h_grp == 0) st_cs_f32(&out[(long long) t * out_stride + out_i], part);
     }
 }
 
@@ -3793,7 +3821,8 @@ __device__ __forceinline__ void ext_row_to_ring(const uint16_t* __restrict__ src
     const size_t rb = kv_row_bytes(kKvFp8, d);
     uint8_t* row = ring + (size_t) mod_pos_fast(p0 + t, n) * rb;
     if (backup != nullptr) {
-        for (size_t i = threadIdx.x; i < rb; i += blockDim.x) backup[(size_t) t * rb + i] = row[i];
+        for (size_t i = threadIdx.x; i < rb; i += blockDim.x)
+            st_cs_u8(&backup[(size_t) t * rb + i], (uint8_t) ld_cs_u8(row + i));
         __syncthreads();
     }
     for (int e0 = 0; e0 < d; e0 += blockDim.x) {   // (d a multiple of 32: a warp's 32 values one group)
@@ -3803,8 +3832,8 @@ __device__ __forceinline__ void ext_row_to_ring(const uint16_t* __restrict__ src
         for (int o = 16; o > 0; o >>= 1) a = max(a, (uint32_t) __shfl_xor_sync(0xffffffffu, a, o));
         const int k = a == 0u ? 0 : (int) (a >> 23) - 135 + ((a & 0x7fffffu) > 0x600000u ? 1 : 0);
         if (e >= d) continue;
-        row[e] = (uint8_t) e4m3_code(v, k);
-        if ((e & 31) == 0) row[d + e / 32] = (uint8_t) (k + 127);
+        st_cs_u8(&row[e], (uint8_t) e4m3_code(v, k));
+        if ((e & 31) == 0) st_cs_u8(&row[d + e / 32], (uint8_t) (k + 127));
     }
 }
 __global__ void __launch_bounds__(kThreads) ext_to_ring_kernel(const uint16_t* __restrict__ ext,
@@ -5561,7 +5590,7 @@ __global__ void __launch_bounds__(1024) hc_msn_kernel(const HcMsn a) {
             const float* w = a.fn + (size_t) m * hcdim;
             for (int k = st * 4; k < hcdim; k += kStep) {
                 const float4 hv = *(const float4*) (xh + k);
-                const float4 wv = *(const float4*) (w + k);
+                const float4 wv = ld_cs_f4(w + k);
                 acc += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
                 sq += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
             }
@@ -5570,7 +5599,7 @@ __global__ void __launch_bounds__(1024) hc_msn_kernel(const HcMsn a) {
             constexpr bool kIsF16 = (WKind == 2);
             for (int k = st * 4; k < hcdim; k += kStep) {
                 const float4 hv = *(const float4*) (xh + k);
-                const ushort4 wv = *(const ushort4*) (w16 + k);
+                const ushort4 wv = ld_cs_us4(w16 + k);
                 acc += hv.x * hc_unpack16<kIsF16>(wv.x) + hv.y * hc_unpack16<kIsF16>(wv.y) +
                        hv.z * hc_unpack16<kIsF16>(wv.z) + hv.w * hc_unpack16<kIsF16>(wv.w);
                 sq += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
@@ -5823,7 +5852,7 @@ __global__ void __launch_bounds__(256) hc_msn_wide_kernel(const HcMsn a) {
             for (int c = 0; c < KCOLS; ++c) {
                 const int m = m0 + c;
                 if (m < a.n_mix) {
-                    const float4 wv = *(const float4*) (a.fn + (size_t) m * hcdim + k);
+                    const float4 wv = ld_cs_f4(a.fn + (size_t) m * hcdim + k);
                     acc[c] += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
                 }
             }
@@ -5837,7 +5866,7 @@ __global__ void __launch_bounds__(256) hc_msn_wide_kernel(const HcMsn a) {
             for (int c = 0; c < KCOLS; ++c) {
                 const int m = m0 + c;
                 if (m < a.n_mix) {
-                    const ushort4 wv = *(const ushort4*) (a.fn16 + (size_t) m * hcdim + k);
+                    const ushort4 wv = ld_cs_us4(a.fn16 + (size_t) m * hcdim + k);
                     acc[c] += hv.x * hc_unpack16<kIsF16>(wv.x) + hv.y * hc_unpack16<kIsF16>(wv.y) +
                               hv.z * hc_unpack16<kIsF16>(wv.z) + hv.w * hc_unpack16<kIsF16>(wv.w);
                 }
@@ -6674,20 +6703,20 @@ __global__ void __launch_bounds__(256, 4) hist12_kernel(
             const int lo4 = (lo + 3) & ~3;
             const int hi4 = hi & ~3;
             for (int j = lo + tid; j < min(lo4, hi); j += blockDim.x)
-                atomicAdd(&sh[ord_key(row[j]) >> 20], 1u);
+                atomicAdd(&sh[ord_key(ld_cs_f32(row + j)) >> 20], 1u);
             const float4* v4 = (const float4*) row;
             for (int q = (lo4 >> 2) + tid; q < (hi4 >> 2); q += blockDim.x) {
-                const float4 f = v4[q];
+                const float4 f = ld_cs_f4(v4 + q);
                 atomicAdd(&sh[ord_key(f.x) >> 20], 1u);
                 atomicAdd(&sh[ord_key(f.y) >> 20], 1u);
                 atomicAdd(&sh[ord_key(f.z) >> 20], 1u);
                 atomicAdd(&sh[ord_key(f.w) >> 20], 1u);
             }
             for (int j = max(lo, hi4) + tid; j < hi; j += blockDim.x)
-                atomicAdd(&sh[ord_key(row[j]) >> 20], 1u);
+                atomicAdd(&sh[ord_key(ld_cs_f32(row + j)) >> 20], 1u);
         } else {
             for (int j = lo + tid; j < hi; j += blockDim.x)
-                atomicAdd(&sh[ord_key(row[j]) >> 20], 1u);
+                atomicAdd(&sh[ord_key(ld_cs_f32(row + j)) >> 20], 1u);
         }
     }
     __syncthreads();
@@ -7066,7 +7095,7 @@ __global__ void __launch_bounds__(1024, 1) finish12_kernel(
     const int n_gt = k - remaining;
     for (int i0 = 0; i0 < n; i0 += blockDim.x) {
         const int idx = i0 + tid;
-        const uint32_t u = idx < n ? ord_key(row[idx]) : 0u;
+        const uint32_t u = idx < n ? ord_key(ld_cs_f32(row + idx)) : 0u;
         const bool gt = idx < n && u > thr, eq = idx < n && u == thr;
         const unsigned bg = __ballot_sync(0xffffffffu, gt), be = __ballot_sync(0xffffffffu, eq);
         if (lane == 0) { wgt[wid] = __popc(bg); weq[wid] = __popc(be); }
@@ -7859,7 +7888,7 @@ __global__ void __launch_bounds__(256, 4) bmax_warp_s2_kernel(
     for (int i0 = 0; i0 < n; i0 += 256) {
         if ((int) cnt_gt >= n_gt && (int) cnt_eq >= rem) break;
         const int idx = i0 + tid;
-        const uint32_t u = idx < n ? ord_key(row[idx]) : 0u;
+        const uint32_t u = idx < n ? ord_key(ld_cs_f32(row + idx)) : 0u;
         const bool gt = idx < n && u > thr, eq = idx < n && u == thr && ((int) cnt_eq < rem);
         const unsigned bg = __ballot_sync(0xffffffffu, gt), be = __ballot_sync(0xffffffffu, eq);
         if (lane == 0) { wgt[wid] = __popc(bg); weq[wid] = __popc(be); }
@@ -7934,16 +7963,16 @@ __global__ void __launch_bounds__(512, 2) topk_single_v2_kernel(
     if (n <= kCap) {
         if (aligned && n >= 4) {
             for (int q = tid; q < n4; q += 512) {
-                const float4 f = v4[q];
+                const float4 f = ld_cs_f4(v4 + q);
                 const int b = q << 2;
                 cand_u[b + 0] = ord_key(f.x); cand_i[b + 0] = b + 0;
                 cand_u[b + 1] = ord_key(f.y); cand_i[b + 1] = b + 1;
                 cand_u[b + 2] = ord_key(f.z); cand_i[b + 2] = b + 2;
                 cand_u[b + 3] = ord_key(f.w); cand_i[b + 3] = b + 3;
             }
-            for (int i = (n4 << 2) + tid; i < n; i += 512) { cand_u[i] = ord_key(row[i]); cand_i[i] = i; }
+            for (int i = (n4 << 2) + tid; i < n; i += 512) { cand_u[i] = ord_key(ld_cs_f32(row + i)); cand_i[i] = i; }
         } else {
-            for (int i = tid; i < n; i += 512) { cand_u[i] = ord_key(row[i]); cand_i[i] = i; }
+            for (int i = tid; i < n; i += 512) { cand_u[i] = ord_key(ld_cs_f32(row + i)); cand_i[i] = i; }
         }
         if (tid == 0) sh_nc = n;
         __syncthreads();
@@ -7973,13 +8002,13 @@ __global__ void __launch_bounds__(512, 2) topk_single_v2_kernel(
         };
         if (aligned) {
             for (int q = tid; q < n4; q += 512) {
-                const float4 f = v4[q];
+                const float4 f = ld_cs_f4(v4 + q);
                 push_m(ord_key(f.x)); push_m(ord_key(f.y));
                 push_m(ord_key(f.z)); push_m(ord_key(f.w));
             }
-            for (int i = (n4 << 2) + tid; i < n; i += 512) push_m(ord_key(row[i]));
+            for (int i = (n4 << 2) + tid; i < n; i += 512) push_m(ord_key(ld_cs_f32(row + i)));
         } else {
-            for (int i = tid; i < n; i += 512) push_m(ord_key(row[i]));
+            for (int i = tid; i < n; i += 512) push_m(ord_key(ld_cs_f32(row + i)));
         }
         if (tid == 0) { prefix_s = 0u; mask_s = 0u; remaining_s = k; }
         __syncthreads();
@@ -8014,7 +8043,7 @@ __global__ void __launch_bounds__(512, 2) topk_single_v2_kernel(
         if (m0 >= lb) {
             if (aligned) {
                 for (int q = tid; q < n4; q += 512) {
-                    const float4 f = v4[q];
+                    const float4 f = ld_cs_f4(v4 + q);
                     const uint32_t u0 = ord_key(f.x), u1 = ord_key(f.y);
                     const uint32_t u2 = ord_key(f.z), u3 = ord_key(f.w);
                     const int m = (int) (u0 >= lb) + (int) (u1 >= lb) + (int) (u2 >= lb) + (int) (u3 >= lb);
@@ -8029,7 +8058,7 @@ __global__ void __launch_bounds__(512, 2) topk_single_v2_kernel(
                     }
                 }
                 for (int i = (n4 << 2) + tid; i < n; i += 512) {
-                    const uint32_t u = ord_key(row[i]);
+                    const uint32_t u = ord_key(ld_cs_f32(row + i));
                     if (u >= lb) {
                         const int pos = atomicAdd(&sh_nc, 1);
                         if (pos < kCap) { cand_u[pos] = u; cand_i[pos] = i; }
@@ -8037,7 +8066,7 @@ __global__ void __launch_bounds__(512, 2) topk_single_v2_kernel(
                 }
             } else {
                 for (int i = tid; i < n; i += 512) {
-                    const uint32_t u = ord_key(row[i]);
+                    const uint32_t u = ord_key(ld_cs_f32(row + i));
                     if (u >= lb) {
                         const int pos = atomicAdd(&sh_nc, 1);
                         if (pos >= kCap) break;
@@ -8168,7 +8197,7 @@ __global__ void __launch_bounds__(512, 2) topk_single_v2_kernel(
         const uint32_t pfx = prefix_s, msk = mask_s;
         if (aligned) {
             for (int q = tid; q < n4; q += 512) {
-                const float4 f = v4[q];
+                const float4 f = ld_cs_f4(v4 + q);
                 const uint32_t u0 = ord_key(f.x), u1 = ord_key(f.y), u2 = ord_key(f.z), u3 = ord_key(f.w);
                 if (u0 >= lb && (u0 & msk) == pfx) atomicAdd(&hist[(u0 >> shift) & bmask], 1u);
                 if (u1 >= lb && (u1 & msk) == pfx) atomicAdd(&hist[(u1 >> shift) & bmask], 1u);
@@ -8176,12 +8205,12 @@ __global__ void __launch_bounds__(512, 2) topk_single_v2_kernel(
                 if (u3 >= lb && (u3 & msk) == pfx) atomicAdd(&hist[(u3 >> shift) & bmask], 1u);
             }
             for (int i = (n4 << 2) + tid; i < n; i += 512) {
-                const uint32_t u = ord_key(row[i]);
+                const uint32_t u = ord_key(ld_cs_f32(row + i));
                 if (u >= lb && (u & msk) == pfx) atomicAdd(&hist[(u >> shift) & bmask], 1u);
             }
         } else {
             for (int i = tid; i < n; i += 512) {
-                const uint32_t u = ord_key(row[i]);
+                const uint32_t u = ord_key(ld_cs_f32(row + i));
                 if (u >= lb && (u & msk) == pfx) atomicAdd(&hist[(u >> shift) & bmask], 1u);
             }
         }
@@ -8205,7 +8234,7 @@ __global__ void __launch_bounds__(512, 2) topk_single_v2_kernel(
     for (int i0 = 0; i0 < n; i0 += 512) {
         if ((int) cnt_gt >= n_gt && (int) cnt_eq >= rem) break;
         const int idx = i0 + tid;
-        const uint32_t u = idx < n ? ord_key(row[idx]) : 0u;
+        const uint32_t u = idx < n ? ord_key(ld_cs_f32(row + idx)) : 0u;
         const bool gt = idx < n && u > thr, eq = idx < n && u == thr && ((int) cnt_eq < rem);
         const unsigned bg = __ballot_sync(0xffffffffu, gt), be = __ballot_sync(0xffffffffu, eq);
         if (lane == 0) { wgt[wid] = __popc(bg); weq[wid] = __popc(be); }
@@ -8735,12 +8764,12 @@ __global__ void __launch_bounds__(512, 2) topk_from_bmax_blk8_kernel(
         if (bm_al) {
             const float4* b4 = reinterpret_cast<const float4*>(bmr);
             for (int q = tid; q < nb4; q += 512) {
-                const float4 f = b4[q];
+                const float4 f = ld_cs_f4(b4 + q);
                 push3(ord_key(f.x)); push3(ord_key(f.y)); push3(ord_key(f.z)); push3(ord_key(f.w));
             }
-            for (int b = (nb4 << 2) + tid; b < nb; b += 512) push3(ord_key(bmr[b]));
+            for (int b = (nb4 << 2) + tid; b < nb; b += 512) push3(ord_key(ld_cs_f32(bmr + b)));
         } else {
-            for (int b = tid; b < nb; b += 512) push3(ord_key(bmr[b]));
+            for (int b = tid; b < nb; b += 512) push3(ord_key(ld_cs_f32(bmr + b)));
         }
         // Rank k + 1 among 1,536 real block-maxes guarantees >= k distinct unpinned blocks with max >= lb => thr >= lb!
         if (tid == 0) { prefix_s = 0u; mask_s = 0u; remaining_s = k + 1; }
@@ -8770,8 +8799,8 @@ __global__ void __launch_bounds__(512, 2) topk_from_bmax_blk8_kernel(
         auto inspect_blk = [&](int b) {
             const int p0 = b << 3;
             if (sc_al && p0 + 8 <= n) {
-                const float4 f0 = *reinterpret_cast<const float4*>(row + p0);
-                const float4 f1 = *reinterpret_cast<const float4*>(row + p0 + 4);
+                const float4 f0 = ld_cs_f4(row + p0);
+                const float4 f1 = ld_cs_f4(row + p0 + 4);
                 const uint32_t u0 = ord_key(f0.x), u1 = ord_key(f0.y), u2 = ord_key(f0.z), u3 = ord_key(f0.w);
                 const uint32_t u4 = ord_key(f1.x), u5 = ord_key(f1.y), u6 = ord_key(f1.z), u7 = ord_key(f1.w);
                 const int mc = (int) (u0 >= lb) + (int) (u1 >= lb) + (int) (u2 >= lb) + (int) (u3 >= lb) +
@@ -8792,12 +8821,12 @@ __global__ void __launch_bounds__(512, 2) topk_from_bmax_blk8_kernel(
             } else {
                 const int p1 = min(n, p0 + 8);
                 int mc = 0;
-                for (int p = p0; p < p1; ++p) mc += (int) (ord_key(row[p]) >= lb);
+                for (int p = p0; p < p1; ++p) mc += (int) (ord_key(ld_cs_f32(row + p)) >= lb);
                 if (mc > 0) {
                     int pos = atomicAdd(&sh_nc, mc);
                     if (pos < kCap) {
                         for (int p = p0; p < p1 && pos < kCap; ++p) {
-                            const uint32_t uv = ord_key(row[p]);
+                            const uint32_t uv = ord_key(ld_cs_f32(row + p));
                             if (uv >= lb) { cand_u[pos] = uv; cand_i[pos] = p; ++pos; }
                         }
                     }
@@ -8810,7 +8839,7 @@ __global__ void __launch_bounds__(512, 2) topk_from_bmax_blk8_kernel(
                 const float4* b4 = reinterpret_cast<const float4*>(bmr);
                 for (int q = tid; q < nb4; q += 512) {
                     if (*(volatile int*) &sh_nc > kCap) break;
-                    const float4 f = b4[q];
+                    const float4 f = ld_cs_f4(b4 + q);
                     const int b0 = q << 2;
                     if (ord_key(f.x) >= lb) inspect_blk(b0 + 0);
                     if (ord_key(f.y) >= lb) inspect_blk(b0 + 1);
@@ -8819,12 +8848,12 @@ __global__ void __launch_bounds__(512, 2) topk_from_bmax_blk8_kernel(
                 }
                 for (int b = (nb4 << 2) + tid; b < nb; b += 512) {
                     if (*(volatile int*) &sh_nc > kCap) break;
-                    if (ord_key(bmr[b]) >= lb) inspect_blk(b);
+                    if (ord_key(ld_cs_f32(bmr + b)) >= lb) inspect_blk(b);
                 }
             } else {
                 for (int b = tid; b < nb; b += 512) {
                     if (*(volatile int*) &sh_nc > kCap) break;
-                    if (ord_key(bmr[b]) >= lb) inspect_blk(b);
+                    if (ord_key(ld_cs_f32(bmr + b)) >= lb) inspect_blk(b);
                 }
             }
         }
@@ -8941,7 +8970,7 @@ __global__ void __launch_bounds__(512, 2) topk_from_bmax_blk8_kernel(
         const uint32_t pfx = prefix_s, msk = mask_s;
         if (sc_al) {
             for (int q = tid; q < n4; q += 512) {
-                const float4 f = v4[q];
+                const float4 f = ld_cs_f4(v4 + q);
                 const uint32_t u0 = ord_key(f.x), u1 = ord_key(f.y), u2 = ord_key(f.z), u3 = ord_key(f.w);
                 if (u0 >= lb && (u0 & msk) == pfx) atomicAdd(&hist[(u0 >> shift) & bmask], 1u);
                 if (u1 >= lb && (u1 & msk) == pfx) atomicAdd(&hist[(u1 >> shift) & bmask], 1u);
@@ -8949,12 +8978,12 @@ __global__ void __launch_bounds__(512, 2) topk_from_bmax_blk8_kernel(
                 if (u3 >= lb && (u3 & msk) == pfx) atomicAdd(&hist[(u3 >> shift) & bmask], 1u);
             }
             for (int i = (n4 << 2) + tid; i < n; i += 512) {
-                const uint32_t u = ord_key(row[i]);
+                const uint32_t u = ord_key(ld_cs_f32(row + i));
                 if (u >= lb && (u & msk) == pfx) atomicAdd(&hist[(u >> shift) & bmask], 1u);
             }
         } else {
             for (int i = tid; i < n; i += 512) {
-                const uint32_t u = ord_key(row[i]);
+                const uint32_t u = ord_key(ld_cs_f32(row + i));
                 if (u >= lb && (u & msk) == pfx) atomicAdd(&hist[(u >> shift) & bmask], 1u);
             }
         }
@@ -8978,7 +9007,7 @@ __global__ void __launch_bounds__(512, 2) topk_from_bmax_blk8_kernel(
     for (int i0 = 0; i0 < n; i0 += 512) {
         if ((int) cnt_gt >= n_gt && (int) cnt_eq >= rem) break;
         const int idx = i0 + tid;
-        const uint32_t u = idx < n ? ord_key(row[idx]) : 0u;
+        const uint32_t u = idx < n ? ord_key(ld_cs_f32(row + idx)) : 0u;
         const bool gt = idx < n && u > thr, eq = idx < n && u == thr && ((int) cnt_eq < rem);
         const unsigned bg = __ballot_sync(0xffffffffu, gt), be = __ballot_sync(0xffffffffu, eq);
         if (lane == 0) { wgt[wid] = __popc(bg); weq[wid] = __popc(be); }
@@ -9237,7 +9266,7 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const flo
         } else if (j < n_win) {
             const uint4* src = (const uint4*) (wbase + (size_t) j * d + v0);
             r.kind = 1;
-            for (int i = 0; i < N / 8; ++i) r.a[i] = src[i];
+            for (int i = 0; i < N / 8; ++i) r.a[i] = ld_cs_u4(src + i);
         } else {
             const int si = s_sel[j - n_win];
             const uint8_t* rr = (ckv_pfx != nullptr && si < ckv_pfx_n)
@@ -9245,12 +9274,12 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const flo
                                     : (ckv + (size_t) (si - ckv_pfx_n) * crow);
             r.kind = 2;
             if (N == 32) {
-                r.a[0] = *(const uint4*) (rr + v0 / 2);
-                r.sc = (uint32_t) rr[256 + v0 / 16] | ((uint32_t) rr[256 + v0 / 16 + 1] << 8);
+                r.a[0] = ld_cs_u4(rr + v0 / 2);
+                r.sc = ld_cs_u8(rr + 256 + v0 / 16) | (ld_cs_u8(rr + 256 + v0 / 16 + 1) << 8);
             } else {
-                const uint2 c = *(const uint2*) (rr + v0 / 2);
+                const uint2 c = ld_cs_u2(rr + v0 / 2);
                 r.a[0] = make_uint4(c.x, c.y, 0u, 0u);
-                r.sc = rr[256 + v0 / 16];
+                r.sc = ld_cs_u8(rr + 256 + v0 / 16);
             }
         }
     };
@@ -9504,7 +9533,7 @@ sparse_attn_v7_rows_split_kernel(const float* __restrict__ q, const uint16_t* __
         } else if (j < n_win) {
             const uint4* src = (const uint4*) (wbase + (size_t) j * d + v0);
             r.kind = 1;
-            for (int i = 0; i < N / 8; ++i) r.a[i] = src[i];
+            for (int i = 0; i < N / 8; ++i) r.a[i] = ld_cs_u4(src + i);
         } else {
             const int si = s_sel[j - n_win];
             const uint8_t* rr = (ckv_pfx != nullptr && si < ckv_pfx_n)
@@ -9512,12 +9541,12 @@ sparse_attn_v7_rows_split_kernel(const float* __restrict__ q, const uint16_t* __
                                     : (ckv + (size_t) (si - ckv_pfx_n) * crow);
             r.kind = 2;
             if (N == 32) {
-                r.a[0] = *(const uint4*) (rr + v0 / 2);
-                r.sc = (uint32_t) rr[256 + v0 / 16] | ((uint32_t) rr[256 + v0 / 16 + 1] << 8);
+                r.a[0] = ld_cs_u4(rr + v0 / 2);
+                r.sc = ld_cs_u8(rr + 256 + v0 / 16) | (ld_cs_u8(rr + 256 + v0 / 16 + 1) << 8);
             } else {
-                const uint2 c = *(const uint2*) (rr + v0 / 2);
+                const uint2 c = ld_cs_u2(rr + v0 / 2);
                 r.a[0] = make_uint4(c.x, c.y, 0u, 0u);
-                r.sc = rr[256 + v0 / 16];
+                r.sc = ld_cs_u8(rr + 256 + v0 / 16);
             }
         }
     };

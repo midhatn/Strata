@@ -290,10 +290,10 @@ __device__ __forceinline__ void lut_init(float* lut) {
 }
 // block p's 32 values, exactly (a code times a power of two)
 __device__ __forceinline__ void mx_block(const uint8_t* __restrict__ p, const float* lut, float* w) {
-    const float d = e8m0_half(p[0]);
+    const float d = e8m0_half(ld_cs_u8(p));
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
-        const uint32_t q = p[1 + j];
+        const uint32_t q = ld_cs_u8(p + 1 + j);
         w[j] = lut[q & 15u] * d;
         w[j + 16] = lut[q >> 4] * d;
     }
@@ -314,11 +314,11 @@ __device__ __forceinline__ float combine(const float* plan_w, const float* p, in
 
 // a Q8_0 block's 32 values, exactly (an FP16 scale times an int8; the block is only 2-byte aligned)
 __device__ __forceinline__ void q8_block(const uint8_t* __restrict__ p, float* w) {
-    const float d = __half2float(__ushort_as_half(*(const uint16_t*) p));
+    const float d = __half2float(__ushort_as_half(ld_cs_u16((const uint16_t*) p)));
     const uint16_t* q = (const uint16_t*) (p + 2);
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
-        const uint16_t v = q[j];
+        const uint16_t v = ld_cs_u16(q + j);
         w[2 * j] = d * (float) (int8_t) (v & 0xff);
         w[2 * j + 1] = d * (float) (int8_t) (v >> 8);
     }

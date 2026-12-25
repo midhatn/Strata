@@ -3871,6 +3871,24 @@ __device__ __forceinline__ uint4 bsoa_ld_cs_v4(const void* p) {
     return *reinterpret_cast<const uint4*>(p);
 #endif
 }
+__device__ __forceinline__ uint4 bsoa_ld_v4(const void* p, bool cache_w) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    if (cache_w) return __ldg(reinterpret_cast<const uint4*>(p));
+    return bsoa_ld_cs_v4(p);
+#else
+    (void) cache_w;
+    return *reinterpret_cast<const uint4*>(p);
+#endif
+}
+__device__ __forceinline__ uint16_t bsoa_ld_u16(const uint16_t* p, bool cache_w) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    if (cache_w) return __ldg(p);
+    return ld_cs_u16(reinterpret_cast<const uint8_t*>(p));
+#else
+    (void) cache_w;
+    return *p;
+#endif
+}
 
 __device__ __forceinline__ bool bsoa_group_of(const Args& a, int grp, const uint8_t*& blob, int& m0, int& m1) {
     if (a.grp_ptr == nullptr) {
@@ -4213,14 +4231,15 @@ iq_bsoa_regdirect_kernel(const SetArgs a, const int2* __restrict__ tiles, int ch
         }
     };
 
+    const bool cache_w = (total_r > BM);
 #pragma unroll 1
     for (int ibs = 0; ibs < nb; ++ibs) {
-        const float d_f = __half2float(__ushort_as_half(ld_cs_u16(reinterpret_cast<const uint8_t*>(p_d))));
+        const float d_f = __half2float(__ushort_as_half(bsoa_ld_u16(p_d, cache_w)));
         p_d += N_mat;
         if constexpr (TY == kIQ1_S) {
-            const uint4 qs0 = bsoa_ld_cs_v4(p_qs); p_qs += row_step16;
-            const uint4 qs1 = bsoa_ld_cs_v4(p_qs); p_qs += row_step16;
-            const uint4 qh4 = bsoa_ld_cs_v4(p_qh); p_qh += row_step16;
+            const uint4 qs0 = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16;
+            const uint4 qs1 = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16;
+            const uint4 qh4 = bsoa_ld_v4(p_qh, cache_w); p_qh += row_step16;
 #pragma unroll 1
             for (int ch = 0; ch < 4; ++ch) {
                 const int k_base = ibs * 256 + ch * 64;
@@ -4263,7 +4282,7 @@ iq_bsoa_regdirect_kernel(const SetArgs a, const int2* __restrict__ tiles, int ch
                 const int next_k = k_base + 64;
                 __half* sx_cur = DOUBLE_BUF ? (sx_all + buf * (BM * LDX)) : sx_all;
                 if (next_k < K) issue_sx(next_k, sx_pf);
-                const uint4 q16 = bsoa_ld_cs_v4(p_qs);
+                const uint4 q16 = bsoa_ld_v4(p_qs, cache_w);
                 p_qs += row_step16;
 #pragma unroll
                 for (int sub = 0; sub < 2; ++sub) {
