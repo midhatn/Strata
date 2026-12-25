@@ -1508,6 +1508,7 @@ struct Model::Impl {
     std::vector<std::unique_ptr<Pool>> pools;   // one per NUMA node, its workers on that node's cores
     std::vector<std::vector<int>> cores;        // each node's physical cores
     std::vector<std::vector<os::Core>> core_threads;   // ... each with its logical CPUs and efficiency class
+    os::L0IsolationPlan l0_plan;                       // per-socket L0-isolated dispatch cores vs AVX-512 worker cores
     std::string lane_name = "cores";            // the CPU lane's pools: which of lane_cfgs() (tune_lane picks one)
     std::string lane_report;                    // what tune_lane measured
     int NH = 1;                                 // the CPU lane's parts of an expert (the NUMA nodes)
@@ -2084,6 +2085,7 @@ struct Model::Impl {
     bool check_swaps = std::getenv("DS4_CHECK_SWAPS") != nullptr;
     std::vector<float> host_logits;
     std::vector<void*> host_allocs;
+    std::vector<os::ThpBuf> host_thp_allocs;
     std::FILE* dump_h = std::getenv("DS4_DUMP_H") ? std::fopen(std::getenv("DS4_DUMP_H"), "wb") : nullptr;
     // DS4_DUMP_L: (threads) every layer's residual streams as records [layer, p0, T, T x hc x dim floats], window or
     // chunk path (tests: where the two part)
@@ -2205,10 +2207,7 @@ struct Model::Impl {
 
     // ---- DS4_PREFILL_CPU_MAX / DS4_PREFILL_CPU_MAX_STAGE (opt-in, 0: off): overlapped CPU prefill assist ----
     static int prefill_cpu_max() {
-        static const int m = [] {
-            const char* v = std::getenv("DS4_PREFILL_CPU_MAX");
-            return v != nullptr ? std::max(0, std::atoi(v)) : 0;
-        }();
+        static const int m = prefill_cpu_env_max();
         return m;
     }
     static int prefill_cpu_max_stage(int grp) {
@@ -2239,7 +2238,10 @@ struct Model::Impl {
         (void) L0;
         return false;
 #else
-        if (prefill_cpu_max_stage(L0.grp) <= 0 || L0.mtp || L0.host_list.empty() || pools.empty()) return false;
+        static const int min_host = prefill_cpu_env_min_host();
+        if (prefill_cpu_max_stage(L0.grp) <= 0 || L0.mtp || L0.host_list.empty() ||
+            (int) L0.host_list.size() < min_host || pools.empty())
+            return false;
         if (L0.lay.fmt != gg::kFmtMXFP4 || NH < 1 || (g.dim % NH != 0) || (g.ff % NH != 0)) return false;
         if (gg::mx_experts(L0.lay)) return true;
         gg::IqCpu fm{};
@@ -2272,6 +2274,8 @@ struct Model::Impl {
     struct CpuPrefillStage {
         float* h_x = nullptr;
         float* h_out = nullptr;
+        os::ThpBuf h_x_thp{};
+        os::ThpBuf h_out_thp{};
         int* h_ridx = nullptr;
         float* h_rw = nullptr;
         int* h_idx = nullptr;
@@ -2311,13 +2315,24 @@ struct Model::Impl {
         if (cp.cap >= T && cp.d2h_st != nullptr && cp.ev_ready != nullptr && cp.worker.joinable()) return true;
         const int want = std::max(T, 512);
         auto free_p = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
+        auto free_thp = [](float*& p, os::ThpBuf& tb) {
+            if (tb.ptr != nullptr) {
+                (void) cudaHostUnregister(tb.ptr);
+                os::thp_free(tb);
+                p = nullptr;
+            } else if (p != nullptr) {
+                cudaFreeHost(p);
+                p = nullptr;
+            }
+        };
         if (cp.cap < want) {
             if (cp.cap > 0) {
                 cudaSetDevice(d.id);
                 if (d.st != nullptr) (void) cudaStreamSynchronize(d.st);
                 if (cp.d2h_st != nullptr) (void) cudaStreamSynchronize(cp.d2h_st);
             }
-            free_p(cp.h_x); free_p(cp.h_out); free_p(cp.h_ridx); free_p(cp.h_rw); free_p(cp.h_idx);
+            free_thp(cp.h_x, cp.h_x_thp); free_thp(cp.h_out, cp.h_out_thp);
+            free_p(cp.h_ridx); free_p(cp.h_rw); free_p(cp.h_idx);
             const size_t D = (size_t) g.dim;
             auto alloc_p = [&](auto*& p, size_t count) -> bool {
                 void* v = nullptr;
@@ -2325,12 +2340,29 @@ struct Model::Impl {
                 p = (std::remove_reference_t<decltype(p)>) v;
                 return true;
             };
-            if (!alloc_p(cp.h_x, (size_t) want * D) ||
-                !alloc_p(cp.h_out, (size_t) want * D) ||
+            auto alloc_thp = [&](float*& p, os::ThpBuf& tb, size_t count) -> bool {
+                const size_t bytes = count * sizeof(float) + 64;
+                if (bytes >= ((size_t) 2 << 20)) {
+                    os::ThpBuf cand = os::thp_alloc(bytes);
+                    if (cand.ptr != nullptr) {
+                        if (cudaHostRegister(cand.ptr, cand.pin_bytes, cudaHostRegisterPortable) == cudaSuccess) {
+                            tb = cand;
+                            p = (float*) tb.ptr;
+                            return true;
+                        }
+                        (void) cudaGetLastError();
+                        os::thp_free(cand);
+                    }
+                }
+                return alloc_p(p, count);
+            };
+            if (!alloc_thp(cp.h_x, cp.h_x_thp, (size_t) want * D) ||
+                !alloc_thp(cp.h_out, cp.h_out_thp, (size_t) want * D) ||
                 !alloc_p(cp.h_ridx, (size_t) want * kPicks) ||
                 !alloc_p(cp.h_rw, (size_t) want * kPicks) ||
                 !alloc_p(cp.h_idx, (size_t) want)) {
-                free_p(cp.h_x); free_p(cp.h_out); free_p(cp.h_ridx); free_p(cp.h_rw); free_p(cp.h_idx);
+                free_thp(cp.h_x, cp.h_x_thp); free_thp(cp.h_out, cp.h_out_thp);
+                free_p(cp.h_ridx); free_p(cp.h_rw); free_p(cp.h_idx);
                 cp.cap = 0;
                 err = "DS4_PREFILL_CPU_MAX: pinned host allocation failed";
                 return false;
@@ -2366,6 +2398,8 @@ struct Model::Impl {
     }
     void cp_worker_loop(CpuPrefillStage& cp) {
         if (cp.dev_id >= 0) cudaSetDevice(cp.dev_id);
+        const bool skip_pin = (NH == 1 && cgroup_cpu_quota() > 0 && std::getenv("DS4_FORCE_PIN") == nullptr);
+        if (l0_plan.svc_cpu >= 0 && !skip_pin) pin_self(l0_plan.svc_cpu);
         for (;;) {
             const Layer* L0 = nullptr;
             int T = 0;
@@ -2446,8 +2480,26 @@ struct Model::Impl {
                 if (cp.ev_d2h) { cudaEventDestroy(cp.ev_d2h); cp.ev_d2h = nullptr; }
                 if (cp.d2h_st) { cudaStreamDestroy(cp.d2h_st); cp.d2h_st = nullptr; }
             }
-            if (cp.h_x) { cudaFreeHost(cp.h_x); cp.h_x = nullptr; }
-            if (cp.h_out) { cudaFreeHost(cp.h_out); cp.h_out = nullptr; }
+            if (cp.h_x_thp.ptr != nullptr) {
+#if !defined(STRATA_METAL)
+                (void) cudaHostUnregister(cp.h_x_thp.ptr);
+#endif
+                os::thp_free(cp.h_x_thp);
+                cp.h_x = nullptr;
+            } else if (cp.h_x) {
+                cudaFreeHost(cp.h_x);
+                cp.h_x = nullptr;
+            }
+            if (cp.h_out_thp.ptr != nullptr) {
+#if !defined(STRATA_METAL)
+                (void) cudaHostUnregister(cp.h_out_thp.ptr);
+#endif
+                os::thp_free(cp.h_out_thp);
+                cp.h_out = nullptr;
+            } else if (cp.h_out) {
+                cudaFreeHost(cp.h_out);
+                cp.h_out = nullptr;
+            }
             if (cp.h_ridx) { cudaFreeHost(cp.h_ridx); cp.h_ridx = nullptr; }
             if (cp.h_rw) { cudaFreeHost(cp.h_rw); cp.h_rw = nullptr; }
             if (cp.h_idx) { cudaFreeHost(cp.h_idx); cp.h_idx = nullptr; }
@@ -2573,7 +2625,7 @@ struct Model::Impl {
         if (cp.yd_buf.size() < (size_t) tot_picks * (size_t) E) cp.yd_buf.resize((size_t) tot_picks * (size_t) E);
 
         // 1. Parallel activation quantization over touched tokens
-        pools[0]->run(n_touched, [&](int r) {
+        run_all_pools(pools, n_touched, [&](int r) {
             const float* xr = cp.h_x + (size_t) cp.h_idx[r] * (size_t) E;
             uint8_t* dst = cp.xq_buf.data() + (size_t) r * x_stride;
             if (mx_all) gg::mx_quant(xr, E, dst);
@@ -2644,7 +2696,7 @@ struct Model::Impl {
         run_nodes(ne * GB, f);
 
         // 3. Parallel SwiGLU hidden quantization over all picks
-        pools[0]->run(tot_picks, [&](int sl) {
+        run_all_pools(pools, tot_picks, [&](int sl) {
             const float* hr = cp.h_buf.data() + (size_t) sl * (size_t) FF;
             uint8_t* dst = cp.hq_buf.data() + (size_t) sl * h_stride;
             if (mx_all) gg::mx_quant(hr, FF, dst);
@@ -2693,17 +2745,11 @@ struct Model::Impl {
         run_nodes(ne * DB, f);
 
         // 5. Parallel weighted reduction into packed touched output rows cp.h_out[0..n_touched)
-        pools[0]->run(n_touched, [&](int r) {
+        run_all_pools(pools, n_touched, [&](int r) {
             float* dst = cp.h_out + (size_t) r * (size_t) E;
             const int a = row_off[(size_t) r], b = row_off[(size_t) r + 1];
-            const float* y0 = cp.yd_buf.data() + (size_t) row_slot[(size_t) a] * (size_t) E;
-            const float w0 = row_wt[(size_t) a];
-            for (int d = 0; d < E; ++d) dst[d] = y0[d] * w0;
-            for (int p = a + 1; p < b; ++p) {
-                const float* yp = cp.yd_buf.data() + (size_t) row_slot[(size_t) p] * (size_t) E;
-                const float wp = row_wt[(size_t) p];
-                for (int d = 0; d < E; ++d) dst[d] += yp[d] * wp;
-            }
+            prefill_cpu_reduce_row(dst, cp.yd_buf.data(), E, row_slot.data(), row_wt.data(), a, b,
+                                   gg::iq_cpu_reduce_weighted);
         });
 
         cp.cpu_ms += now_ms() - t_cpu0;
@@ -3051,6 +3097,14 @@ struct Model::Impl {
             if (d.ev) cudaEventDestroy(d.ev);
         }
         for (void* p : host_allocs) cudaFreeHost(p);
+        for (os::ThpBuf& tb : host_thp_allocs) {
+            if (tb.ptr != nullptr) {
+#if !defined(STRATA_METAL)
+                (void) cudaHostUnregister(tb.ptr);
+#endif
+                os::thp_free(tb);
+            }
+        }
         for (Layer& l : L)
             for (uint8_t* b : l.host)
                 if (b != nullptr) {
@@ -3135,8 +3189,23 @@ struct Model::Impl {
     }
     template <class T>
     bool halloc(T*& p, size_t n, std::string& err) {
+        const size_t bytes = n * sizeof(T) + 64;
+#if !defined(STRATA_METAL)
+        if (bytes >= ((size_t) 2 << 20)) {
+            os::ThpBuf tb = os::thp_alloc(bytes);
+            if (tb.ptr != nullptr) {
+                if (cudaHostRegister(tb.ptr, tb.pin_bytes, cudaHostRegisterPortable) == cudaSuccess) {
+                    host_thp_allocs.push_back(tb);
+                    p = (T*) tb.ptr;
+                    return true;
+                }
+                (void) cudaGetLastError();
+                os::thp_free(tb);
+            }
+        }
+#endif
         void* v = nullptr;
-        if (cudaHostAlloc(&v, n * sizeof(T) + 64, cudaHostAllocPortable) != cudaSuccess) {
+        if (cudaHostAlloc(&v, bytes, cudaHostAllocPortable) != cudaSuccess) {
             err = "cudaHostAlloc " + std::to_string((n * sizeof(T)) >> 20) + " MiB failed";
             return false;
         }
@@ -5496,6 +5565,7 @@ struct Model::Impl {
                 sc0.push_back(d.scratch);
             }
             const size_t nh = host_allocs.size();
+            const size_t nh_thp = host_thp_allocs.size();
             std::string aerr;
             while (chunk > 0 && !alloc_chunks(aerr)) {
                 for (size_t di = 0; di < devs.size(); ++di) {
@@ -5518,6 +5588,16 @@ struct Model::Impl {
                 while (host_allocs.size() > nh) {
                     cudaFreeHost(host_allocs.back());
                     host_allocs.pop_back();
+                }
+                while (host_thp_allocs.size() > nh_thp) {
+                    os::ThpBuf tb = host_thp_allocs.back();
+                    host_thp_allocs.pop_back();
+                    if (tb.ptr != nullptr) {
+#if !defined(STRATA_METAL)
+                        (void) cudaHostUnregister(tb.ptr);
+#endif
+                        os::thp_free(tb);
+                    }
                 }
                 chunks.clear();
                 if (slab_auto_grew_) {   // the automatic slab did not fit: the 0.2.6 slab first, the chunk only if that does not fit either
@@ -5593,6 +5673,10 @@ struct Model::Impl {
 #endif
         }();
         core_threads = node_threads();
+        l0_plan = os::plan_l0_isolation(core_threads, os::l0_lane_free_setting(), o.cpu_threads);
+        if (l0_plan.reserved_phys_cores > 0 && o.verbose)
+            std::fprintf(stderr, "ds4: L0 core isolation: %d physical cores reserved for host dispatch, %d for CPU pools (svc cpu %d)\n",
+                         l0_plan.reserved_phys_cores, l0_plan.worker_phys_cores, l0_plan.svc_cpu);
         cores.clear();
         for (const auto& n : core_threads) {
             cores.emplace_back();
@@ -5748,7 +5832,7 @@ struct Model::Impl {
             ahead_fl.assign(L.size() * 1024, 0);
             ahead_rank.assign(L.size() * 1024, 0);
             ahead_for.assign(L.size(), 0);
-            const int core = !cores.empty() && !cores[0].empty() ? cores[0][0] : -1;
+            const int core = l0_plan.svc_cpu >= 0 ? l0_plan.svc_cpu : (!cores.empty() && !cores[0].empty() ? cores[0][0] : -1);
             const bool skip_svc_pin = (NH == 1 && cgroup_cpu_quota() > 0 && std::getenv("DS4_FORCE_PIN") == nullptr);
             service = std::thread([this, core, skip_svc_pin] {
                 if (core >= 0 && !skip_svc_pin) pin_self(core);
@@ -5778,11 +5862,25 @@ struct Model::Impl {
             cudaSetDevice(d.id);
             CK(cudaStreamSynchronize(d.st));
         }
-        if (par || chunk > 0)   // (the windows' threads; the prompt path's, whatever mode the windows take)
+        if (par || chunk > 0) {   // (the windows' threads; the prompt path's, whatever mode the windows take)
+            const bool skip_disp_pin = (NH == 1 && cgroup_cpu_quota() > 0 && std::getenv("DS4_FORCE_PIN") == nullptr);
             for (size_t di = 0; di < devs.size(); ++di) {
                 workers.push_back(std::make_unique<Worker>());
                 workers.back()->start();
+                if (!skip_disp_pin && os::l0_pin_dispatch_enabled()) {
+                    int pci_numa = -1;
+#if defined(__linux__) && !defined(STRATA_METAL) && !defined(STRATA_USE_HIP)
+                    char bus_id[32] = {};
+                    if (cudaDeviceGetPCIBusId(bus_id, (int) sizeof(bus_id), devs[di].id) == cudaSuccess)
+                        pci_numa = os::pci_numa_node(bus_id);
+                    else
+                        (void) cudaGetLastError();
+#endif
+                    const auto& dcpus = os::l0_dispatch_cpus(l0_plan, pci_numa);
+                    if (!dcpus.empty()) os::pin_thread_mask(workers.back()->th, dcpus);
+                }
             }
+        }
         tune_lane();   // (before calibrate_paths: its CPU-lane speed is the chosen pools')
         calibrate_paths();
         lane_setup();
@@ -8556,18 +8654,10 @@ struct Model::Impl {
 #if defined(__linux__) && !defined(STRATA_METAL) && !defined(STRATA_USE_HIP)
                     {
                         char bus_id[32] = {};
-                        if (cudaDeviceGetPCIBusId(bus_id, (int) sizeof(bus_id), d.id) == cudaSuccess) {
-                            for (char* q = bus_id; *q; ++q)
-                                if (*q >= 'A' && *q <= 'Z') *q = (char) (*q - 'A' + 'a');
-                            std::string sys_p = std::string("/sys/bus/pci/devices/") + bus_id + "/numa_node";
-                            if (std::FILE* nf = std::fopen(sys_p.c_str(), "r")) {
-                                int nd = -1;
-                                if (std::fscanf(nf, "%d", &nd) == 1 && nd >= 0) tail_numa = nd;
-                                std::fclose(nf);
-                            }
-                        } else {
+                        if (cudaDeviceGetPCIBusId(bus_id, (int) sizeof(bus_id), d.id) == cudaSuccess)
+                            tail_numa = os::pci_numa_node(bus_id);
+                        else
                             (void) cudaGetLastError();
-                        }
                     }
 #endif
                     uint8_t* p = static_cast<uint8_t*>(os::anon_alloc(cap, tail_numa, tail_numa >= 0 ? std::max(2, NH) : 1));
@@ -9969,7 +10059,8 @@ struct Model::Impl {
     }
 
     std::vector<LaneCfg> lane_cfgs() const {
-        std::vector<std::vector<os::Core>> parts = core_threads;
+        const auto& base_nodes = !l0_plan.worker_nodes.empty() ? l0_plan.worker_nodes : core_threads;
+        std::vector<std::vector<os::Core>> parts = base_nodes;
         if ((int) parts.size() < NH && !parts.empty()) {   // (DS4_COPY_NUMA=2 on one node, a test: its cores split in NH)
             std::vector<os::Core> all = parts[0];
             parts.assign((size_t) NH, {});
@@ -10051,37 +10142,21 @@ struct Model::Impl {
             out.back().measured = has_q10 && (cg_quota <= 0);
         }
         if (mixed) out.push_back(make("pcores", false, [top](const os::Core& co) { return co.eff == top; }));
-        if (one_over_all && !core_threads.empty()) {
+        if (one_over_all && !base_nodes.empty()) {
             LaneCfg c;
             c.name = "node";
             c.cpus.emplace_back();
-            for (const os::Core& co : core_threads[0]) c.cpus[0].push_back(co.cpus[0]);
+            for (const os::Core& co : base_nodes[0]) c.cpus[0].push_back(co.cpus[0]);
             out.push_back(c);
         }
         return out;
     }
     std::vector<std::unique_ptr<Pool>> pools_for(const LaneCfg& c) const {
         std::vector<std::unique_ptr<Pool>> out;
-        const int svc = !cores.empty() && !cores[0].empty() ? cores[0][0] : -1;
+        const int svc = l0_plan.svc_cpu >= 0 ? l0_plan.svc_cpu : (!cores.empty() && !cores[0].empty() ? cores[0][0] : -1);
         for (size_t X = 0; X < c.cpus.size(); ++X) {
             std::vector<int> v = c.cpus[X];
-            if (X == 0) v.erase(std::remove(v.begin(), v.end(), svc), v.end());   // (the service thread's)
-            // cores of the first pool left free beside the host thread's, for the thread that launches the decode's kernels
-            // (and waits on the device) and whatever else the PC runs: with a worker spinning on every other logical CPU
-            // that thread waits for a core (Project Maya #359, a 20-core Windows 11 PC: decode 28.3 -> 55.5 tok/s).  Only
-            // when the lane would take every logical CPU and --cpu-threads is not given.
-            // STRATA_DS4_LANE_FREE: the cores left free (2 by default, 0: as before)
-            {
-                static const int lane_free = [] {
-                    const char* e = std::getenv("STRATA_DS4_LANE_FREE");
-                    return e != nullptr ? std::max(0, std::atoi(e)) : 2;
-                }();
-                size_t lane_cpus = 0;
-                for (const auto& cv : c.cpus) lane_cpus += cv.size();
-                const bool lane_takes_all = lane_cpus >= (size_t) std::max(1u, std::thread::hardware_concurrency());
-                if (X == 0 && o.cpu_threads <= 0 && lane_free > 0 && (int) v.size() > lane_free + 1 && lane_takes_all)
-                    v.resize(v.size() - (size_t) lane_free);
-            }
+            if (X == 0) v.erase(std::remove(v.begin(), v.end(), svc), v.end());   // (the service thread's; L0 dispatch cores already reserved in l0_plan)
             int nw = (int) v.size();
             if (o.cpu_threads > 0) nw = std::max(X == 0 ? 0 : 1, std::min(nw, o.cpu_threads / NH - (X == 0 ? 1 : 0)));
             const bool skip_pin = (NH == 1 && cgroup_cpu_quota() > 0 && std::getenv("DS4_FORCE_PIN") == nullptr);
@@ -10153,7 +10228,7 @@ struct Model::Impl {
         for (size_t i = 0; i < cfgs.size(); ++i)
             if (i != cur) cand[i] = pools_for(cfgs[i]);
         std::vector<double> best(cfgs.size(), 1e30);
-        const int svc = !cores.empty() && !cores[0].empty() ? cores[0][0] : -1;
+        const int svc = l0_plan.svc_cpu >= 0 ? l0_plan.svc_cpu : (!cores.empty() && !cores[0].empty() ? cores[0][0] : -1);
         std::thread th([&] {
             if (svc >= 0 && !(NH == 1 && cgroup_cpu_quota() > 0 && std::getenv("DS4_FORCE_PIN") == nullptr)) pin_self(svc);
             size_t set = 0;
@@ -18773,8 +18848,8 @@ struct Model::Impl {
             engram_rows(run.p0[(size_t) k], run.T[(size_t) k], li, c.eg_host[u % 2] + (size_t) li * c.C * eg_per);
         };
         size_t eg_u = 0;
-        std::future<void> eg_next;
-        if (!egu.empty()) eg_next = std::async(std::launch::async, read_eg, (size_t) 0);
+        EgPrefetcher eg_pf;
+        if (!egu.empty()) eg_pf.submit([&read_eg] { read_eg((size_t) 0); });
         for (size_t li = 0; li < c.fl_layers.size(); ++li) {
             const int il = c.fl_layers[li];
             Layer& L0 = L[(size_t) il];
@@ -18793,10 +18868,13 @@ struct Model::Impl {
                 run.snaps(p0, T, wp);
                 if (L0.eg >= 0) {   // this unit's rows ready, the next one's on their way
                     const double te = now_ms();
-                    eg_next.get();
+                    eg_pf.wait();
                     st.engram_ms += now_ms() - te;
                     wp.eg_slot = (int) (eg_u % 2);
-                    if (++eg_u < egu.size()) eg_next = std::async(std::launch::async, read_eg, eg_u);
+                    if (++eg_u < egu.size()) {
+                        const size_t next_u = eg_u;
+                        eg_pf.submit([&read_eg, next_u] { read_eg(next_u); });
+                    }
                 }
                 if (li == 0) {   // the chunk's input: its embedding rows
                     if (k >= 2) CK(cudaEventSynchronize(c.emb_ev[slot]));
@@ -18957,8 +19035,8 @@ struct Model::Impl {
             for (int li : egs)
                 engram_rows(run.p0[(size_t) k], run.T[(size_t) k], li, c.eg_host[k % 2] + (size_t) li * c.C * eg_per);
         };
-        std::future<void> eg_next;
-        if (!egs.empty()) eg_next = std::async(std::launch::async, read_eg, 0);
+        EgPrefetcher eg_pf;
+        if (!egs.empty()) eg_pf.submit([&read_eg] { read_eg(0); });
         // Remote KV/IK sources produced at or before run.yoco that are ONLY consumed by post-YOCO layers (> run.yoco)
         // on this device: drained lazily via the kSrChunkSlots ring so upstream groups in 2-pass YOCO never stall
         // waiting on downstream layer run.yoco during pre-cut chunks!
@@ -19036,9 +19114,12 @@ struct Model::Impl {
             const bool last_k = k + 1 == nk;
             if (!egs.empty()) {   // chunk k's rows ready, chunk k + 1's on their way
                 const double te = now_ms();
-                eg_next.get();
+                eg_pf.wait();
                 if (d.mi == 0) st.engram_ms += now_ms() - te;
-                if (k + 1 < nk) eg_next = std::async(std::launch::async, read_eg, k + 1);
+                if (k + 1 < nk) {
+                    const int next_k = k + 1;
+                    eg_pf.submit([&read_eg, next_k] { read_eg(next_k); });
+                }
             }
             WinPlan wp;
             wp.par = true;
@@ -21575,8 +21656,19 @@ struct Model::Impl {
             const size_t per = (size_t) cols * (eg_rb + ehd / 32);
             eg_finish(*eg_win[(size_t) l.eg]);   // (asked for when the window began)
             uint8_t* src = h_eg + (size_t) l.eg * eg_cap * per;
-            CK(cudaMemcpyAsync(d.eg_rows, src, (size_t) T * per, cudaMemcpyHostToDevice, s));
-            engram_dequant_tok(d.eg_rows, per, cols, T, ehd, d.eg_x, s, (int) eg_fmt[(size_t) l.eg], eg_rb);
+            if (dump_s != nullptr || ds4_dbg("DS4_DBG_EG")) {
+                for (int t = 0; t < T; ++t)   // [token][rows | scales] -> [all rows][all scales]
+                    CK(cudaMemcpyAsync(d.eg_rows + (size_t) t * cols * eg_rb, src + (size_t) t * per, (size_t) cols * eg_rb,
+                                       cudaMemcpyHostToDevice, s));
+                uint8_t* sc = d.eg_rows + (size_t) T * cols * eg_rb;
+                for (int t = 0; t < T; ++t)
+                    CK(cudaMemcpyAsync(sc + (size_t) t * cols * (ehd / 32), src + (size_t) t * per + (size_t) cols * eg_rb,
+                                       (size_t) cols * (ehd / 32), cudaMemcpyHostToDevice, s));
+                engram_dequant(d.eg_rows, sc, T * cols, ehd, d.eg_x, s, (int) eg_fmt[(size_t) l.eg], eg_rb);
+            } else {
+                CK(cudaMemcpyAsync(d.eg_rows, src, (size_t) T * per, cudaMemcpyHostToDevice, s));
+                engram_dequant_tok(d.eg_rows, per, cols, T, ehd, d.eg_x, s, (int) eg_fmt[(size_t) l.eg], eg_rb);
+            }
             dump_sub(d, "eg_rows", l.il, p0, T, d.eg_rows, (size_t) T * cols * eg_rb);
             dump_sub(d, "eg_x", l.il, p0, T, d.eg_x, (size_t) T * cols * ehd * 4);
             if (ds4_dbg("DS4_DBG_EG")) {
