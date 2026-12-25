@@ -1395,7 +1395,8 @@ __global__ void __launch_bounds__(kThreads) index_score_kernel(const float* __re
                                                                const int* __restrict__ cand, int cand_stride, int blk,
                                                                Rows lim, float* __restrict__ out,
                                                                long long out_stride,
-                                                               const uint8_t* __restrict__ kc_pfx, int kc_pfx_n) {
+                                                               const uint8_t* __restrict__ kc_pfx, int kc_pfx_n,
+                                                               int pos_beg = 0) {
     extern __shared__ float qs[];   // heads * HD, then heads weights
     const int t = blockIdx.y;
     for (int i = threadIdx.x; i < heads * HD; i += blockDim.x) qs[i] = q[(size_t) t * heads * HD + i];
@@ -1406,13 +1407,14 @@ __global__ void __launch_bounds__(kThreads) index_score_kernel(const float* __re
     float* o = out + (long long) t * out_stride;
     int ln, lk;
     rows_at(lim, t, ln, lk);
-    int p = i;
+    const int gidx = pos_beg + i;
+    int p = gidx;
     if (cand != nullptr) {
-        if (i >= lk * blk) {
+        if (gidx >= lk * blk) {
             o[i] = -INFINITY;
             return;
         }
-        p = cand[(size_t) t * cand_stride + i / blk] * blk + i % blk;
+        p = cand[(size_t) t * cand_stride + gidx / blk] * blk + gidx % blk;
     }
     if (p >= ln) {
         o[i] = -INFINITY;
@@ -2451,14 +2453,13 @@ __global__ void __launch_bounds__(256) indexer_m8n8k4_cand_sfx_kernel(
     }
 }
 
-// Restores touched head[uniq_blk[u]] = -1 and resets counters = 0 (zero per-call full memset, CUDA-Graph idempotent).
+// Restores touched head[uniq_blk[u]] = -1 and resets counters = 0 (single CTA + __syncthreads() -> zero cross-CTA race).
 __global__ void __launch_bounds__(256) cand_cleanup_kernel(
     int* __restrict__ head, const int* __restrict__ uniq_blk, int* __restrict__ counters) {
-    const int u_cnt = counters[0];
-    const int tid = (int) blockIdx.x * 256 + (int) threadIdx.x;
-    const int stride = (int) gridDim.x * 256;
-    for (int u = tid; u < u_cnt; u += stride) head[uniq_blk[u]] = -1;
-    if (tid == 0) {
+    const int u_cnt = min(counters[0], kMaxPfxBlks);
+    for (int u = (int) threadIdx.x; u < u_cnt; u += 256) head[uniq_blk[u]] = -1;
+    __syncthreads();
+    if (threadIdx.x == 0) {
         counters[0] = 0;
         counters[1] = 0;
     }
@@ -4627,7 +4628,9 @@ __global__ void __launch_bounds__(kThreads) moe_sort_kernel(const int* __restric
     for (int q0 = 0; q0 < n; q0 += kThreads) {
         const int q = q0 + threadIdx.x;
         const int t = q / k, i = q - t * k;
-        const bool hit = q < n && vs[idx[(size_t) t * kPicks + i]] == slot;
+        const int ex = (q < n) ? idx[(size_t) t * kPicks + i] : -1;
+        const int sl = (ex >= 0) ? vs[ex] : -1;
+        const bool hit = (q < n) && (sl == slot);
         const unsigned m = __ballot_sync(0xffffffffu, hit);
         if (lane == 0) warp_n[wp] = __popc(m);
         __syncthreads();
@@ -4640,6 +4643,8 @@ __global__ void __launch_bounds__(kThreads) moe_sort_kernel(const int* __restric
             const int r = base_s + before + __popc(m & ((1u << lane) - 1u));
             row_tok[r] = t;
             pos[(size_t) t * kPicks + i] = r;
+        } else if (FILL && q < n && slot == 0 && (unsigned) sl >= (unsigned) gridDim.x) {
+            pos[(size_t) t * kPicks + i] = -1;
         }
         __syncthreads();
         if (threadIdx.x == 0) base_s += total;
@@ -4771,7 +4776,8 @@ __global__ void __launch_bounds__(256) moe_sort_hist_kernel(
     const int q_end = min(n, q_beg + tile_q);
     for (int q = q_beg + tid; q < q_end; q += 256) {
         const int t = q / k, i = q - t * k;
-        const int sl = vs[idx[(size_t) t * kPicks + i]];
+        const int ex = idx[(size_t) t * kPicks + i];
+        const int sl = (ex >= 0) ? vs[ex] : -1;
         if ((unsigned) sl < (unsigned) n_vs) atomicAdd(&sh[sl], 1);
     }
     __syncthreads();
@@ -4839,7 +4845,8 @@ __global__ void __launch_bounds__(128) moe_sort_fill_kernel(
         if (tid < cnt) {
             t = q / k;
             i = q - t * k;
-            sl = vs[idx[(size_t) t * kPicks + i]];
+            const int ex = idx[(size_t) t * kPicks + i];
+            sl = (ex >= 0) ? vs[ex] : -1;
             if ((unsigned) sl >= (unsigned) n_vs) sl = -1;
         }
         sm_sl[tid] = sl;
@@ -4851,9 +4858,9 @@ __global__ void __launch_bounds__(128) moe_sort_fill_kernel(
             }
         }
         __syncthreads();
-        if (tid < cnt && sl >= 0) {
+        if (tid < cnt) {
             const int r = sm_r[tid];
-            row_tok[r] = t;
+            if (sl >= 0) row_tok[r] = t;
             pos[(size_t) t * kPicks + i] = r;
         }
         __syncthreads();
@@ -6087,7 +6094,7 @@ void index_score_slice(const float* q, const float* w, const void* k, int heads,
     const uint8_t* const kp = (const uint8_t*) k_pfx;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     if (fast_index_enabled() && index_v2_enabled() && kfmt == kKvFp4p && heads >= 1 && heads <= 32 && hd == 128 &&
-        n_slice >= 64 && index_sm7x_ready()) {
+        index_sm7x_ready()) {
         if (cand == nullptr && T >= 4 && n_slice >= 256) {
             const IdxRowMap rmap{};
             launch_regkey_adaptive(q, w, (const uint8_t*) k, heads, T, n_slice, pos_beg, lim, rmap, out, out_stride, kp,
@@ -6104,19 +6111,14 @@ void index_score_slice(const float* q, const float* w, const void* k, int heads,
         return;
     }
 #endif
-    // Generic fallback for non-sm_7x or tiny slice: score with offset pointer when cand == nullptr and no prefix split.
-    if (cand == nullptr && k_pfx == nullptr && k_pfx_n == 0) {
+    // Generic fallback for non-sm_7x or non-fast path: offset pointer only when lim.gen == 0 & no cand/prefix split.
+    if (lim.gen == 0 && cand == nullptr && k_pfx == nullptr && k_pfx_n == 0) {
         Rows adj = lim;
-        if (adj.gen == 0) {
-            for (int t = 0; t < T; ++t) adj.n[t] = std::max(0, lim.n[t] - pos_beg);
-        }
+        for (int t = 0; t < T; ++t) adj.n[t] = std::max(0, lim.n[t] - pos_beg);
         const uint8_t* k_off = (const uint8_t*) k + (size_t) pos_beg * kv_row_bytes(kfmt, hd);
         index_score(q, w, k_off, heads, hd, T, n_slice, nullptr, 0, 1, adj, out, out_stride, s, kfmt, nullptr, 0);
         return;
     }
-    const size_t smem = (size_t) (heads * hd + heads) * sizeof(float);
-    const dim3 grid(cdiv(n_slice, kThreads), T);
-    // Fallback for small slice on sm_7x: stream kernel handles any pos_beg cleanly.
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     if (kfmt == kKvFp4p && index_sm7x_ready()) {
         const KeyRows dummy_kr{};
@@ -6127,8 +6129,14 @@ void index_score_slice(const float* q, const float* w, const void* k, int heads,
         return;
     }
 #endif
-    (void) smem; (void) grid;
-    std::fprintf(stderr, "ds4 index_score_slice: fallback with pos_beg=%d not covered on this arch\n", pos_beg);
+    const size_t smem = (size_t) (heads * hd + heads) * sizeof(float);
+    const dim3 grid(cdiv(n_slice, kThreads), T);
+    if (kfmt == kKvFp4p)
+        strata_ds4_launch(index_score_kernel<128, kKvFp4p>, grid, kThreads, smem, s, q, w, (const uint8_t*) k, heads,
+                          n_slice, cand, cand_stride, blk, lim, out, out_stride, kp, k_pfx_n, pos_beg);
+    else
+        strata_ds4_launch(index_score_kernel<128, kKvBf16>, grid, kThreads, smem, s, q, w, (const uint8_t*) k, heads,
+                          n_slice, cand, cand_stride, blk, lim, out, out_stride, kp, k_pfx_n, pos_beg);
 }
 
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
@@ -6219,10 +6227,10 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
     const dim3 grid(cdiv(n, kThreads), T);
     if (kfmt == kKvFp4p)
         strata_ds4_launch(index_score_kernel<128, kKvFp4p>, grid, kThreads, smem, s, q, w, (const uint8_t*) k, heads, n, cand,
-                                                                       cand_stride, blk, lim, out, out_stride, kp, k_pfx_n);
+                                                                       cand_stride, blk, lim, out, out_stride, kp, k_pfx_n, 0);
     else
         strata_ds4_launch(index_score_kernel<128, kKvBf16>, grid, kThreads, smem, s, q, w, (const uint8_t*) k, heads, n, cand,
-                                                                       cand_stride, blk, lim, out, out_stride, kp, k_pfx_n);
+                                                                       cand_stride, blk, lim, out, out_stride, kp, k_pfx_n, 0);
 }
 
 bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int heads, int hd, int T, int n,
@@ -6342,7 +6350,7 @@ bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int
                         strata_ds4_launch(candunion::indexer_m8n8k4_cand_sfx_kernel, sfx_grid, 256, 0, s,
                                           q, w, k_rows, cand, cand_stride, heads, n, lim, out, out_stride,
                                           cu_sc.sfx_entry, cu_sc.counters);
-                        strata_ds4_launch(candunion::cand_cleanup_kernel, std::min(64, cdiv(max_uniq, 256)), 256, 0, s,
+                        strata_ds4_launch(candunion::cand_cleanup_kernel, 1, 256, 0, s,
                                           cu_sc.head, cu_sc.uniq_blk, cu_sc.counters);
                         for (int j = 0; j < cnt; ++j) {
                             const int t = (int) rmap.get(j);
