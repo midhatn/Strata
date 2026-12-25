@@ -16,6 +16,7 @@
 #include "ds4_kv_subarena.hpp"
 #include "ds4_vram_s16.cuh"
 #include "ds4_vram_s17.cuh"
+#include "ds4_vram_s19.cuh"
 #include "ds4_idx_split_s17.cuh"
 #include "ds4_d2h_guard.cuh"
 #include "ds4_mtp_graph_policy.hpp"
@@ -207,7 +208,7 @@ size_t align256(size_t n) { return (n + 255) & ~(size_t) 255; }
 // host sees the flag up, so the kernel finds it up and never spins.  A wait kernel spinning on a device while its
 // thread goes on queueing the layer stalled that thread's first cuBLAS call behind it, and with it the other
 // devices' (two H100s, the IQ2_XS pack on a layer split: both threads stopped in cublasSgemm, hc_mix_chunk).
-void host_wait_at_least(const unsigned* flag, unsigned seq) {
+[[maybe_unused]] void host_wait_at_least(const unsigned* flag, unsigned seq) {
     for (int spin = 0; (int) (*(volatile const unsigned*) flag - seq) < 0; ++spin) {
         if (spin < 1000) std::this_thread::yield();
         else std::this_thread::sleep_for(std::chrono::microseconds(20));
@@ -1640,17 +1641,15 @@ struct Model::Impl {
     bool stream_memops_active = false;
     std::atomic<bool> s17_aborted{false};
     bool s17_host_wait(const unsigned* flag, unsigned seq, std::string& em) const {
-        host_wait_at_least(flag, seq);
-        if (s17_aborted.load(std::memory_order_acquire)) {
-            if (em.empty()) em = "s17 sync aborted due to peer device error";
+        if (!strata::ds4::vram_s19::host_wait_at_least_abortable(flag, seq, s17_aborted)) {
+            if (em.empty()) em = strata::ds4::vram_s19::kPeerAbortErr;
             return false;
         }
         return true;
     }
     void s17_poison_all_flags() noexcept {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-        if (!stream_memops_active) return;
         s17_aborted.store(true, std::memory_order_release);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
         constexpr unsigned kPoison = 0x7fffffffu;
         auto fill_u32 = [](unsigned* p, size_t n) noexcept {
             if (p == nullptr) return;
@@ -1943,6 +1942,11 @@ struct Model::Impl {
         CUdeviceptr cow_tmp_va = 0;  // 1-gran VA reservation (0 physical VRAM) for D2D CoW unshare
         strata::ds4::SubChunkArena sub_arena;
         strata::ds4::SubChunkArena ik_sub_arena;
+        std::unordered_map<CUmemGenericAllocationHandle, int> chunk_loc;   // live materialized handle -> CUDA device id
+        std::vector<int> released_dev_ids;                                 // elastically released idle slab device ids
+        size_t elastic_reclaimed_total = 0;
+        size_t elastic_remat_total = 0;
+        size_t elastic_remat_oom = 0;
     };
     std::vector<KvVmmDevPool> kv_vmm_devs;
     std::vector<std::vector<std::vector<KvVmmBuf>>> kv_vmm_ckv, kv_vmm_ik;
@@ -12179,9 +12183,16 @@ struct Model::Impl {
                     (void) a.addr_free(dp.cow_tmp_va, dp.gran);
                     dp.cow_tmp_va = 0;
                 }
-                for (CUmemGenericAllocationHandle h : dp.all_chunks)
-                    if (h != 0) (void) a.release(h);
+                if (!dp.chunk_loc.empty()) {
+                    for (const auto& kv : dp.chunk_loc)
+                        if (kv.first != 0) (void) a.release(kv.first);
+                } else {
+                    for (CUmemGenericAllocationHandle h : dp.all_chunks)
+                        if (h != 0) (void) a.release(h);
+                }
                 dp.all_chunks.clear();
+                dp.chunk_loc.clear();
+                dp.released_dev_ids.clear();
                 dp.free_chunks.clear();
                 dp.chunk_ref.clear();
                 dp.ik_ref.clear();
@@ -12255,11 +12266,140 @@ struct Model::Impl {
             else --(it->second);
         }
     }
+    static bool vmm_elastic_reclaim_on() {
+        static const bool on = std::getenv("DS4_VMM_ELASTIC_RECLAIM") != nullptr &&
+                               std::atoi(std::getenv("DS4_VMM_ELASTIC_RECLAIM")) != 0;
+        return on;
+    }
+    static size_t vmm_elastic_keep_chunks() {
+        static const size_t keep = [] {
+            const char* e = std::getenv("DS4_VMM_ELASTIC_KEEP_CHUNKS");
+            return e != nullptr ? (size_t) std::max(0, std::atoi(e)) : 8u;
+        }();
+        return keep;
+    }
+    static size_t vmm_elastic_hysteresis() {
+        static const size_t h = [] {
+            const char* e = std::getenv("DS4_VMM_ELASTIC_HYSTERESIS");
+            return e != nullptr ? (size_t) std::max(0, std::atoi(e)) : 4u;
+        }();
+        return h;
+    }
+    size_t kv_vmm_avail_chunks(size_t di) const {
+        if (di >= kv_vmm_devs.size()) return 0u;
+        const KvVmmDevPool& dp = kv_vmm_devs[di];
+        return dp.free_chunks.size() + dp.released_dev_ids.size();
+    }
+    // Acquire one materialized 2 MiB VMM physical chunk (fast pop from free_chunks, or elastic cuMemCreate
+    // re-materialization from released_dev_ids). Returns 1 on success, 0 if exhausted or temporary OOM, -1 on hard error.
+    int kv_vmm_acquire_chunk(size_t di, CUmemGenericAllocationHandle& out_h, std::string& err) {
+        out_h = 0;
+        if (di >= kv_vmm_devs.size()) return 0;
+        KvVmmDevPool& dp = kv_vmm_devs[di];
+        if (!dp.free_chunks.empty()) {
+            out_h = dp.free_chunks.back();
+            dp.free_chunks.pop_back();
+            return 1;
+        }
+        if (!vmm_elastic_reclaim_on() || dp.released_dev_ids.empty()) return 0;
+        const strata::ds4::vmm::Api& a = strata::ds4::vmm::api();
+        if (!a.ok || dp.gran == 0) return 0;
+        const int loc_id = dp.released_dev_ids.back();
+        dp.released_dev_ids.pop_back();
+        CUmemAllocationProp cprop{};
+        cprop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        cprop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        cprop.location.id = loc_id;
+        CUmemGenericAllocationHandle h = 0;
+        const CUresult r = a.create(&h, dp.gran, &cprop, 0);
+        if (r != CUDA_SUCCESS) {
+            dp.released_dev_ids.push_back(loc_id);
+            if (r == CUDA_ERROR_OUT_OF_MEMORY) {
+                ++dp.elastic_remat_oom;
+                return 0;   // graceful spill-to-RAM fallback under external VRAM pressure
+            }
+            err = "kv_pool: elastic cuMemCreate failed (CUresult " + std::to_string((int) r) + ") on CUDA" + std::to_string(loc_id);
+            return -1;
+        }
+        dp.chunk_loc[h] = loc_id;
+        ++dp.elastic_remat_total;
+        out_h = h;
+        return 1;
+    }
+    // Release already-unmapped (refcount-0) idle physical slabs in dp.free_chunks via cuMemRelease,
+    // keeping all contiguous VA reservations intact (zero VA fragmentation).
+    size_t kv_vmm_release_idle_chunks(size_t di, size_t keep_watermark, int target_dev_id = -1,
+                                      size_t max_release = SIZE_MAX) {
+        if (!vmm_elastic_reclaim_on() || !kv_pool_on || kv_pool_host_mode || di >= kv_vmm_devs.size()) return 0u;
+        const strata::ds4::vmm::Api& a = strata::ds4::vmm::api();
+        if (!a.ok) return 0u;
+        KvVmmDevPool& dp = kv_vmm_devs[di];
+        if (dp.free_chunks.empty()) return 0u;
+        size_t released = 0u;
+        if (target_dev_id < 0) {
+            const size_t want = std::min(max_release,
+                strata::ds4::vram_s19::compute_idle_reclaim_count(
+                    dp.free_chunks.size(), keep_watermark, vmm_elastic_hysteresis()));
+            for (size_t i = 0; i < want && !dp.free_chunks.empty(); ++i) {
+                const CUmemGenericAllocationHandle h = dp.free_chunks.back();
+                dp.free_chunks.pop_back();
+                auto it = dp.chunk_loc.find(h);
+                const int loc_id = (it != dp.chunk_loc.end()) ? it->second : devs[di].id;
+                (void) a.release(h);
+                if (it != dp.chunk_loc.end()) dp.chunk_loc.erase(it);
+                dp.released_dev_ids.push_back(loc_id);
+                ++dp.elastic_reclaimed_total;
+                ++released;
+            }
+            return released;
+        }
+        std::vector<CUmemGenericAllocationHandle> kept;
+        kept.reserve(dp.free_chunks.size());
+        for (size_t i = dp.free_chunks.size(); i > 0; --i) {
+            const CUmemGenericAllocationHandle h = dp.free_chunks[i - 1u];
+            auto it = dp.chunk_loc.find(h);
+            const int loc_id = (it != dp.chunk_loc.end()) ? it->second : devs[di].id;
+            if (released < max_release && loc_id == target_dev_id) {
+                (void) a.release(h);
+                if (it != dp.chunk_loc.end()) dp.chunk_loc.erase(it);
+                dp.released_dev_ids.push_back(loc_id);
+                ++dp.elastic_reclaimed_total;
+                ++released;
+            } else {
+                kept.push_back(h);
+            }
+        }
+        std::reverse(kept.begin(), kept.end());
+        dp.free_chunks.swap(kept);
+        return released;
+    }
+    size_t kv_vmm_reclaim_for_device(int cuda_dev_id, size_t want_bytes = 0u) {
+        if (!vmm_elastic_reclaim_on() || !kv_pool_on || kv_pool_host_mode) return 0u;
+        size_t total_rel = 0u;
+        size_t gran_b = 0u;
+        for (size_t di = 0; di < kv_vmm_devs.size(); ++di) {
+            if (kv_vmm_slave(di) || kv_vmm_devs[di].free_chunks.empty()) continue;
+            const size_t gran = kv_vmm_devs[di].gran;
+            if (gran_b == 0u) gran_b = gran;
+            const size_t need = want_bytes > 0u
+                ? strata::ds4::vram_s19::compute_urgent_reclaim_count(kv_vmm_devs[di].free_chunks.size(), want_bytes, gran)
+                : SIZE_MAX;
+            const size_t got = kv_vmm_release_idle_chunks(di, 0u, cuda_dev_id, need);
+            total_rel += got;
+            if (want_bytes > 0u && got * gran >= want_bytes) break;
+            if (want_bytes > 0u && got * gran < want_bytes) want_bytes -= got * gran;
+        }
+        if (total_rel > 0u && o.verbose) {
+            std::fprintf(stderr, "ds4: DS4_VMM_ELASTIC_RECLAIM: released %zu idle VMM slabs (%.1f MiB) on CUDA%d\n",
+                         total_rel, (double) (total_rel * gran_b) / 1048576.0, cuda_dev_id);
+        }
+        return total_rel;
+    }
     bool kv_vmm_ckv_allowed(size_t di, bool is_ik) const {
         if (is_ik || kv_hisparse_toks <= 0 || di >= kv_vmm_devs.size()) return true;
         const KvVmmDevPool& dp = kv_vmm_devs[di];
         return strata::ds4::vram_s16::hisparse_ckv_can_take_chunk(
-            dp.free_chunks.size(), dp.ik_reserved_chunks, dp.ik_ref.size());
+            kv_vmm_avail_chunks(di), dp.ik_reserved_chunks, dp.ik_ref.size());
     }
     bool kv_buf_spilled(int s, size_t j, size_t di, bool is_ik) const {
         if (!kv_pool_on || s < 0 || (size_t) s >= kv_slot_spilled.size()) return false;
@@ -12375,18 +12515,20 @@ struct Model::Impl {
             out_ptr = (uint8_t*) (uintptr_t) va_u64;
             return 1;
         }
-        if (!allow_new_chunk || dp.free_chunks.empty()) return 0;
+        if (!allow_new_chunk || kv_vmm_avail_chunks(di) == 0u) return 0;
         const strata::ds4::vmm::Api& a = strata::ds4::vmm::api();
         const size_t gran = dp.gran;
         cudaSetDevice(devs[di].id);
+        CUmemGenericAllocationHandle h = 0;
+        const int acq = kv_vmm_acquire_chunk(di, h, err);
+        if (acq <= 0) return acq;
         CUdeviceptr page_va = 0;
         CUresult r = a.reserve(&page_va, gran, gran, 0, 0);
         if (r != CUDA_SUCCESS) {
+            dp.free_chunks.push_back(h);
             err = "kv_pool: sub-arena cuMemAddressReserve failed (CUresult " + std::to_string((int) r) + ") on CUDA" + std::to_string(devs[di].id);
             return -1;
         }
-        CUmemGenericAllocationHandle h = dp.free_chunks.back();
-        dp.free_chunks.pop_back();
         if (!kv_vmm_map_at(di, page_va, h, err)) {
             (void) a.addr_free(page_va, gran);
             dp.free_chunks.push_back(h);
@@ -12723,11 +12865,12 @@ struct Model::Impl {
             qptr = (uint8_t*) b.va;
             if (s == sq_bound) sptr = (uint8_t*) b.va;
             if ((!kv_pool_lazy || (s == 0 && !allow_zero_s0)) && b.chunks.empty() &&
-                !kv_vmm_devs[di].free_chunks.empty() && kv_vmm_ckv_allowed(di, b.is_ik)) {
-                CUmemGenericAllocationHandle h = kv_vmm_devs[di].free_chunks.back();
-                kv_vmm_devs[di].free_chunks.pop_back();
+                kv_vmm_avail_chunks(di) > 0u && kv_vmm_ckv_allowed(di, b.is_ik)) {
+                CUmemGenericAllocationHandle h = 0;
                 std::string dummy;
-                if (!kv_vmm_map_chunk(di, b, h, dummy)) kv_vmm_devs[di].free_chunks.push_back(h);
+                if (kv_vmm_acquire_chunk(di, h, dummy) == 1) {
+                    if (!kv_vmm_map_chunk(di, b, h, dummy)) kv_vmm_devs[di].free_chunks.push_back(h);
+                }
             }
         };
         for (size_t j = 0; j < srcs.size(); ++j)
@@ -12940,6 +13083,11 @@ struct Model::Impl {
                 trim_or_demote(di, kv_vmm_ik[(size_t) s][j][di], q.ik[j][di], srcs[j].ik[di]);
             }
         kv_mirror_slot(s);
+        if (new_pos <= 0 && vmm_elastic_reclaim_on()) {
+            const size_t keep = vmm_elastic_keep_chunks();
+            for (size_t di = 0; di < kv_vmm_devs.size(); ++di)
+                if (!kv_vmm_slave(di)) (void) kv_vmm_release_idle_chunks(di, keep);
+        }
 #else
         (void) s; (void) new_pos; (void) allow_zero_s0;
 #endif
@@ -13017,20 +13165,22 @@ struct Model::Impl {
                 const CUmemGenericAllocationHandle h_old = b.chunks[idx];
                 if (kv_vmm_ref_count(di, h_old) <= 1u) continue;
                 const bool hs_ckv = !b.is_ik && kv_hisparse_toks > 0;
-                if (dp.free_chunks.empty() || !kv_vmm_ckv_allowed(di, b.is_ik)) trim_others();
+                if (kv_vmm_avail_chunks(di) == 0u || !kv_vmm_ckv_allowed(di, b.is_ik)) trim_others();
                 strata::ds4::vram_s17::HiSparseEvictGuard evict_g(sqs.size());
-                while (dp.free_chunks.empty() || !kv_vmm_ckv_allowed(di, b.is_ik)) {
+                while (kv_vmm_avail_chunks(di) == 0u || !kv_vmm_ckv_allowed(di, b.is_ik)) {
                     const int vic = kv_pick_spill_victim(di, active_mask, s, -1, hs_ckv);
                     if (!evict_g.allow(vic, hs_ckv)) break;
                     const int64_t vp = parked ? sqs[(size_t) vic].pos : seq_pos(vic);
                     if (!(hs_ckv ? kv_vmm_spill_ckv_only(vic, vp, err) : kv_vmm_spill_slot(vic, vp, err))) return false;
                 }
-                if (dp.free_chunks.empty() || !kv_vmm_ckv_allowed(di, b.is_ik)) {
+                CUmemGenericAllocationHandle h_new = 0;
+                const int acq = (kv_vmm_avail_chunks(di) > 0u && kv_vmm_ckv_allowed(di, b.is_ik))
+                                    ? kv_vmm_acquire_chunk(di, h_new, err) : 0;
+                if (acq < 0) return false;
+                if (acq == 0) {
                     if (!(hs_ckv ? kv_vmm_spill_ckv_only(s, need_pos, err) : kv_vmm_spill_slot(s, need_pos, err))) return false;
                     return true;
                 }
-                const CUmemGenericAllocationHandle h_new = dp.free_chunks.back();
-                dp.free_chunks.pop_back();
                 const size_t chunk_start = idx * gran;
                 const size_t keep_bytes = write_byte > chunk_start ? std::min(gran, write_byte - chunk_start) : 0u;
                 const CUdeviceptr dst_va = b.va + (CUdeviceptr) chunk_start;
@@ -13194,20 +13344,22 @@ struct Model::Impl {
             const size_t want = kv_need_chunks(b, need_pos, gran, pfx_pos);
             const bool hs_ckv = !b.is_ik && kv_hisparse_toks > 0;
             while (b.chunks.size() < want) {
-                if (kv_vmm_devs[di].free_chunks.empty() || !kv_vmm_ckv_allowed(di, b.is_ik)) trim_others();
+                if (kv_vmm_avail_chunks(di) == 0u || !kv_vmm_ckv_allowed(di, b.is_ik)) trim_others();
                 strata::ds4::vram_s17::HiSparseEvictGuard evict_g(sqs.size());
-                while (kv_vmm_devs[di].free_chunks.empty() || !kv_vmm_ckv_allowed(di, b.is_ik)) {
+                while (kv_vmm_avail_chunks(di) == 0u || !kv_vmm_ckv_allowed(di, b.is_ik)) {
                     const int vic = kv_pick_spill_victim(di, active_mask, s, -1, hs_ckv);
                     if (!evict_g.allow(vic, hs_ckv)) break;
                     const int64_t vp = parked ? sqs[(size_t) vic].pos : seq_pos(vic);
                     if (!(hs_ckv ? kv_vmm_spill_ckv_only(vic, vp, err) : kv_vmm_spill_slot(vic, vp, err))) return false;
                 }
-                if (kv_vmm_devs[di].free_chunks.empty() || !kv_vmm_ckv_allowed(di, b.is_ik)) {
+                CUmemGenericAllocationHandle h = 0;
+                const int acq = (kv_vmm_avail_chunks(di) > 0u && kv_vmm_ckv_allowed(di, b.is_ik))
+                                    ? kv_vmm_acquire_chunk(di, h, err) : 0;
+                if (acq < 0) return false;
+                if (acq == 0) {
                     if (!(hs_ckv ? kv_vmm_spill_ckv_only(s, need_pos, err) : kv_vmm_spill_slot(s, need_pos, err))) return false;
                     return true;
                 }
-                CUmemGenericAllocationHandle h = kv_vmm_devs[di].free_chunks.back();
-                kv_vmm_devs[di].free_chunks.pop_back();
                 if (!kv_vmm_map_chunk(di, b, h, err)) {
                     kv_vmm_devs[di].free_chunks.push_back(h);
                     return false;
@@ -13443,6 +13595,7 @@ struct Model::Impl {
                             err = "kv_pool: shared cuMemCreate failed (CUresult " + std::to_string((int) r) + ") on CUDA" + std::to_string(loc_id);
                             return false;
                         }
+                        kv_vmm_devs[di].chunk_loc[h] = loc_id;
                         kv_vmm_devs[di].all_chunks.push_back(h);
                         kv_vmm_devs[di].free_chunks.push_back(h);
                     }
@@ -13465,6 +13618,7 @@ struct Model::Impl {
                             err = "kv_pool: cuMemCreate failed (CUresult " + std::to_string((int) r) + ") on CUDA" + std::to_string(d.id);
                             return false;
                         }
+                        kv_vmm_devs[di].chunk_loc[h] = d.id;
                         kv_vmm_devs[di].all_chunks.push_back(h);
                         kv_vmm_devs[di].free_chunks.push_back(h);
                     }
@@ -13589,10 +13743,11 @@ struct Model::Impl {
                     }
                     out_ptr = (uint8_t*) va;
                     if (!kv_pool_host_mode && (!kv_pool_lazy || s == 0) &&
-                        !kv_vmm_devs[di].free_chunks.empty() && kv_vmm_ckv_allowed(di, b.is_ik)) {
-                        CUmemGenericAllocationHandle h = kv_vmm_devs[di].free_chunks.back();
-                        kv_vmm_devs[di].free_chunks.pop_back();
-                        if (!kv_vmm_map_chunk(di, b, h, err)) {
+                        kv_vmm_avail_chunks(di) > 0u && kv_vmm_ckv_allowed(di, b.is_ik)) {
+                        CUmemGenericAllocationHandle h = 0;
+                        const int acq = kv_vmm_acquire_chunk(di, h, err);
+                        if (acq < 0) return false;
+                        if (acq == 1 && !kv_vmm_map_chunk(di, b, h, err)) {
                             kv_vmm_devs[di].free_chunks.push_back(h);
                             return false;
                         }
@@ -13623,6 +13778,10 @@ struct Model::Impl {
                 }
             }
             kv_pool_on = true;
+            if (vmm_elastic_reclaim_on() && !kv_pool_host_mode) {
+                std::fprintf(stderr, "ds4: DS4_VMM_ELASTIC_RECLAIM=1 enabled (keep_watermark=%zu chunks, hysteresis=%zu chunks, zero VA fragmentation)\n",
+                             vmm_elastic_keep_chunks(), vmm_elastic_hysteresis());
+            }
             for (Dev& d : devs)
                 if (!dalloc(d, d.mstage, (size_t) kWin * (ckv_rb() + ik_rb()), err)) return false;
             if (multi_attn) {
@@ -14096,10 +14255,10 @@ struct Model::Impl {
                         auto can_take_pfx = [&]() -> bool {
                             if (kv_hisparse_toks > 0) {
                                 return strata::ds4::vram_s17::hisparse_can_take_mixed(
-                                    dp.free_chunks.size(), need_chunks, need_ik_chunks,
+                                    kv_vmm_avail_chunks(di), need_chunks, need_ik_chunks,
                                     dp.ik_reserved_chunks, dp.ik_ref.size());
                             }
-                            return dp.free_chunks.size() >= need_chunks;
+                            return kv_vmm_avail_chunks(di) >= need_chunks;
                         };
                         if (!can_take_pfx()) trim_idle_others();
                         strata::ds4::vram_s17::HiSparseEvictGuard evict_g(sqs.size());
@@ -14107,7 +14266,7 @@ struct Model::Impl {
                             const bool try_ckv = (kv_hisparse_toks > 0);
                             int vic = kv_pick_spill_victim(di, amask, sq_bound, -1, try_ckv);
                             bool use_ckv = try_ckv;
-                            if (vic < 0 && try_ckv && need_ik_chunks > 0u && dp.free_chunks.size() < need_chunks) {
+                            if (vic < 0 && try_ckv && need_ik_chunks > 0u && kv_vmm_avail_chunks(di) < need_chunks) {
                                 vic = kv_pick_spill_victim(di, amask, sq_bound, -1, false);
                                 use_ckv = false;
                             }
@@ -14131,8 +14290,11 @@ struct Model::Impl {
                         cand_sp->dev_va[di] = pva;
                         cand_sp->dev_va_bytes[di] = va_b;
                         for (size_t ci = 0; ci < need_chunks; ++ci) {
-                            CUmemGenericAllocationHandle h = dp.free_chunks.back();
-                            dp.free_chunks.pop_back();
+                            CUmemGenericAllocationHandle h = 0;
+                            if (kv_vmm_acquire_chunk(di, h, err) != 1) {
+                                pack_ok = false;
+                                break;
+                            }
                             if (!kv_vmm_map_at(di, pva + (CUdeviceptr) (ci * gran), h, err)) {
                                 dp.free_chunks.push_back(h);
                                 pack_ok = false;
@@ -14380,8 +14542,12 @@ struct Model::Impl {
                     if (tail_bytes > 0) {
                         KvVmmDevPool& dp = kv_vmm_devs[di];
                         const bool hs_ckv = !dst_b.is_ik && kv_hisparse_toks > 0;
-                        if (dp.free_chunks.empty() || !kv_vmm_ckv_allowed(di, dst_b.is_ik)) trim_idle_others();
-                        if (dp.free_chunks.empty() || !kv_vmm_ckv_allowed(di, dst_b.is_ik)) {
+                        if (kv_vmm_avail_chunks(di) == 0u || !kv_vmm_ckv_allowed(di, dst_b.is_ik)) trim_idle_others();
+                        CUmemGenericAllocationHandle h_tail = 0;
+                        const int acq_t = (kv_vmm_avail_chunks(di) > 0u && kv_vmm_ckv_allowed(di, dst_b.is_ik))
+                                              ? kv_vmm_acquire_chunk(di, h_tail, err) : 0;
+                        if (acq_t < 0) return false;
+                        if (acq_t == 0) {
                             if (!(hs_ckv ? kv_vmm_spill_ckv_only(sq_bound, n_pos + kWin, err)
                                          : kv_vmm_spill_slot(sq_bound, n_pos + kWin, err))) return false;
                             cudaSetDevice(devs[di].id);
@@ -14392,8 +14558,6 @@ struct Model::Impl {
                             }
                             return true;
                         }
-                        const CUmemGenericAllocationHandle h_tail = dp.free_chunks.back();
-                        dp.free_chunks.pop_back();
                         if (!kv_vmm_map_chunk(di, dst_b, h_tail, err)) {
                             dp.free_chunks.push_back(h_tail);
                             return false;
@@ -15627,6 +15791,11 @@ struct Model::Impl {
             err = "this model has no vision tower (or it is off)";
             return false;
         }
+        if (vt.lazy() && !devs.empty()) {
+#if STRATA_DS4_HAS_VMM
+            (void) kv_vmm_reclaim_for_device(devs[0].id, vt.device_bytes());
+#endif
+        }
         std::vector<uint16_t> rows;
         int nh = 0, nw = 0;
         if (!vt.encode(rgb, w, h, rows, nh, nw, err)) return false;
@@ -15658,6 +15827,11 @@ struct Model::Impl {
             b_in[i].rgb = imgs_in[i].rgb;
             b_in[i].width = imgs_in[i].width;
             b_in[i].height = imgs_in[i].height;
+        }
+        if (vt.lazy() && !devs.empty()) {
+#if STRATA_DS4_HAS_VMM
+            (void) kv_vmm_reclaim_for_device(devs[0].id, vt.device_bytes());
+#endif
         }
         std::vector<VisionTower::BatchOut> b_out;
         if (!vt.encode_batch(b_in, b_out, err)) return false;
@@ -22483,7 +22657,7 @@ struct Model::Impl {
                         if (wp.k >= Src::kSrChunkSlots) {
                             const unsigned prev_win = wp.win - (unsigned) Src::kSrChunkSlots;
                             for (int r : sr.readers) {
-                                host_wait_at_least(sr.x_ack + ((size_t) slot * devs.size() + r) * 32, prev_win);
+                                if (!s17_host_wait(sr.x_ack + ((size_t) slot * devs.size() + r) * 32, prev_win, err)) return false;
                                 wait_flags(sr.x_ack + ((size_t) slot * devs.size() + r) * 32, 1, 32, prev_win, s);
                             }
                         }
@@ -23743,7 +23917,7 @@ struct Model::Impl {
                 }
                 if (x.n > 0) {
                     if (!blocking && *(const volatile unsigned*) sr.flag(dslot) < dwin) break;
-                    if (blocking) host_wait_at_least(sr.flag(dslot), dwin);
+                    if (blocking && !s17_host_wait(sr.flag(dslot), dwin, err)) return false;
                     xfer_get(x, sr.flag(dslot), dwin, s);
                 }
                 set_flag(sr.x_ack + ((size_t) dslot * devs.size() + di) * 32, dwin, s);
@@ -24062,7 +24236,7 @@ struct Model::Impl {
                         } else
 #endif
                         {
-                            host_wait_at_least(a.hand_flag[(size_t) hidx], wp.win);
+                            if (!s17_host_wait(a.hand_flag[(size_t) hidx], wp.win, err)) return false;
                             xfer_get(chunk_xfer(a.hand[(size_t) hidx], c, T, false, il), a.hand_flag[(size_t) hidx], wp.win, s);
                             set_flag(a.hand_ack + ((size_t) hidx * 8 + mi) * 32, wp.win, s);
                         }
@@ -24141,7 +24315,7 @@ struct Model::Impl {
                                 x.bytes[x.n++] = (size_t) ng * ik_rb();
                             }
                             if (x.n > 0) {
-                                host_wait_at_least(sr.flag(sr_slot), wp.win);
+                                if (!s17_host_wait(sr.flag(sr_slot), wp.win, err)) return false;
                                 xfer_get(x, sr.flag(sr_slot), wp.win, s);
                             }
                             set_flag(sr.x_ack + ((size_t) sr_slot * devs.size() + di) * 32, wp.win, s);   // (taken, or none)
@@ -24252,7 +24426,7 @@ struct Model::Impl {
                         if (k >= 2 && run.runs(k - 2, il + 1)) {
                             const unsigned prev_win = run.seq[(size_t) (k - 2)];
                             for (int m = 0; m < nnext; ++m)
-                                host_wait_at_least(c.hand_ack + ((size_t) hidx * 8 + m) * 32, prev_win);
+                                if (!s17_host_wait(c.hand_ack + ((size_t) hidx * 8 + m) * 32, prev_win, err)) return false;
                             wait_flags(c.hand_ack + (size_t) hidx * 8 * 32, nnext, 32, prev_win, s);
                         }
                         if (!xfer_put_dma(chunk_xfer(c.hand[(size_t) hidx], c, T, true, il + 1), c.hand_flag[(size_t) hidx], wp.win, d.xcnt, s, err)) return false;
@@ -24784,6 +24958,9 @@ struct Model::Impl {
                   std::to_string(d.tail_bytes >> 20) + " MiB set aside)";
             return false;
         }
+#if STRATA_DS4_HAS_VMM
+        (void) kv_vmm_reclaim_for_device(d.id, bytes);
+#endif
         cache_drain();
         if (ln_one || ln_land || rc_in_tail()) rc_drain();
         cudaSetDevice(d.id);
@@ -25233,11 +25410,14 @@ struct Model::Impl {
             std::this_thread::sleep_for(std::chrono::milliseconds(progress ? 10 : 1));
         }
         if (s17_aborted.exchange(false, std::memory_order_acq_rel)) s17_reset_poisoned_flags();
-        for (const std::string& e : errs)   // (a device's failure first: a Stop's early end is not one)
-            if (!e.empty() && e != kHalted) {
-                err = e;
+        {
+            const std::string primary_err = strata::ds4::vram_s19::pick_primary_chunk_error(
+                errs, kHalted, strata::ds4::vram_s19::kPeerAbortErr);
+            if (!primary_err.empty()) {
+                err = primary_err;
                 return false;
             }
+        }
         const bool yielded = yielding.load(std::memory_order_acquire);
         for (const std::string& e : errs)
             if (e == kHalted && !yielded) {
