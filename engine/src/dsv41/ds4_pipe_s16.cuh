@@ -314,4 +314,3 @@ inline bool prefill_tbo_setting() {
 }
 
 }  // namespace strata::ds4::s16
-

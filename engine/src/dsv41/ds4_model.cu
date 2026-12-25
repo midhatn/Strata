@@ -24,6 +24,10 @@
 #include "ds4_lane_wave.hpp"
 #include "ds4_pctree.hpp"
 #include "ds4_pipe_s16.cuh"
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+#include "ds4_cpu_s16.cuh"
+#include "ds4_ar_s16.cuh"
+#endif
 #include "ds4_lane_quant.hpp"
 #include "ds4_table_input.hpp"
 #include "ds4_pick_rule.hpp"
@@ -1364,6 +1368,19 @@ struct Group {
     // lead's acknowledgements (host-mapped)
     float* lg_stage = nullptr;
     unsigned *lg_flag = nullptr, *lg_ack = nullptr;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    struct ShmArSlot {
+        float* src[8] = {};
+        cudaStream_t st[8] = {};
+        HcPost hp[8] = {};
+        bool has_hp[8] = {};
+        std::atomic<int> arrived{0};
+        std::atomic<unsigned> done_word{0u};
+    };
+    std::shared_ptr<strata::ds4::ar16::HostShmAllReduceGroup> ar_shm;
+    std::shared_ptr<ShmArSlot[]> ar_shm_slots;
+    size_t ar_shm_max_elems = 0;
+#endif
 };
 
 constexpr int kMaxL = 64;   // layers (the trunk's and the drafter's) a window plan covers
@@ -2394,6 +2411,11 @@ struct Model::Impl {
         int* h_ridx = nullptr;
         float* h_rw = nullptr;
         int* h_idx = nullptr;
+        float* d_h_x = nullptr;
+        int* d_h_idx = nullptr;
+        bool h_x_mapped = false;
+        bool h_x_packed = false;
+        int numa_node = 0;
         int cap = 0;
         int dev_id = -1;
         cudaStream_t d2h_st = nullptr;
@@ -2421,6 +2443,9 @@ struct Model::Impl {
     std::vector<std::unique_ptr<CpuPrefillStage>> cp_by_dev;
     std::mutex cp_by_dev_mu;
     PrefillPrioMutex prefill_cpu_mu;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    strata::ds4::PrefillNumaScheduler prefill_numa_sched;
+#endif
     bool cp_ensure(CpuPrefillStage& cp, Dev& d, int T, std::string& err) {
 #if defined(STRATA_METAL)
         (void) cp; (void) d; (void) T;
@@ -2448,19 +2473,29 @@ struct Model::Impl {
             }
             free_thp(cp.h_x, cp.h_x_thp); free_thp(cp.h_out, cp.h_out_thp);
             free_p(cp.h_ridx); free_p(cp.h_rw); free_p(cp.h_idx);
+            cp.d_h_x = nullptr; cp.d_h_idx = nullptr; cp.h_x_mapped = false; cp.h_x_packed = false;
             const size_t D = (size_t) g.dim;
-            auto alloc_p = [&](auto*& p, size_t count) -> bool {
+            auto alloc_p = [&](auto*& p, size_t count, bool mapped = false) -> bool {
                 void* v = nullptr;
-                if (cudaHostAlloc(&v, count * sizeof(*p) + 64, cudaHostAllocPortable) != cudaSuccess) return false;
+                const unsigned flags = mapped ? (cudaHostAllocPortable | cudaHostAllocMapped) : cudaHostAllocPortable;
+                if (cudaHostAlloc(&v, count * sizeof(*p) + 64, flags) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    if (!mapped || cudaHostAlloc(&v, count * sizeof(*p) + 64, cudaHostAllocPortable) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        return false;
+                    }
+                }
                 p = (std::remove_reference_t<decltype(p)>) v;
                 return true;
             };
-            auto alloc_thp = [&](float*& p, os::ThpBuf& tb, size_t count) -> bool {
+            auto alloc_thp = [&](float*& p, os::ThpBuf& tb, size_t count, bool mapped = false) -> bool {
                 const size_t bytes = count * sizeof(float) + 64;
                 if (bytes >= ((size_t) 2 << 20)) {
                     os::ThpBuf cand = os::thp_alloc(bytes);
                     if (cand.ptr != nullptr) {
-                        if (cudaHostRegister(cand.ptr, cand.pin_bytes, cudaHostRegisterPortable) == cudaSuccess) {
+                        const unsigned rflags = mapped ? (cudaHostRegisterPortable | cudaHostRegisterMapped) : cudaHostRegisterPortable;
+                        if (cudaHostRegister(cand.ptr, cand.pin_bytes, rflags) == cudaSuccess ||
+                            (mapped && ((void) cudaGetLastError(), cudaHostRegister(cand.ptr, cand.pin_bytes, cudaHostRegisterPortable) == cudaSuccess))) {
                             tb = cand;
                             p = (float*) tb.ptr;
                             return true;
@@ -2469,19 +2504,37 @@ struct Model::Impl {
                         os::thp_free(cand);
                     }
                 }
-                return alloc_p(p, count);
+                return alloc_p(p, count, mapped);
             };
-            if (!alloc_thp(cp.h_x, cp.h_x_thp, (size_t) want * D) ||
-                !alloc_thp(cp.h_out, cp.h_out_thp, (size_t) want * D) ||
-                !alloc_p(cp.h_ridx, (size_t) want * kPicks) ||
-                !alloc_p(cp.h_rw, (size_t) want * kPicks) ||
-                !alloc_p(cp.h_idx, (size_t) want)) {
+            if (!alloc_thp(cp.h_x, cp.h_x_thp, (size_t) want * D, true) ||
+                !alloc_thp(cp.h_out, cp.h_out_thp, (size_t) want * D, false) ||
+                !alloc_p(cp.h_ridx, (size_t) want * kPicks, false) ||
+                !alloc_p(cp.h_rw, (size_t) want * kPicks, false) ||
+                !alloc_p(cp.h_idx, (size_t) want, true)) {
                 free_thp(cp.h_x, cp.h_x_thp); free_thp(cp.h_out, cp.h_out_thp);
                 free_p(cp.h_ridx); free_p(cp.h_rw); free_p(cp.h_idx);
                 cp.cap = 0;
                 err = "DS4_PREFILL_CPU_MAX: pinned host allocation failed";
                 return false;
             }
+#if !defined(STRATA_USE_HIP)
+            cudaSetDevice(d.id);
+            char bus_id[32] = {};
+            if (cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), d.id) == cudaSuccess) {
+                const int nn_pci = os::pci_numa_node(bus_id);
+                cp.numa_node = (nn_pci >= 0) ? nn_pci : 0;
+            } else {
+                (void) cudaGetLastError();
+            }
+            if (cudaHostGetDevicePointer(&cp.d_h_x, cp.h_x, 0) == cudaSuccess &&
+                cudaHostGetDevicePointer(&cp.d_h_idx, cp.h_idx, 0) == cudaSuccess &&
+                cp.d_h_x != nullptr && cp.d_h_idx != nullptr) {
+                cp.h_x_mapped = true;
+            } else {
+                (void) cudaGetLastError();
+                cp.d_h_x = nullptr; cp.d_h_idx = nullptr; cp.h_x_mapped = false;
+            }
+#endif
             cp.cap = want;
         }
         static std::atomic<bool> cp_said{false};
@@ -2703,8 +2756,14 @@ struct Model::Impl {
         }();
         const int enc_end = g.nl / 2;
         const int cpu_prio = prio_on ? ((L0.il >= 8 && L0.il < enc_end) ? 0 : (L0.il < 8 ? 1 : 2)) : 0;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        auto numa_lease = prefill_numa_sched.acquire(
+            NH, cp.numa_node, cpu_prio, cp.job_n_cold,
+            strata::ds4::prefill_cpu_sock_thresh(), strata::ds4::prefill_cpu_socket_split_on());
+#else
         prefill_cpu_mu.lock(cpu_prio);
         struct PrioUnlock { PrefillPrioMutex& m; ~PrioUnlock() { m.unlock(); } } prefill_cpu_lk_{prefill_cpu_mu};
+#endif
         const double t_cpu0 = now_ms();
 
         const bool mx_all = gg::mx_experts(L0.lay);
@@ -2740,15 +2799,20 @@ struct Model::Impl {
         if (cp.yd_buf.size() < (size_t) tot_picks * (size_t) E) cp.yd_buf.resize((size_t) tot_picks * (size_t) E);
 
         // 1. Parallel activation quantization over touched tokens
-        run_all_pools(pools, n_touched, [&](int r) {
-            const float* xr = cp.h_x + (size_t) cp.h_idx[r] * (size_t) E;
+        auto quant_x_fn = [&](int r) {
+            const float* xr = cp.h_x + (size_t) (cp.h_x_packed ? r : cp.h_idx[r]) * (size_t) E;
             uint8_t* dst = cp.xq_buf.data() + (size_t) r * x_stride;
             if (mx_all) gg::mx_quant(xr, E, dst);
             else {
                 gg::iq_cpu_quant(fm.gu_act, xr, E, dst);
                 if (gu_q10) gg::q10_prepare_act_lut(dst, E, lut_base + (size_t) r * lut_stride);
             }
-        });
+        };
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        strata::ds4::run_prefill_lease_flat(numa_lease, pools, n_touched, quant_x_fn);
+#else
+        run_all_pools(pools, n_touched, quant_x_fn);
+#endif
 
         // 2. Parallel gate+up+SwiGLU over (expert, row-band) across NUMA pools
         constexpr int RB_G = 64, RB_D = 64;
@@ -2808,10 +2872,14 @@ struct Model::Impl {
                     }
                 }
             };
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        strata::ds4::run_prefill_lease_nodes(numa_lease, pools, NH, ne * GB, f);
+#else
         run_nodes(ne * GB, f);
+#endif
 
         // 3. Parallel SwiGLU hidden quantization over all picks
-        run_all_pools(pools, tot_picks, [&](int sl) {
+        auto quant_h_fn = [&](int sl) {
             const float* hr = cp.h_buf.data() + (size_t) sl * (size_t) FF;
             uint8_t* dst = cp.hq_buf.data() + (size_t) sl * h_stride;
             if (mx_all) gg::mx_quant(hr, FF, dst);
@@ -2819,7 +2887,12 @@ struct Model::Impl {
                 gg::iq_cpu_quant(fm.d_act, hr, FF, dst);
                 if (dn_q10) gg::q10_prepare_act_lut(dst, FF, lut_base + (size_t) (n_touched + sl) * lut_stride);
             }
-        });
+        };
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        strata::ds4::run_prefill_lease_flat(numa_lease, pools, tot_picks, quant_h_fn);
+#else
+        run_all_pools(pools, tot_picks, quant_h_fn);
+#endif
 
         // 4. Parallel down projection over (expert, row-band) across NUMA pools
         for (int X = 0; X < NH; ++X)
@@ -2857,15 +2930,24 @@ struct Model::Impl {
                     }
                 }
             };
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        strata::ds4::run_prefill_lease_nodes(numa_lease, pools, NH, ne * DB, f);
+#else
         run_nodes(ne * DB, f);
+#endif
 
         // 5. Parallel weighted reduction into packed touched output rows cp.h_out[0..n_touched)
-        run_all_pools(pools, n_touched, [&](int r) {
+        auto reduce_fn = [&](int r) {
             float* dst = cp.h_out + (size_t) r * (size_t) E;
             const int a = row_off[(size_t) r], b = row_off[(size_t) r + 1];
             prefill_cpu_reduce_row(dst, cp.yd_buf.data(), E, row_slot.data(), row_wt.data(), a, b,
                                    gg::iq_cpu_reduce_weighted);
-        });
+        };
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        strata::ds4::run_prefill_lease_flat(numa_lease, pools, n_touched, reduce_fn);
+#else
+        run_all_pools(pools, n_touched, reduce_fn);
+#endif
 
         cp.cpu_ms += now_ms() - t_cpu0;
         cp.n_exps += ne;
@@ -3987,6 +4069,43 @@ struct Model::Impl {
         if (l.gate_w_bf16 != nullptr) gemv_bf16_f32(l.gate_w_bf16, x, l.n_exp, D, T, out, 1024, s);
         else gemv_f32(l.gate_w, x, l.n_exp, D, T, out, 1024, s);
     }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    static bool try_ar_shm(Group& G, int mi, int dev_id, float* x, size_t n_elems, unsigned sq, cudaStream_t s,
+                           const HcPost* hp, bool graph_capturing, bool* out_post_done) {
+        if (out_post_done != nullptr) *out_post_done = false;
+        if (!G.ar_shm || !G.ar_shm_slots || graph_capturing ||
+            n_elems == 0 || (n_elems & 3u) != 0u || n_elems > G.ar_shm_max_elems ||
+            mi < 0 || mi >= G.ar.nm || G.ar.nm > 8)
+            return false;
+        Group::ShmArSlot& sl = G.ar_shm_slots[sq & 3u];
+        sl.src[mi] = x;
+        sl.st[mi] = s;
+        sl.has_hp[mi] = (hp != nullptr);
+        if (hp != nullptr) sl.hp[mi] = *hp;
+        const int arr = sl.arrived.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (arr == G.ar.nm) {
+            bool all_hp = true;
+            for (int m = 0; m < G.ar.nm; ++m) all_hp = all_hp && sl.has_hp[m];
+            bool ok = false;
+            if (all_hp) ok = G.ar_shm->allreduce_post<true>(sl.src, sl.hp, sl.st, n_elems, false);
+            else ok = G.ar_shm->allreduce<true>(sl.src, sl.src, sl.st, n_elems, false);
+            (void) cudaSetDevice(dev_id);
+            sl.arrived.store(0, std::memory_order_relaxed);
+            const unsigned word = (sq << 2) | (ok ? 1u : 0u) | ((ok && all_hp) ? 2u : 0u);
+            sl.done_word.store(word, std::memory_order_release);
+            if (out_post_done != nullptr) *out_post_done = (ok && all_hp);
+            return ok;
+        }
+        for (;;) {
+            const unsigned w = sl.done_word.load(std::memory_order_acquire);
+            if ((w >> 2) == sq) {
+                if (out_post_done != nullptr) *out_post_done = ((w & 2u) != 0u);
+                return (w & 1u) != 0u;
+            }
+            strata::ds4::s16::cpu_pause_hint();
+        }
+    }
+#endif
     static void allreduce_chunks(float* x, size_t n, const ArGroup& a, int mi, unsigned& seq, unsigned* cnt, cudaStream_t s,
                                  const unsigned* seq_ptr = nullptr, unsigned* seq_off = nullptr) {
         const size_t step = std::max<size_t>(4, a.stride & ~(size_t) 3);
@@ -5622,6 +5741,23 @@ struct Model::Impl {
                                               !hmap(G.arb.flags, (size_t) G.arb.nm * G.arb.slots * 32, err)))
                 return false;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            if ((G.ar.nm == 4 || G.ar.nm == 8) &&
+                std::getenv("DS4_AR_SHM") != nullptr && std::atoi(std::getenv("DS4_AR_SHM")) != 0) {
+                int dids[8] = {};
+                for (int m = 0; m < G.ar.nm; ++m) dids[m] = devs[(size_t) G.mem[(size_t) m]].id;
+                const size_t max_el = (size_t) kWin * (size_t) g.dim;
+                auto ag_shm = std::make_shared<strata::ds4::ar16::HostShmAllReduceGroup>();
+                if (ag_shm->init(G.ar.nm / 2, dids, max_el, strata::ds4::ar16::shm_default_mode())) {
+                    G.ar_shm = std::move(ag_shm);
+                    G.ar_shm_slots = std::shared_ptr<Group::ShmArSlot[]>(new Group::ShmArSlot[4]);
+                    G.ar_shm_max_elems = max_el;
+                    std::fprintf(stderr, "ds4: DS4_AR_SHM=1 active on %d-GPU group (n_pairs=%d, max_elems=%zu, 0-VRAM Host-SHM AR)\n",
+                                 G.ar.nm, G.ar.nm / 2, max_el);
+                } else {
+                    (void) cudaGetLastError();
+                    std::fprintf(stderr, "ds4: DS4_AR_SHM=1 init failed on %d-GPU group; falling back to legacy allreduce\n", G.ar.nm);
+                }
+            }
             if (G.ar.nm == 2 && G.p2p_ok) {
                 const char* pe = std::getenv("DS4_AR_P2P");
                 const int p2p_req = pe != nullptr ? std::atoi(pe) : 1;
@@ -19656,7 +19792,14 @@ struct Model::Impl {
             if (!cp_ensure(*cp_st, d, T, err)) return false;
             CK(cudaEventRecord(cp_st->ev_ready, s));
             CK(cudaStreamWaitEvent(cp_st->d2h_st, cp_st->ev_ready, 0));
-            CK(cudaMemcpyAsync(cp_st->h_x, c.x, (size_t) T * (size_t) D * sizeof(float), cudaMemcpyDeviceToHost, cp_st->d2h_st));
+#if !defined(STRATA_USE_HIP)
+            const bool sparse_d2h = strata::ds4::prefill_cpu_sparse_d2h_on() && cp_st->h_x_mapped;
+#else
+            const bool sparse_d2h = false;
+#endif
+            cp_st->h_x_packed = sparse_d2h;
+            if (!sparse_d2h)
+                CK(cudaMemcpyAsync(cp_st->h_x, c.x, (size_t) T * (size_t) D * sizeof(float), cudaMemcpyDeviceToHost, cp_st->d2h_st));
             CK(cudaMemcpyAsync(cp_st->h_ridx, c.ridx, (size_t) T * (size_t) kPicks * sizeof(int), cudaMemcpyDeviceToHost, cp_st->d2h_st));
             CK(cudaMemcpyAsync(cp_st->h_rw, c.rw, (size_t) T * (size_t) kPicks * sizeof(float), cudaMemcpyDeviceToHost, cp_st->d2h_st));
             CK(cudaEventRecord(cp_st->ev_d2h, cp_st->d2h_st));
@@ -19791,8 +19934,25 @@ struct Model::Impl {
                     }
                 }
                 if (n_cold > 0) {
-                    cp_launch(*cp_st, L0, T, n_cold);
-                    cp_launched = true;
+#if !defined(STRATA_USE_HIP)
+                    if (cp_st->h_x_packed) {
+                        CK(cudaEventSynchronize(cp_st->ev_d2h));
+                        const int nt_s = strata::ds4::prefill_cpu_collect_touched(
+                            cp_st->h_ridx, T, L0.k_exp, kPicks, cp_st->job_is_cold.data(), L0.n_exp, cp_st->h_idx);
+                        if (nt_s > 0) {
+                            strata::ds4::launch_pack_touched_x(c.x, cp_st->d_h_idx, cp_st->d_h_x, nt_s, T, (int) D, cp_st->d2h_st);
+                            CK(cudaEventRecord(cp_st->ev_d2h, cp_st->d2h_st));
+                            cp_launch(*cp_st, L0, T, n_cold);
+                            cp_launched = true;
+                        } else {
+                            cp_d2h_guard.active = false;
+                        }
+                    } else
+#endif
+                    {
+                        cp_launch(*cp_st, L0, T, n_cold);
+                        cp_launched = true;
+                    }
                 }
             }
 #endif
@@ -23463,7 +23623,16 @@ struct Model::Impl {
         if (nm > 1) {
             const unsigned sq_ar = ++d.ar_seq;
             const unsigned off_ar = d.mtp_ar_ptr != nullptr ? ++d.mtp_ar_off : 0u;
-            if (ar_post_on && dump_s == nullptr) {
+            bool attn_ar_done = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            if (nm >= 4 && groups[(size_t) L0.grp].ar_shm) {
+                const HcPost ahp{d.h, d.a_post, d.a_comb, D, H, d.h2};
+                attn_ar_done = try_ar_shm(groups[(size_t) L0.grp], mi, d.id, d.ao, (size_t) T * (size_t) D, sq_ar, s,
+                                          (ar_post_on && dump_s == nullptr) ? &ahp : nullptr, d.mtp_graph_capturing,
+                                          &attn_post_done);
+            }
+#endif
+            if (!attn_ar_done && ar_post_on && dump_s == nullptr) {
                 const HcPost ahp{d.h, d.a_post, d.a_comb, D, H, d.h2};
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
                 if (ar_pull_setting() && nm == 2) {
@@ -23475,7 +23644,7 @@ struct Model::Impl {
                 if (!attn_post_done && !ar_pull_setting())
                     attn_post_done = allreduce_post(d.ao, T * D, ag, mi, sq_ar, d.xcnt, s, ahp, d.mtp_ar_ptr, off_ar);
             }
-            if (!attn_post_done)
+            if (!attn_ar_done && !attn_post_done)
                 allreduce(d.ao, T * D, ag, mi, sq_ar, d.xcnt, s, d.mtp_ar_ptr, off_ar);
         }
         if (!attn_post_done) hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
@@ -23947,7 +24116,15 @@ struct Model::Impl {
             if (nm > 1) {
                 const unsigned sq_ar = ++d.ar_seq;
                 const unsigned off_ar = d.mtp_ar_ptr != nullptr ? ++d.mtp_ar_off : 0u;
-                if (ar_post_on && !late && dump_s == nullptr) {
+                bool moe_ar_done = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                if (nm >= 4 && groups[(size_t) L0.grp].ar_shm) {
+                    moe_ar_done = try_ar_shm(groups[(size_t) L0.grp], mi, d.id, d.moe_out, (size_t) T * (size_t) D, sq_ar, s,
+                                             (ar_post_on && !late && dump_s == nullptr) ? &fhp : nullptr, d.mtp_graph_capturing,
+                                             &moe_post_done);
+                }
+#endif
+                if (!moe_ar_done && ar_post_on && !late && dump_s == nullptr) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
                     if (ar_pull_setting() && nm == 2) {
                         const float* peer_mo = devs[(size_t) member(L0, 1 - mi).dev].moe_out;
@@ -23958,7 +24135,7 @@ struct Model::Impl {
                     if (!moe_post_done && !ar_pull_setting())
                         moe_post_done = allreduce_post(d.moe_out, T * D, ag, mi, sq_ar, d.xcnt, s, fhp, d.mtp_ar_ptr, off_ar);
                 }
-                if (!moe_post_done)
+                if (!moe_ar_done && !moe_post_done)
                     allreduce(d.moe_out, T * D, ag, mi, sq_ar, d.xcnt, s, d.mtp_ar_ptr, off_ar);
             }
             if (late) {
