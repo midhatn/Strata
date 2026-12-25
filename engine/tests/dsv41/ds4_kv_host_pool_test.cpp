@@ -293,12 +293,144 @@ void test_swa_boundaries() {
     CHECK(swa_live_prefix_align(60, {1, 1}) == 60);
 }
 
+void test_weighted_numa_slabs() {
+    constexpr uint64_t kGiB = 1ULL << 30;
+    constexpr size_t kMiB = 1ULL << 20;
+    constexpr size_t k2M = 2ULL << 20;
+
+    // 1. parse_numa_weights edge cases
+    {
+        auto w1 = kv_host_detail::parse_numa_weights("2,3");
+        CHECK(w1.size() == 2 && w1[0] == 2 && w1[1] == 3);
+        auto w2 = kv_host_detail::parse_numa_weights(" 40 : 60 ");
+        CHECK(w2.size() == 2 && w2[0] == 40 && w2[1] == 60);
+        auto w3 = kv_host_detail::parse_numa_weights("1,2,3");
+        CHECK(w3.size() == 3 && w3[0] == 1 && w3[1] == 2 && w3[2] == 3);
+        CHECK(kv_host_detail::parse_numa_weights("").empty());
+        CHECK(kv_host_detail::parse_numa_weights("0,3").empty());
+        CHECK(kv_host_detail::parse_numa_weights("abc").empty());
+    }
+
+    // 2. Explicit 2:3 (40:60) weights with uniform sysfs (1:1) -> unprivileged 2-slice mbind (20% N1 + 80% 1:1 = 40:60!)
+    {
+        std::vector<kv_host_detail::NodeAvail> nodes = {
+            {0, 54 * kGiB, 157 * kGiB, 1},
+            {1, 55 * kGiB, 189 * kGiB, 1},
+        };
+        auto sl = kv_host_detail::plan_slab_numa_slices(nodes, 500 * kMiB, -2, 16 * kGiB, k2M, true, {2, 3});
+        CHECK(sl.size() == 2);
+        CHECK(sl[0].off == 0 && sl[0].len == 100 * kMiB && sl[0].mode == 2 && sl[0].mask[0] == (1ul << 1));
+        CHECK(sl[1].off == 100 * kMiB && sl[1].len == 400 * kMiB && sl[1].mode == 3 &&
+              sl[1].mask[0] == ((1ul << 0) | (1ul << 1)));
+    }
+
+    // 3. Explicit 2:3 when kernel sysfs already matches 2:3 -> single 1-VMA MPOL_WEIGHTED_INTERLEAVE (mode=6)
+    {
+        std::vector<kv_host_detail::NodeAvail> nodes = {
+            {0, 54 * kGiB, 157 * kGiB, 2},
+            {1, 55 * kGiB, 189 * kGiB, 3},
+        };
+        auto sl = kv_host_detail::plan_slab_numa_slices(nodes, 500 * kMiB, -2, 16 * kGiB, k2M, true, {2, 3});
+        CHECK(sl.size() == 1 && sl[0].mode == 6 && sl[0].len == 500 * kMiB &&
+              sl[0].mask[0] == ((1ul << 0) | (1ul << 1)));
+    }
+
+    // 4. Auto-weighted from asymmetric total_bytes (157 GiB vs 189 GiB) -> proportional excess on N1 + interleave rest
+    {
+        std::vector<kv_host_detail::NodeAvail> nodes = {
+            {0, 54 * kGiB, 157 * kGiB, 1},
+            {1, 55 * kGiB, 189 * kGiB, 1},
+        };
+        auto sl = kv_host_detail::plan_slab_numa_slices(nodes, 220 * kMiB, -2, 16 * kGiB, k2M, true, {});
+        CHECK(sl.size() == 2);
+        CHECK(sl[0].mode == 2 && sl[0].mask[0] == (1ul << 1) && sl[0].len >= 18 * kMiB && sl[0].len <= 22 * kMiB);
+        CHECK(sl[1].mode == 3 && sl[0].len + sl[1].len == 220 * kMiB);
+    }
+
+    // 5. 3-node 1:2:3 weighted decomposition on 600 MiB -> 100 MiB N2 + 200 MiB {N2,N1} + 300 MiB {N2,N1,N0}
+    {
+        std::vector<kv_host_detail::NodeAvail> nodes = {
+            {0, 60 * kGiB, 120 * kGiB, 0},
+            {1, 60 * kGiB, 120 * kGiB, 0},
+            {2, 60 * kGiB, 120 * kGiB, 0},
+        };
+        auto sl = kv_host_detail::plan_slab_numa_slices(nodes, 600 * kMiB, -2, 16 * kGiB, k2M, true, {1, 2, 3});
+        CHECK(sl.size() == 3);
+        CHECK(sl[0].off == 0 && sl[0].len == 100 * kMiB && sl[0].mode == 2 && sl[0].mask[0] == (1ul << 2));
+        CHECK(sl[1].off == 100 * kMiB && sl[1].len == 200 * kMiB && sl[1].mode == 3 &&
+              sl[1].mask[0] == ((1ul << 1) | (1ul << 2)));
+        CHECK(sl[2].off == 300 * kMiB && sl[2].len == 300 * kMiB && sl[2].mode == 3 &&
+              sl[2].mask[0] == ((1ul << 0) | (1ul << 1) | (1ul << 2)));
+    }
+
+    // 6. Safety floor overrides explicit weights when Node 0 < 16 GiB; rollback when weighted_enabled=false
+    {
+        std::vector<kv_host_detail::NodeAvail> low_n0 = {
+            {0, 10 * kGiB, 157 * kGiB, 1},
+            {1, 80 * kGiB, 189 * kGiB, 1},
+        };
+        auto sl = kv_host_detail::plan_slab_numa_slices(low_n0, 128 * kMiB, -2, 16 * kGiB, k2M, true, {2, 3});
+        CHECK(sl.size() == 1 && sl[0].mode == 2 && sl[0].mask[0] == (1ul << 1));
+
+        std::vector<kv_host_detail::NodeAvail> both_ok = {
+            {0, 54 * kGiB, 157 * kGiB, 1},
+            {1, 55 * kGiB, 189 * kGiB, 1},
+        };
+        auto rb = kv_host_detail::plan_slab_numa_slices(both_ok, 128 * kMiB, -2, 16 * kGiB, k2M, false, {2, 3});
+        CHECK(rb.size() == 1 && rb[0].mode == 3 && rb[0].len == 128 * kMiB);
+    }
+
+    // 7. Live Linux 100 MiB PinnedHugeBuf allocation with DS4_KV_HOST_NUMA_WEIGHTS=2,3 (CPU-only mock pin_fn)
+#if defined(__linux__)
+    {
+        const auto live_nodes = kv_host_detail::query_numa_avail();
+        if (live_nodes.size() >= 2 && live_nodes[0].avail_bytes >= (16ULL << 30) &&
+            live_nodes[1].avail_bytes >= (16ULL << 30)) {
+            ::setenv("DS4_KV_HOST_NUMA_WEIGHTED", "1", 1);
+            ::setenv("DS4_KV_HOST_NUMA_WEIGHTS", "2,3", 1);
+            PinnedHugeBuf hb;
+            CHECK(hb.allocate(100 * kMiB, [](void*, size_t) { return true; }, -2));
+            CHECK(hb.pinned && hb.cap == 100 * kMiB);
+            CHECK(hb.numa_policy_mode == 6 && hb.numa_slices_applied >= 1);
+            // Verify physical page placement via /proc/self/numa_maps (tiny test process < 200 MiB)
+            uint64_t p0 = 0, p1 = 0;
+            const uintptr_t lo = (uintptr_t) hb.ptr;
+            const uintptr_t hi = lo + hb.cap;
+            if (std::FILE* mf = std::fopen("/proc/self/numa_maps", "r")) {
+                char line[512] = {};
+                while (std::fgets(line, (int) sizeof(line), mf)) {
+                    unsigned long long addr = 0;
+                    if (std::sscanf(line, "%llx ", &addr) == 1 && addr >= lo && addr < hi) {
+                        unsigned long long v = 0;
+                        if (const char* s0 = std::strstr(line, "N0="))
+                            if (std::sscanf(s0 + 3, "%llu", &v) == 1) p0 += v;
+                        if (const char* s1 = std::strstr(line, "N1="))
+                            if (std::sscanf(s1 + 3, "%llu", &v) == 1) p1 += v;
+                    }
+                }
+                std::fclose(mf);
+            }
+            if (p0 + p1 > 0) {
+                const double frac0 = (double) p0 / (double) (p0 + p1);
+                std::printf("  live weighted 2:3 100 MiB slab: N0=%.1f%% N1=%.1f%% (slices=%d, mode=%d)\n",
+                            frac0 * 100.0, (1.0 - frac0) * 100.0, hb.numa_slices_applied, hb.numa_policy_mode);
+                CHECK(frac0 >= 0.35 && frac0 <= 0.45);
+            }
+            hb.release([](void*) {});
+            ::unsetenv("DS4_KV_HOST_NUMA_WEIGHTS");
+            ::unsetenv("DS4_KV_HOST_NUMA_WEIGHTED");
+        }
+    }
+#endif
+}
+
 int main() {
     test_budget_clamp();
     test_multimodal_prefix_cap();
     test_pinned_huge_buf();
     test_kv_host_cache_lifecycle();
     test_swa_boundaries();
+    test_weighted_numa_slabs();
     std::printf("ds4_kv_host_pool_test: ALL PASS\n");
     return 0;
 }

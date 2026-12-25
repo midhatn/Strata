@@ -214,11 +214,43 @@ namespace kv_host_detail {
 struct NodeAvail {
     int node = 0;
     uint64_t avail_bytes = 0;
+    uint64_t total_bytes = 0;
+    uint32_t sysfs_weight = 0;
+};
+
+struct SlabMbindSlice {
+    size_t off = 0;
+    size_t len = 0;
+    int mode = 0;   // 2=MPOL_BIND, 3=MPOL_INTERLEAVE, 6=MPOL_WEIGHTED_INTERLEAVE
+    unsigned long mask[4] = {0, 0, 0, 0};
 };
 
 inline bool kv_host_numa_enabled() {
     const char* e = std::getenv("DS4_KV_HOST_NUMA");
     return e == nullptr || std::atoi(e) != 0;
+}
+
+inline bool kv_host_numa_weighted_enabled() {
+    const char* e = std::getenv("DS4_KV_HOST_NUMA_WEIGHTED");
+    return e == nullptr || std::atoi(e) != 0;
+}
+
+/// Parse comma/colon-separated positive integer NUMA weights (e.g. "2,3" or "40:60").
+inline std::vector<uint32_t> parse_numa_weights(const char* s) {
+    std::vector<uint32_t> out;
+    if (s == nullptr || *s == '\0') return out;
+    const char* p = s;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t' || *p == ',' || *p == ':' || *p == ';') ++p;
+        if (*p == '\0') break;
+        if (*p < '0' || *p > '9') return {};
+        char* end = nullptr;
+        const unsigned long v = std::strtoul(p, &end, 10);
+        if (end == p || v == 0ul) return {};
+        out.push_back((uint32_t) std::min<unsigned long>(v, 1000ul));
+        p = end;
+    }
+    return out;
 }
 
 inline uint64_t kv_host_node_floor_bytes() {
@@ -278,7 +310,14 @@ inline std::vector<NodeAvail> query_numa_avail() {
         const uint64_t non_recl = shmem_b + unev_b;
         const uint64_t recl_file = file_b > non_recl ? (file_b - non_recl) : 0ull;
         const uint64_t est = free_b + recl_file + srecl;
-        out.push_back({nd, total > 0 ? std::min(total, est) : est});
+        uint32_t sw = 0;
+        std::snprintf(path, sizeof(path), "/sys/kernel/mm/mempolicy/weighted_interleave/node%d", nd);
+        if (std::FILE* wf = std::fopen(path, "r")) {
+            unsigned long wv = 0;
+            if (std::fscanf(wf, "%lu", &wv) == 1 && wv > 0ul) sw = (uint32_t) std::min<unsigned long>(wv, 1000ul);
+            std::fclose(wf);
+        }
+        out.push_back({nd, total > 0 ? std::min(total, est) : est, total, sw});
     }
 #endif
     return out;
@@ -338,6 +377,190 @@ inline int choose_slab_numa_policy(const std::vector<NodeAvail>& nodes, size_t c
     return 0;
 }
 
+/// Plan 2 MiB-aligned NUMA mbind slices for a PinnedHugeBuf slab (pure algorithm, zero syscalls).
+/// Supports Linux 6.9+ MPOL_WEIGHTED_INTERLEAVE (mode=6) when sysfs weights already match the desired ratio,
+/// and unprivileged multi-slice water-fill (MPOL_BIND + MPOL_INTERLEAVE, <= N VMAs) on all Linux kernels.
+inline std::vector<SlabMbindSlice> plan_slab_numa_slices(const std::vector<NodeAvail>& nodes, size_t cap,
+                                                         int target_numa, uint64_t floor_bytes, size_t align,
+                                                         bool weighted_enabled,
+                                                         const std::vector<uint32_t>& explicit_weights) {
+    std::vector<SlabMbindSlice> slices;
+    if (nodes.size() <= 1 || target_numa == -1 || cap == 0) return slices;
+    const size_t al = align == 0 ? (size_t) 4096 : align;
+
+    // Explicit GPU-local target or small slab (< 64 MiB): delegate to existing single-slice policy.
+    if (target_numa >= 0 || cap < (64ULL << 20)) {
+        SlabMbindSlice sl{};
+        sl.off = 0;
+        sl.len = cap;
+        sl.mode = choose_slab_numa_policy(nodes, cap, target_numa, floor_bytes, sl.mask);
+        if (sl.mode == 2 || sl.mode == 3) slices.push_back(sl);
+        return slices;
+    }
+
+    // Collect qualifying nodes above the headroom safety floor.
+    std::vector<NodeAvail> qual;
+    qual.reserve(nodes.size());
+    for (const NodeAvail& na : nodes) {
+        if (na.node >= 0 && na.node < 256 && na.avail_bytes >= floor_bytes) qual.push_back(na);
+    }
+    if (qual.size() <= 1) {
+        SlabMbindSlice sl{};
+        sl.off = 0;
+        sl.len = cap;
+        sl.mode = choose_slab_numa_policy(nodes, cap, target_numa, floor_bytes, sl.mask);
+        if (sl.mode == 2 || sl.mode == 3) slices.push_back(sl);
+        return slices;
+    }
+
+    auto make_interleave_all = [&](int mode) -> SlabMbindSlice {
+        SlabMbindSlice sl{};
+        sl.off = 0;
+        sl.len = cap;
+        sl.mode = mode;
+        for (const NodeAvail& na : qual) sl.mask[na.node / 64] |= 1ul << (na.node % 64);
+        return sl;
+    };
+
+    if (!weighted_enabled) {
+        slices.push_back(make_interleave_all(3 /* MPOL_INTERLEAVE */));
+        return slices;
+    }
+
+    // Resolve target positive weights per qualifying node.
+    struct WeightedNode {
+        int node;
+        uint32_t w;
+        uint32_t sysfs_w;
+    };
+    std::vector<WeightedNode> wn;
+    wn.reserve(qual.size());
+
+    bool used_explicit = false;
+    if (!explicit_weights.empty()) {
+        bool by_node_id = true;
+        for (const NodeAvail& na : qual) {
+            if ((size_t) na.node >= explicit_weights.size() || explicit_weights[(size_t) na.node] == 0) {
+                by_node_id = false;
+                break;
+            }
+        }
+        if (by_node_id) {
+            for (const NodeAvail& na : qual) wn.push_back({na.node, explicit_weights[(size_t) na.node], na.sysfs_weight});
+            used_explicit = true;
+        } else if (explicit_weights.size() == qual.size()) {
+            for (size_t i = 0; i < qual.size(); ++i) wn.push_back({qual[i].node, explicit_weights[i], qual[i].sysfs_weight});
+            used_explicit = true;
+        }
+    }
+
+    if (!used_explicit) {
+        // Check if kernel sysfs weighted_interleave already carries non-uniform admin-configured weights.
+        bool all_sysfs = true;
+        uint32_t smin = ~0u, smax = 0u;
+        for (const NodeAvail& na : qual) {
+            if (na.sysfs_weight == 0) { all_sysfs = false; break; }
+            smin = std::min(smin, na.sysfs_weight);
+            smax = std::max(smax, na.sysfs_weight);
+        }
+        if (all_sysfs && smax > smin) {
+            slices.push_back(make_interleave_all(6 /* MPOL_WEIGHTED_INTERLEAVE */));
+            return slices;
+        }
+
+        // Auto-derive weights from total_bytes (when asymmetric > 5%), else live avail_bytes (when > 5%).
+        bool have_tot = true;
+        uint64_t tmin = ~0ULL, tmax = 0ULL;
+        for (const NodeAvail& na : qual) {
+            if (na.total_bytes == 0) { have_tot = false; break; }
+            tmin = std::min(tmin, na.total_bytes);
+            tmax = std::max(tmax, na.total_bytes);
+        }
+        if (have_tot && tmax > tmin + (tmin / 20ULL)) {
+            for (const NodeAvail& na : qual) {
+                const uint32_t w = (uint32_t) std::max<uint64_t>(1ULL, (na.total_bytes * 100ULL + tmin / 2ULL) / tmin);
+                wn.push_back({na.node, w, na.sysfs_weight});
+            }
+        } else {
+            uint64_t amin = ~0ULL, amax = 0ULL;
+            for (const NodeAvail& na : qual) {
+                amin = std::min(amin, na.avail_bytes);
+                amax = std::max(amax, na.avail_bytes);
+            }
+            if (amin > 0 && amax > amin + (amin / 20ULL)) {
+                for (const NodeAvail& na : qual) {
+                    const uint32_t w = (uint32_t) std::max<uint64_t>(1ULL, (na.avail_bytes * 100ULL + amin / 2ULL) / amin);
+                    wn.push_back({na.node, w, na.sysfs_weight});
+                }
+            } else {
+                slices.push_back(make_interleave_all(3 /* MPOL_INTERLEAVE */));
+                return slices;
+            }
+        }
+    }
+
+    // If all resolved weights are within 5% of uniform, single standard MPOL_INTERLEAVE suffices.
+    uint32_t wmin = ~0u, wmax = 0u;
+    uint64_t wsum = 0;
+    for (const WeightedNode& x : wn) {
+        wmin = std::min(wmin, x.w);
+        wmax = std::max(wmax, x.w);
+        wsum += x.w;
+    }
+    if (wsum == 0 || (uint64_t) wmax * 20ULL <= (uint64_t) wmin * 21ULL) {
+        slices.push_back(make_interleave_all(3 /* MPOL_INTERLEAVE */));
+        return slices;
+    }
+
+    // If kernel sysfs weighted_interleave already matches the exact requested ratio, use 1-VMA mode=6.
+    bool sysfs_matches = true;
+    for (const WeightedNode& x : wn) {
+        if (x.sysfs_w == 0 || (uint64_t) x.w * (uint64_t) wn[0].sysfs_w != (uint64_t) wn[0].w * (uint64_t) x.sysfs_w) {
+            sysfs_matches = false;
+            break;
+        }
+    }
+    if (sysfs_matches) {
+        slices.push_back(make_interleave_all(6 /* MPOL_WEIGHTED_INTERLEAVE */));
+        return slices;
+    }
+
+    // Unprivileged multi-slice water-fill decomposition (at most wn.size() VMAs, exact 2 MiB alignment).
+    std::sort(wn.begin(), wn.end(), [](const WeightedNode& a, const WeightedNode& b) {
+        return a.w != b.w ? (a.w > b.w) : (a.node < b.node);
+    });
+    auto make_top_slice = [&](size_t off, size_t len, size_t count) -> SlabMbindSlice {
+        SlabMbindSlice sl{};
+        sl.off = off;
+        sl.len = len;
+        sl.mode = (count <= 1) ? 2 /* MPOL_BIND */ : 3 /* MPOL_INTERLEAVE */;
+        for (size_t i = 0; i < count; ++i) sl.mask[wn[i].node / 64] |= 1ul << (wn[i].node % 64);
+        return sl;
+    };
+
+    size_t pos = 0;
+    size_t rem = cap;
+    for (size_t k = 1; k < wn.size() && rem > 0; ++k) {
+        if (wn[k - 1].w <= wn[k].w) continue;
+        const uint64_t diff = (uint64_t) (wn[k - 1].w - wn[k].w);
+        const uint64_t num = (uint64_t) k * diff * (uint64_t) cap;
+        size_t take = (size_t) ((num + wsum / 2ULL) / wsum);
+        take = ((take + al / 2u) / al) * al;
+        if (take > rem) take = rem;
+        if (take == 0) continue;
+        slices.push_back(make_top_slice(pos, take, k));
+        pos += take;
+        rem -= take;
+    }
+    if (rem > 0) {
+        slices.push_back(make_top_slice(pos, rem, wn.size()));
+    }
+    if (slices.empty()) {
+        slices.push_back(make_interleave_all(3 /* MPOL_INTERLEAVE */));
+    }
+    return slices;
+}
+
 inline void prefault_huge_parallel(uint8_t* ptr, size_t cap, size_t step) {
     if (ptr == nullptr || cap == 0 || step == 0) return;
     constexpr size_t kMinPar = 32ULL << 20;
@@ -375,18 +598,25 @@ struct PinnedHugeBuf {
     size_t cap = 0;        // 2 MiB-rounded backing capacity
     bool pinned = false;
     bool huge_advised = false;
-    int numa_policy_mode = 0;   // 0=default, 2=MPOL_BIND, 3=MPOL_INTERLEAVE
+    int numa_policy_mode = 0;      // 0=default, 2=MPOL_BIND, 3=MPOL_INTERLEAVE, 6=MPOL_WEIGHTED_INTERLEAVE/multi-slice
+    int numa_slices_applied = 0;   // number of mbind slices successfully applied
 
     PinnedHugeBuf() = default;
     PinnedHugeBuf(const PinnedHugeBuf&) = delete;
     PinnedHugeBuf& operator=(const PinnedHugeBuf&) = delete;
     PinnedHugeBuf(PinnedHugeBuf&& o) noexcept
-        : ptr(o.ptr), cap(o.cap), pinned(o.pinned), huge_advised(o.huge_advised), numa_policy_mode(o.numa_policy_mode) {
+        : ptr(o.ptr),
+          cap(o.cap),
+          pinned(o.pinned),
+          huge_advised(o.huge_advised),
+          numa_policy_mode(o.numa_policy_mode),
+          numa_slices_applied(o.numa_slices_applied) {
         o.ptr = nullptr;
         o.cap = 0;
         o.pinned = false;
         o.huge_advised = false;
         o.numa_policy_mode = 0;
+        o.numa_slices_applied = 0;
     }
     PinnedHugeBuf& operator=(PinnedHugeBuf&& o) noexcept {
         if (this != &o) {
@@ -395,11 +625,13 @@ struct PinnedHugeBuf {
             pinned = o.pinned;
             huge_advised = o.huge_advised;
             numa_policy_mode = o.numa_policy_mode;
+            numa_slices_applied = o.numa_slices_applied;
             o.ptr = nullptr;
             o.cap = 0;
             o.pinned = false;
             o.huge_advised = false;
             o.numa_policy_mode = 0;
+            o.numa_slices_applied = 0;
         }
         return *this;
     }
@@ -436,14 +668,38 @@ struct PinnedHugeBuf {
         ptr = (uint8_t*) aligned;
         cap = sz;
         numa_policy_mode = 0;
+        numa_slices_applied = 0;
 #if defined(__linux__) && defined(SYS_mbind)
         if (target_numa != -1 && kv_host_detail::kv_host_numa_enabled()) {
-            const auto nodes = kv_host_detail::query_numa_avail();
-            unsigned long mask[4] = {0, 0, 0, 0};
-            const int mode = kv_host_detail::choose_slab_numa_policy(
-                nodes, cap, target_numa, kv_host_detail::kv_host_node_floor_bytes(), mask);
-            if (mode == 2 || mode == 3) {
-                if (::syscall(SYS_mbind, ptr, cap, mode, mask, 256ul, 0ul) == 0) numa_policy_mode = mode;
+            auto nodes = kv_host_detail::query_numa_avail();
+            const uint64_t floor_b = kv_host_detail::kv_host_node_floor_bytes();
+            const bool weighted = kv_host_detail::kv_host_numa_weighted_enabled();
+            const auto explicit_w = kv_host_detail::parse_numa_weights(std::getenv("DS4_KV_HOST_NUMA_WEIGHTS"));
+            auto slices = kv_host_detail::plan_slab_numa_slices(
+                nodes, cap, target_numa, floor_b, kHuge, weighted, explicit_w);
+            if (slices.size() == 1 && slices[0].mode == 6 /* MPOL_WEIGHTED_INTERLEAVE */) {
+                if (::syscall(SYS_mbind, ptr + slices[0].off, slices[0].len, 6, slices[0].mask, 256ul, 0ul) == 0) {
+                    numa_policy_mode = 6;
+                    numa_slices_applied = 1;
+                } else {
+                    // Fallback for kernels without MPOL_WEIGHTED_INTERLEAVE: unprivileged multi-slice mbind.
+                    for (auto& na : nodes) na.sysfs_weight = 0;
+                    slices = kv_host_detail::plan_slab_numa_slices(
+                        nodes, cap, target_numa, floor_b, kHuge, weighted, explicit_w);
+                }
+            }
+            if (numa_slices_applied == 0 && !slices.empty()) {
+                int ok_cnt = 0;
+                for (const auto& sl : slices) {
+                    if (sl.len > 0 && (sl.mode == 2 || sl.mode == 3) &&
+                        ::syscall(SYS_mbind, ptr + sl.off, sl.len, sl.mode, sl.mask, 256ul, 0ul) == 0) {
+                        ++ok_cnt;
+                    }
+                }
+                if (ok_cnt == (int) slices.size()) {
+                    numa_slices_applied = ok_cnt;
+                    numa_policy_mode = (slices.size() > 1) ? 6 : slices[0].mode;
+                }
             }
         }
 #else
@@ -474,6 +730,7 @@ struct PinnedHugeBuf {
         pinned = false;
         huge_advised = false;
         numa_policy_mode = 0;
+        numa_slices_applied = 0;
     }
 };
 
