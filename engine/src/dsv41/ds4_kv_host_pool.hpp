@@ -566,4 +566,3 @@ private:
 };
 
 }  // namespace strata::ds4
-

@@ -270,4 +270,3 @@ int main() {
     std::printf("ds4_kv_host_pool_test: ALL PASS\n");
     return 0;
 }
-
