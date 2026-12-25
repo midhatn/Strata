@@ -2427,7 +2427,7 @@ __device__ __forceinline__ float swiglu_fast(float g, float u, float lim) {
         g = fminf(g, lim);
         u = fminf(fmaxf(u, -lim), lim);
     }
-    return g * (1.0f / (1.0f + __expf(-g))) * u;
+    return __fdividef(g, 1.0f + __expf(-g)) * u;
 }
 
 __device__ __forceinline__ uint4 f32x8_to_h2x4(const float* p) {
@@ -3454,7 +3454,7 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
         fail("win_experts: mxfp4 bsoa layout unsupported on device");
         return false;
     }
-    if (a.T < 1 || (!mx_bsoa && a.T > kMaxEnt) || !mx_geometry("win_experts", a.k, a.n_embd, a.n_ff) ||
+    if (a.T < 1 || !mx_geometry("win_experts", a.k, a.n_embd, a.n_ff) ||
         a.h == nullptr || a.part == nullptr || a.out == nullptr) {
         std::fprintf(stderr, "ds4 gguf win_experts: not covered (T %d)\n", a.T);
         return false;
@@ -3474,13 +3474,13 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
         if (a.T == 1) {
             const dim3 g_gu((unsigned) ((a.n_ff + 31) / 32), (unsigned) groups);
             const dim3 g_dn((unsigned) ((a.n_embd + 31) / 32), (unsigned) groups);
-            strata_ds4_launch(bsoa_mx::mx_bsoa_gemv_win_kernel<true, true, 1>, g_gu, 256, 0, s, m);
-            strata_ds4_launch(bsoa_mx::mx_bsoa_gemv_win_kernel<false, true, 1>, g_dn, 128, 0, s, m);
+            strata_ds4_launch(bsoa_mx::mx_bsoa_gemv_win_kernel<true, false, 1>, g_gu, 256, 0, s, m);
+            strata_ds4_launch(bsoa_mx::mx_bsoa_gemv_win_kernel<false, false, 1>, g_dn, 128, 0, s, m);
         } else if (a.T <= 8) {
             const dim3 g_gu((unsigned) ((a.n_ff + 31) / 32), (unsigned) groups);
             const dim3 g_dn((unsigned) ((a.n_embd + 31) / 32), (unsigned) groups);
-            strata_ds4_launch(bsoa_mx::mx_bsoa_gemv_win_kernel<true, true, 4>, g_gu, 128, 0, s, m);
-            strata_ds4_launch(bsoa_mx::mx_bsoa_gemv_win_kernel<false, true, 4>, g_dn, 128, 0, s, m);
+            strata_ds4_launch(bsoa_mx::mx_bsoa_gemv_win_kernel<true, false, 4>, g_gu, 128, 0, s, m);
+            strata_ds4_launch(bsoa_mx::mx_bsoa_gemv_win_kernel<false, false, 4>, g_dn, 128, 0, s, m);
         } else {
             const dim3 g_gu((unsigned) ((a.n_ff + 127) / 128), (unsigned) groups);
             const dim3 g_dn((unsigned) ((a.n_embd + 127) / 128), (unsigned) groups);
@@ -3490,6 +3490,14 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
     } else
 #endif
     {
+        const size_t nx_cap = (size_t) kMaxEnt * kMaxEmbd;
+        const size_t nh_cap = (size_t) kMaxEnt * 8u * kMaxEmbd;
+        const size_t nm_cap = (size_t) x3::kMaxMvJobs * x3::kMaxMvCols * kMaxQK;
+        const size_t nx_need = (size_t) a.T * (size_t) a.n_embd;
+        const size_t nh_need = (size_t) a.T * 8u * (size_t) a.n_ff;
+        const bool gu_has_q8 = (nx_need <= nx_cap) || (nx_need <= nm_cap);
+        const bool dn_has_q8 = (nh_need <= nh_cap);
+
         iq::Args ia;
         bool gu_bsoa = false, dn_bsoa = false;
         if (!mx) {
@@ -3503,50 +3511,60 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
             ia.h = a.h;
             ia.part = a.part;
             ia.bsoa = bmask;
+            ia.h16_io = false;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
             if (bsoa_mx::dev_supported()) {
                 gu_bsoa = ((bmask & 3) == 3) && (ia.tg == iq::kIQ1_S || ia.tg == iq::kIQ2_XXS);
                 dn_bsoa = ((bmask & 4) != 0) && (ia.td == iq::kIQ1_S || ia.td == iq::kIQ2_XXS);
             }
 #endif
-            const bool iq_skinny = (a.T > 8);
-            gu_bsoa = gu_bsoa && iq_skinny;
-            dn_bsoa = dn_bsoa && iq_skinny;
-            ia.h16_io = (gu_bsoa && dn_bsoa);
+        }
+        if ((!gu_has_q8 && !gu_bsoa) || (!dn_has_q8 && !dn_bsoa)) {
+            std::fprintf(stderr, "ds4 gguf win_experts: scratch capacity exceeded (T %d n_embd %d n_ff %d)\n",
+                         a.T, a.n_embd, a.n_ff);
+            return false;
         }
         Scratch* sc = nullptr;
-        if (mx || !gu_bsoa || !dn_bsoa) {
+        int8_t* xq_buf = nullptr;
+        float*  xd_buf = nullptr;
+        int8_t* hq_buf = nullptr;
+        float*  hd_buf = nullptr;
+        if (gu_has_q8 || dn_has_q8) {
             sc = scratch(s);
             if (sc == nullptr) return false;
-            m.xq = sc->xq;
-            m.xd = sc->xd;
-            m.hq = sc->hq;
-            m.hd = sc->hd;
-            ia.xq = sc->xq;
-            ia.xd = sc->xd;
-            ia.hq = sc->hq;
-            ia.hd = sc->hd;
+            if (nx_need <= nx_cap) {
+                xq_buf = sc->xq; xd_buf = sc->xd;
+            } else if (nx_need <= nm_cap) {
+                xq_buf = sc->mq; xd_buf = sc->md;
+            }
+            if (nh_need <= nh_cap) {
+                hq_buf = sc->hq; hd_buf = sc->hd;
+            }
+            m.xq = xq_buf; m.xd = xd_buf;
+            m.hq = hq_buf; m.hd = hd_buf;
+            ia.xq = xq_buf; ia.xd = xd_buf;
+            ia.hq = hq_buf; ia.hd = hd_buf;
         }
         if (mx) {
-            q8_quant(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
+            q8_quant(a.x, a.x_stride, a.T, a.n_embd, xq_buf, xd_buf, s);
 #if defined(STRATA_METAL)
             if (!::strata::dsv41::metal_host::mx_gu(a.plan_ptr, a.grp_ptr, a.grp_start, a.grp_ent, a.n_groups,
-                                                    a.lay.trellis, a.n_embd, a.n_ff, a.limit, sc->xq, sc->xd, a.h, groups))
+                                                    a.lay.trellis, a.n_embd, a.n_ff, a.limit, xq_buf, xd_buf, a.h, groups))
 #endif
                 launch_groups<GateUpK>(m, a.n_ff, groups, a.T, s);
-            q8_quant(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);
+            q8_quant(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, hq_buf, hd_buf, s);
 #if defined(STRATA_METAL)
             if (!::strata::dsv41::metal_host::mx_dn(a.plan_ptr, a.grp_ptr, a.grp_start, a.grp_ent, a.n_groups,
-                                                    a.lay.trellis, a.n_embd, a.n_ff, sc->hq, sc->hd, a.part, groups))
+                                                    a.lay.trellis, a.n_embd, a.n_ff, hq_buf, hd_buf, a.part, groups))
 #endif
                 launch_groups<DownK>(m, a.n_embd, groups, a.T, s);
         } else {
-            if (!gu_bsoa) iq_act_quant(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
+            if (xq_buf != nullptr) iq_act_quant(a.x, a.x_stride, a.T, a.n_embd, xq_buf, xd_buf, s);
             if (!iq::gate_up(ia, groups, a.T, s)) {
                 fail("win_experts: iq gate_up not covered");
                 return false;
             }
-            if (!dn_bsoa) iq_act_quant(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);
+            if (hq_buf != nullptr) iq_act_quant(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, hq_buf, hd_buf, s);
             if (!iq::down(ia, groups, a.T, s)) {
                 fail("win_experts: iq down not covered");
                 return false;
