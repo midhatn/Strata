@@ -192,7 +192,8 @@ void test_kv_host_cache_lifecycle() {
     CHECK(cache.has_exact(make_toks(1, 5000), {}));
     CHECK(cache.stats().dedup_skips == 1);
 
-    // Mark id=3 (most recently created!) as closed via rid=103 -> must be evicted BEFORE active id=2!
+    // Mark id=3 (most recently created!) as closed via rid=103 -> must be evicted BEFORE active id=2,
+    // and its matching 16 MiB pinned slab must be stolen directly without unpin/remap churn!
     CHECK(cache.mark_closed_rid(103) == 1);
     {
         PinnedHugeBuf buf;
@@ -202,6 +203,9 @@ void test_kv_host_cache_lifecycle() {
     }
     CHECK(cache.entry_count() == 3);
     CHECK(cache.stats().evictions == 1);
+    CHECK(cache.stats().direct_victim_reuses == 1);
+    CHECK(cache.stats().slab_reuses == 1);
+    CHECK(cache.stats().slab_allocs == 3);
     CHECK(cache.total_alloc_bytes() <= cache.budget_bytes());
     // Verify id=3 was evicted while id=1, id=2, id=4 remain.
     size_t out_len = 0;
@@ -221,8 +225,9 @@ void test_kv_host_cache_lifecycle() {
         CHECK(idx2 != SIZE_MAX);
         cache.drop(idx2);
         CHECK(cache.free_alloc_bytes() == 16 * MiB);
+        const uint64_t reuses_before = cache.stats().slab_reuses;
         CHECK(cache.acquire_buf(12 * MiB, buf));
-        CHECK(cache.stats().slab_reuses == 1);
+        CHECK(cache.stats().slab_reuses == reuses_before + 1);
         CHECK(cache.free_alloc_bytes() == 0);
         cache.commit(make_toks(2, 6000), {}, {3000, 5999}, std::move(buf), 12 * MiB, false, 102);
     }
@@ -424,11 +429,379 @@ void test_weighted_numa_slabs() {
 #endif
 }
 
+void test_four_tier_eviction_and_slab_reuse() {
+    constexpr size_t MiB = 1ULL << 20;
+    std::unordered_set<void*> pinned;
+    uint64_t pin_calls = 0;
+    uint64_t unpin_calls = 0;
+    auto pin_fn = [&](void* p, size_t) -> bool {
+        ++pin_calls;
+        pinned.insert(p);
+        return true;
+    };
+    auto unpin_fn = [&](void* p) {
+        ++unpin_calls;
+        CHECK(pinned.erase(p) == 1);
+    };
+    auto make_toks = [](int seed, size_t n) {
+        std::vector<int32_t> t(n);
+        for (size_t i = 0; i < n; ++i) t[i] = seed * 100000 + (int32_t) i;
+        return t;
+    };
+    auto has_conv = [](const KvHostCache& c, const std::vector<int32_t>& base) {
+        std::vector<int32_t> pr = base;
+        pr.push_back(999999);
+        size_t len = 0;
+        const size_t idx = c.pick(pr, {}, 0, len);
+        return idx != SIZE_MAX && len == base.size();
+    };
+
+    // 1. Stale Turn-T evicts BEFORE unrelated older active agents, while Closed beats Outdated.
+    {
+        KvHostCache cache;
+        cache.configure(64 * MiB, pin_fn, unpin_fn);  // 4 x 16 MiB slabs
+        for (int id = 1; id <= 4; ++id) {
+            PinnedHugeBuf buf;
+            CHECK(cache.acquire_buf(10 * MiB, buf));
+            cache.commit(make_toks(id, 5000), {}, {2500, 4999}, std::move(buf), 10 * MiB, false, 200 + id);
+        }
+        CHECK(pin_calls == 4 && unpin_calls == 0);
+
+        // id=4 (newest!) is restored onto GPU -> Outdated (tier 2) with newest clock.
+        size_t out_len = 0;
+        auto p4 = make_toks(4, 5100);
+        const size_t idx4 = cache.pick(p4, {}, 0, out_len);
+        CHECK(idx4 != SIZE_MAX);
+        cache.mark_outdated(idx4, 304);
+        CHECK(cache.entry(idx4).stale && !cache.entry(idx4).closed);
+
+        // id=3 is closed -> Closed (tier 1).
+        CHECK(cache.mark_closed_rid(203) == 1);
+
+        // Park id=5 -> must evict id=3 (Closed, tier 1) first with 0 unpin/pin churn!
+        {
+            PinnedHugeBuf buf;
+            CHECK(cache.acquire_buf(10 * MiB, buf));
+            cache.commit(make_toks(5, 5000), {}, {4999}, std::move(buf), 10 * MiB, false, 205);
+        }
+        CHECK(!has_conv(cache, make_toks(3, 5000)));
+        CHECK(has_conv(cache, make_toks(1, 5000)));
+        CHECK(has_conv(cache, make_toks(2, 5000)));
+        CHECK(has_conv(cache, make_toks(4, 5000)));
+        CHECK(has_conv(cache, make_toks(5, 5000)));
+        CHECK(pin_calls == 4 && unpin_calls == 0);
+        CHECK(cache.stats().direct_victim_reuses == 1);
+
+        // Park id=6 -> must evict id=4 (Outdated, tier 2, newest clock!) BEFORE active id=1 (oldest clock!).
+        {
+            PinnedHugeBuf buf;
+            CHECK(cache.acquire_buf(10 * MiB, buf));
+            cache.commit(make_toks(6, 5000), {}, {4999}, std::move(buf), 10 * MiB, false, 206);
+        }
+        CHECK(!has_conv(cache, make_toks(4, 5000)));
+        CHECK(has_conv(cache, make_toks(1, 5000)));
+        CHECK(has_conv(cache, make_toks(2, 5000)));
+        CHECK(has_conv(cache, make_toks(5, 5000)));
+        CHECK(has_conv(cache, make_toks(6, 5000)));
+        CHECK(pin_calls == 4 && unpin_calls == 0);
+        CHECK(cache.stats().direct_victim_reuses == 2);
+
+        // Park id=7 -> all remaining are Active (tier 3); oldest active id=1 evicts last.
+        {
+            PinnedHugeBuf buf;
+            CHECK(cache.acquire_buf(10 * MiB, buf));
+            cache.commit(make_toks(7, 5000), {}, {4999}, std::move(buf), 10 * MiB, false, 207);
+        }
+        CHECK(!has_conv(cache, make_toks(1, 5000)));
+        CHECK(has_conv(cache, make_toks(2, 5000)));
+        CHECK(has_conv(cache, make_toks(5, 5000)));
+        CHECK(has_conv(cache, make_toks(6, 5000)));
+        CHECK(has_conv(cache, make_toks(7, 5000)));
+        CHECK(pin_calls == 4 && unpin_calls == 0);
+        cache.clear();
+        CHECK(pinned.empty());
+    }
+
+    // 2. Multi-agent full-budget park: Superseded (tier 0) beats Closed (tier 1), Outdated (tier 2), and Active (tier 3),
+    //    and steals the conversation's own earlier slab directly with 0 unpin/pin churn!
+    {
+        pin_calls = unpin_calls = 0;
+        KvHostCache cache;
+        cache.configure(48 * MiB, pin_fn, unpin_fn);  // 3 x 16 MiB slabs
+
+        // B (oldest active), C (closed), A1 (newest active, Session A Turn 1).
+        void* ptr_a1 = nullptr;
+        {
+            PinnedHugeBuf b;
+            CHECK(cache.acquire_buf(10 * MiB, b));
+            cache.commit(make_toks(20, 5000), {}, {4999}, std::move(b), 10 * MiB, false, 320);
+        }
+        {
+            PinnedHugeBuf b;
+            CHECK(cache.acquire_buf(10 * MiB, b));
+            cache.commit(make_toks(30, 5000), {}, {4999}, std::move(b), 10 * MiB, true, 330);
+        }
+        {
+            PinnedHugeBuf b;
+            CHECK(cache.acquire_buf(10 * MiB, b));
+            ptr_a1 = b.ptr;
+            cache.commit(make_toks(10, 5000), {}, {4999}, std::move(b), 10 * MiB, false, 310);
+        }
+        CHECK(pin_calls == 3 && unpin_calls == 0);
+
+        // Session A advances to Turn 2 (6000 tok strict extension of A1) and parks at full 48 MiB budget.
+        auto a2 = make_toks(10, 6000);
+        {
+            KvHostCache::ScopedSupersede guard(cache, a2, {});
+            PinnedHugeBuf buf;
+            CHECK(cache.acquire_buf(12 * MiB, buf));
+            // Must steal A1's exact slab directly (0 unpin, 0 new pin), keeping both B (active) and C (closed)!
+            CHECK(buf.ptr == ptr_a1);
+            CHECK(pin_calls == 3 && unpin_calls == 0);
+            CHECK(cache.stats().direct_victim_reuses == 1);
+            cache.commit(a2, {}, {5999}, std::move(buf), 12 * MiB, false, 311);
+        }
+        CHECK(cache.entry_count() == 3);
+        CHECK(has_conv(cache, a2));
+        CHECK(has_conv(cache, make_toks(20, 5000)));
+        CHECK(has_conv(cache, make_toks(30, 5000)));
+        // Multimodal isolation: same token IDs with different pic hash must NOT be marked superseded.
+        cache.clear();
+        CHECK(pinned.empty());
+    }
+
+    // 3. Non-destructive pre-marking rollback on failed slot_save_buf() or failed acquire_buf().
+    {
+        pin_calls = unpin_calls = 0;
+        KvHostCache cache;
+        cache.configure(64 * MiB, pin_fn, unpin_fn);  // 4 x 16 MiB slabs (headroom available)
+        auto a1 = make_toks(40, 5000);
+        void* ptr_a1 = nullptr;
+        {
+            PinnedHugeBuf b;
+            CHECK(cache.acquire_buf(10 * MiB, b));
+            ptr_a1 = b.ptr;
+            cache.commit(a1, {}, {4999}, std::move(b), 10 * MiB, false, 410);
+        }
+        {
+            PinnedHugeBuf b;
+            CHECK(cache.acquire_buf(10 * MiB, b));
+            cache.commit(make_toks(41, 5000), {}, {4999}, std::move(b), 10 * MiB, false, 411);
+        }
+
+        // Case 3a: slot_save_buf fails -> recycle_buf + ScopedSupersede exit leaves A1 100% intact & non-superseded.
+        auto a2 = make_toks(40, 6000);
+        {
+            KvHostCache::ScopedSupersede guard(cache, a2, {});
+            size_t len = 0;
+            const size_t idx_a1 = cache.pick(a2, {}, 0, len);
+            CHECK(idx_a1 != SIZE_MAX && cache.entry(idx_a1).superseded);
+            PinnedHugeBuf buf;
+            CHECK(cache.acquire_buf(12 * MiB, buf));
+            // Simulate slot_save_buf() returning 0 (failure):
+            cache.recycle_buf(std::move(buf));
+        }
+        {
+            size_t len = 0;
+            const size_t idx_a1 = cache.pick(a2, {}, 0, len);
+            CHECK(idx_a1 != SIZE_MAX && len == 5000u);
+            CHECK(!cache.entry(idx_a1).superseded && !cache.entry(idx_a1).stale);
+            CHECK(cache.entry(idx_a1).buf.ptr == ptr_a1);
+        }
+
+        // Case 3b: acquire_buf fails (request > budget) -> A1 remains intact & non-superseded.
+        {
+            KvHostCache::ScopedSupersede guard(cache, a2, {});
+            PinnedHugeBuf buf;
+            CHECK(!cache.acquire_buf(80 * MiB, buf));
+        }
+        {
+            size_t len = 0;
+            const size_t idx_a1 = cache.pick(a2, {}, 0, len);
+            CHECK(idx_a1 != SIZE_MAX && len == 5000u && !cache.entry(idx_a1).superseded);
+        }
+        cache.clear();
+        CHECK(pinned.empty());
+    }
+
+    // 4. Rewind/compaction stale branch eviction & has_exact() un-stale restoration.
+    {
+        pin_calls = unpin_calls = 0;
+        KvHostCache cache;
+        cache.configure(48 * MiB, pin_fn, unpin_fn);  // 3 x 16 MiB slabs
+
+        // B_old (oldest Active) + A_long (8000 tok with interior checkpoint 4000).
+        {
+            PinnedHugeBuf b;
+            CHECK(cache.acquire_buf(10 * MiB, b));
+            cache.commit(make_toks(50, 5000), {}, {4999}, std::move(b), 10 * MiB, false, 550);
+        }
+        auto a_long = make_toks(60, 8000);
+        {
+            PinnedHugeBuf b;
+            CHECK(cache.acquire_buf(10 * MiB, b));
+            cache.commit(a_long, {}, {4000, 7999}, std::move(b), 10 * MiB, false, 560);
+        }
+
+        // Turn T+1 rewinds A_long to 4000 -> mark_outdated sets stale=true; then shorter A_short (4500 tok) commits.
+        // commit() strict-prefix drop cannot drop longer A_long, so stale=true MUST keep A_long in Outdated tier.
+        auto a_short = make_toks(60, 4500);
+        a_short[4000] = -12345;
+        {
+            size_t len = 0;
+            const size_t idx_al = cache.pick(a_short, {}, 0, len);
+            CHECK(idx_al != SIZE_MAX && len == 4000u);
+            cache.mark_outdated(idx_al, 561);
+            PinnedHugeBuf b;
+            CHECK(cache.acquire_buf(10 * MiB, b));
+            cache.commit(a_short, {}, {4000, 4499}, std::move(b), 10 * MiB, false, 561);
+        }
+        CHECK(cache.entry_count() == 3);
+
+        // Next active session C parks -> A_long (Outdated, newer clock) must evict BEFORE B_old (Active, older clock)!
+        {
+            PinnedHugeBuf b;
+            CHECK(cache.acquire_buf(10 * MiB, b));
+            cache.commit(make_toks(70, 5000), {}, {4999}, std::move(b), 10 * MiB, false, 570);
+        }
+        CHECK(!has_conv(cache, a_long));
+        CHECK(has_conv(cache, make_toks(50, 5000)));
+        CHECK(has_conv(cache, a_short));
+        CHECK(has_conv(cache, make_toks(70, 5000)));
+
+        // has_exact() un-stale: restore B_old to GPU (stale=true), then re-park unchanged via has_exact() -> Active!
+        auto b_toks = make_toks(50, 5000);
+        {
+            auto b_pr = b_toks;
+            b_pr.push_back(1);
+            size_t len = 0;
+            const size_t idx_b = cache.pick(b_pr, {}, 0, len);
+            CHECK(idx_b != SIZE_MAX);
+            cache.mark_outdated(idx_b, 551);
+            CHECK(cache.entry(idx_b).stale);
+            CHECK(cache.has_exact(b_toks, {}, 551));
+            CHECK(!cache.entry(idx_b).stale && !cache.entry(idx_b).closed);
+        }
+        // Now park D -> oldest remaining active (a_short) evicts, NOT re-activated B_old!
+        {
+            PinnedHugeBuf b;
+            CHECK(cache.acquire_buf(10 * MiB, b));
+            cache.commit(make_toks(80, 5000), {}, {4999}, std::move(b), 10 * MiB, false, 580);
+        }
+        CHECK(has_conv(cache, b_toks));
+        CHECK(!has_conv(cache, a_short));
+        cache.clear();
+        CHECK(pinned.empty());
+    }
+
+    // 5. Direct victim-slab reuse boundaries (undersized victim released + next matching victim stolen; oversized not stolen)
+    //    and multimodal supersede isolation.
+    {
+        pin_calls = unpin_calls = 0;
+        KvHostCache cache;
+        cache.configure(80 * MiB, pin_fn, unpin_fn);  // 16 MiB + 32 MiB + 32 MiB = 80 MiB
+
+        // E1 (16 MiB, closed), E2 (32 MiB, outdated), E3 (32 MiB, active).
+        void* ptr_e2 = nullptr;
+        {
+            PinnedHugeBuf b;
+            CHECK(cache.acquire_buf(10 * MiB, b));
+            CHECK(b.cap == 16 * MiB);
+            cache.commit(make_toks(90, 5000), {}, {4999}, std::move(b), 10 * MiB, true, 900);
+        }
+        {
+            PinnedHugeBuf b;
+            CHECK(cache.acquire_buf(24 * MiB, b));
+            CHECK(b.cap == 32 * MiB);
+            ptr_e2 = b.ptr;
+            cache.commit(make_toks(91, 5000), {}, {4999}, std::move(b), 24 * MiB, false, 901);
+            size_t len = 0;
+            auto pr = make_toks(91, 5100);
+            const size_t idx = cache.pick(pr, {}, 0, len);
+            CHECK(idx != SIZE_MAX);
+            cache.mark_outdated(idx, 902);
+        }
+        {
+            PinnedHugeBuf b;
+            CHECK(cache.acquire_buf(24 * MiB, b));
+            CHECK(b.cap == 32 * MiB);
+            cache.commit(make_toks(92, 5000), {}, {4999}, std::move(b), 24 * MiB, false, 903);
+        }
+        CHECK(pin_calls == 3 && unpin_calls == 0);
+
+        // Acquire 24 MiB (bucket 32 MiB): E1 (16 MiB) is too small -> released (unpin=1);
+        // next victim E2 (32 MiB) fits [24 MiB, 48 MiB] -> stolen directly (pin stays 3, unpin stays 1), E3 survives!
+        {
+            PinnedHugeBuf buf;
+            CHECK(cache.acquire_buf(24 * MiB, buf));
+            CHECK(buf.ptr == ptr_e2 && buf.cap == 32 * MiB);
+            CHECK(unpin_calls == 1 && pin_calls == 3);
+            CHECK(cache.stats().direct_victim_reuses == 1);
+            cache.commit(make_toks(93, 5000), {}, {4999}, std::move(buf), 24 * MiB, false, 904);
+        }
+        CHECK(has_conv(cache, make_toks(92, 5000)));
+        CHECK(has_conv(cache, make_toks(93, 5000)));
+        cache.clear();
+        CHECK(pinned.empty());
+
+        // Oversized victim (64 MiB) is NOT stolen for a small 10 MiB (16 MiB bucket, max_steal 24 MiB) request.
+        pin_calls = unpin_calls = 0;
+        const uint64_t dv_before = cache.stats().direct_victim_reuses;
+        cache.configure(64 * MiB, pin_fn, unpin_fn);
+        {
+            PinnedHugeBuf b;
+            CHECK(cache.acquire_buf(50 * MiB, b));
+            CHECK(b.cap == 64 * MiB);
+            cache.commit(make_toks(94, 5000), {}, {4999}, std::move(b), 50 * MiB, true, 905);
+        }
+        {
+            PinnedHugeBuf b;
+            CHECK(cache.acquire_buf(10 * MiB, b));
+            CHECK(b.cap == 16 * MiB);
+            CHECK(unpin_calls == 1 && pin_calls == 2);
+            CHECK(cache.stats().direct_victim_reuses == dv_before);
+            cache.recycle_buf(std::move(b));
+        }
+
+        // Multimodal supersede isolation: identical tokens with different picture hash are NOT superseded.
+        cache.clear();
+        cache.configure(32 * MiB, pin_fn, unpin_fn);
+        auto base_toks = make_toks(95, 5000);
+        std::vector<SlotPic> pic_a = {{100, 256, 0x1111ULL, 1u, 0u}};
+        std::vector<SlotPic> pic_b = {{100, 256, 0x2222ULL, 1u, 0u}};
+        {
+            PinnedHugeBuf b;
+            CHECK(cache.acquire_buf(10 * MiB, b));
+            cache.commit(base_toks, pic_b, {4999}, std::move(b), 10 * MiB, false, 951);
+        }
+        {
+            PinnedHugeBuf b;
+            CHECK(cache.acquire_buf(10 * MiB, b));
+            cache.commit(base_toks, pic_a, {4999}, std::move(b), 10 * MiB, false, 950);
+        }
+        auto ext_toks = make_toks(95, 6000);
+        {
+            KvHostCache::ScopedSupersede guard(cache, ext_toks, pic_a);
+            CHECK(!cache.entry(0).superseded);  // pic_b untouched
+            CHECK(cache.entry(1).superseded);   // pic_a marked
+            PinnedHugeBuf b;
+            CHECK(cache.acquire_buf(10 * MiB, b));
+            cache.commit(ext_toks, pic_a, {5999}, std::move(b), 10 * MiB, false, 952);
+        }
+        size_t len = 0;
+        auto pr_b = make_toks(95, 5100);
+        CHECK(cache.pick(pr_b, pic_b, 0, len) != SIZE_MAX && len == 5000u);
+        cache.clear();
+        CHECK(pinned.empty());
+    }
+}
+
 int main() {
     test_budget_clamp();
     test_multimodal_prefix_cap();
     test_pinned_huge_buf();
     test_kv_host_cache_lifecycle();
+    test_four_tier_eviction_and_slab_reuse();
     test_swa_boundaries();
     test_weighted_numa_slabs();
     std::printf("ds4_kv_host_pool_test: ALL PASS\n");

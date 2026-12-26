@@ -895,6 +895,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         const auto sp = to_slot_pics(held);
         if (kv_host_cache.has_exact(t, sp, (int64_t) cur_rid)) return;
         const size_t need = m.slot_bytes(-1, sp.size());
+        strata::ds4::KvHostCache::ScopedSupersede sup_guard(kv_host_cache, t, sp);
         strata::ds4::PinnedHugeBuf buf;
         if (!kv_host_cache.acquire_buf(need, buf)) return;
         const double tp0 = now_ms();
@@ -947,7 +948,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
         const double ms = now_ms() - tr0;
         whole = (len == whole_len);
-        kv_host_cache.touch(best, (int64_t) rid);
+        kv_host_cache.mark_outdated(best, (int64_t) rid);
         std::fprintf(stderr,
                      "ds4: host KV L2 restored %zu/%zu tok (%zu pics, %.1f MB in %.1f ms, %.1f GB/s, %s); %zu new tok\n",
                      len, whole_len, restored_pics.size(), (double) used_b / 1e6, ms,
@@ -964,6 +965,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         std::shared_ptr<std::vector<uint8_t>> data;   // the RAM slot's bytes (null: a file slot)
         std::vector<int64_t> cks;                     // the positions short of its end it can be taken back at
         bool closed = false;                          // closed session: evicted before active sessions under pressure
+        bool stale = false;                           // outdated turn restored onto GPU: evicted before active sessions
+    };
+    const auto slot_evict_before = [](const Slot& a, const Slot& b) -> bool {
+        const int ta = a.closed ? 0 : (a.stale ? 1 : 2);
+        const int tb = b.closed ? 0 : (b.stale ? 1 : 2);
+        return ta != tb ? (ta < tb) : (a.used < b.used);
     };
     std::vector<Slot> slots;
     uint64_t slot_clock = 0, slot_seq = 0;
@@ -1030,7 +1037,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             size_t lru = SIZE_MAX;
             for (size_t i = 0; i < slots.size(); ++i)
                 if (!slots[i].data && slots[i].path != keep &&
-                    (lru == SIZE_MAX || (slots[i].closed != slots[lru].closed ? slots[i].closed : slots[i].used < slots[lru].used)))
+                    (lru == SIZE_MAX || slot_evict_before(slots[i], slots[lru])))
                     lru = i;
             if (lru == SIZE_MAX) break;
             slot_drop(lru);
@@ -1090,15 +1097,24 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         std::string e;
         const uint64_t bytes = m.slot_save(*buf, e);   // (a state unchanged since it was taken refuses here: nothing
         if (bytes == 0) {                             // changes, its slot stays)
-            if (e != "it is already set aside")
+            if (e == "it is already set aside") {
+                for (Slot& sl : slots) {
+                    if (sl.tokens == t) {
+                        sl.stale = false;
+                        sl.closed = false;
+                        sl.used = ++slot_clock;
+                    }
+                }
+            } else {
                 std::fprintf(stderr, "ds4 slots: setting the conversation aside failed (%s) - it is read from token 0 "
                                      "when it comes back\n", e.c_str());
+            }
             return;
         }
         for (size_t i = slots.size(); i-- > 0;)   // an earlier state of this conversation is superseded
             if (slots[i].tokens.size() <= t.size() && std::equal(slots[i].tokens.begin(), slots[i].tokens.end(), t.begin()))
                 slot_drop(i);
-        slots.push_back({t, "", bytes, ++slot_clock, nullptr, m.check_positions()});
+        slots.push_back({t, "", bytes, ++slot_clock, nullptr, m.check_positions(), false, false});
         slots.back().data = buf;
         while (true) {   // past the cap: the least recently used conversation in RAM to the folder, or gone
             int ram = 0, disk = 0;
@@ -1107,7 +1123,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             size_t lru = SIZE_MAX;
             for (size_t i = 0; i < slots.size(); ++i)
                 if (slots[i].data &&
-                    (lru == SIZE_MAX || (slots[i].closed != slots[lru].closed ? slots[i].closed : slots[i].used < slots[lru].used)))
+                    (lru == SIZE_MAX || slot_evict_before(slots[i], slots[lru])))
                     lru = i;
             if (lru == SIZE_MAX) break;
             if (!slot_write_file(slots[lru])) slot_drop(lru);
@@ -1169,6 +1185,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         whole = len == whole_len;
         slots[best].used = ++slot_clock;
         slots[best].closed = false;
+        slots[best].stale = true;
         if (!ram) {   // its age counts from its last use (a file slot's only)
             std::error_code ec;
             fs::last_write_time(meta_of(slots[best].path), fs::file_time_type::clock::now(), ec);
@@ -1317,7 +1334,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             uint64_t total = 0;
             for (auto& fd : found) {
                 total += fd.bytes;
-                slots.push_back({std::move(fd.toks), fd.bin, fd.bytes, ++slot_clock, nullptr, std::move(fd.cks)});
+                slots.push_back({std::move(fd.toks), fd.bin, fd.bytes, ++slot_clock, nullptr, std::move(fd.cks), false, false});
             }
             std::string msg = "folder " + slot_dir.string() + ": " + std::to_string(slots.size()) +
                               " conversation(s) kept from earlier runs (" + gb(total) + ")";

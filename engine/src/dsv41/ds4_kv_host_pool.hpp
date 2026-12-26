@@ -755,6 +755,8 @@ public:
         uint64_t clock = 0;
         int64_t last_rid = -1;
         bool closed = false;
+        bool stale = false;       // outdated turn restored onto GPU: evict before unrelated active entries
+        bool superseded = false;  // transient tier-0 mark while parking a newer turn of the same conversation
     };
 
     struct Stats {
@@ -762,10 +764,25 @@ public:
         uint64_t hits = 0;
         uint64_t evictions = 0;
         uint64_t slab_reuses = 0;
+        uint64_t direct_victim_reuses = 0;
         uint64_t slab_allocs = 0;
         uint64_t pin_failures = 0;
         uint64_t dedup_skips = 0;
     };
+
+    // 4-tier eviction priority: Superseded (0) -> Closed (1) -> Outdated/stale (2) -> Active (3).
+    static int eviction_tier(const Entry& e) {
+        if (e.superseded) return 0;
+        if (e.closed) return 1;
+        if (e.stale) return 2;
+        return 3;
+    }
+
+    static bool is_better_victim(const Entry& a, const Entry& b) {
+        const int ta = eviction_tier(a);
+        const int tb = eviction_tier(b);
+        return ta != tb ? (ta < tb) : (a.clock < b.clock);
+    }
 
     KvHostCache() = default;
     ~KvHostCache() { clear(); }
@@ -805,12 +822,15 @@ public:
         free_alloc_bytes_ = 0;
     }
 
-    // True if an identical (tokens, pics) state is already cached (bumps clock & skips redundant D2H).
+    // True if an identical (tokens, pics) state is already cached (bumps clock, restores active status, skips D2H).
     bool has_exact(const std::vector<int32_t>& tokens, const std::vector<SlotPic>& pics, int64_t last_rid = -1) {
         for (Entry& e : entries_) {
             if (e.tokens.size() == tokens.size() && e.pics.size() == pics.size() &&
                 multimodal_prefix_cap(e.tokens, e.pics, tokens, pics, tokens.size()) == tokens.size()) {
                 e.clock = ++clock_;
+                e.stale = false;
+                e.closed = false;
+                e.superseded = false;
                 if (last_rid >= 0) e.last_rid = last_rid;
                 ++stats_.dedup_skips;
                 return true;
@@ -819,8 +839,43 @@ public:
         return false;
     }
 
+    // Non-destructively mark same-conversation strict-prefix entries as tier-0 Superseded before
+    // acquire_buf() so full-budget parking evicts/reuses the conversation's own earlier turn first.
+    // Call clear_superseded() (or use ScopedSupersede) so entries stay intact if save fails.
+    size_t mark_superseded_for(const std::vector<int32_t>& tokens, const std::vector<SlotPic>& pics) {
+        size_t n = 0;
+        for (Entry& e : entries_) {
+            if (!e.tokens.empty() && e.tokens.size() <= tokens.size()) {
+                const size_t c = multimodal_prefix_cap(e.tokens, e.pics, tokens, pics, e.tokens.size());
+                if (c == e.tokens.size()) {
+                    if (!e.superseded) ++n;
+                    e.superseded = true;
+                }
+            }
+        }
+        return n;
+    }
+
+    void clear_superseded() {
+        for (Entry& e : entries_) e.superseded = false;
+    }
+
+    struct ScopedSupersede {
+        KvHostCache* cache = nullptr;
+        ScopedSupersede(KvHostCache& c, const std::vector<int32_t>& tokens, const std::vector<SlotPic>& pics)
+            : cache(&c) {
+            cache->mark_superseded_for(tokens, pics);
+        }
+        ~ScopedSupersede() {
+            if (cache != nullptr) cache->clear_superseded();
+        }
+        ScopedSupersede(const ScopedSupersede&) = delete;
+        ScopedSupersede& operator=(const ScopedSupersede&) = delete;
+    };
+
     // Acquire a pinned hugepage buffer of at least `need_bytes` (reusing free-list when possible,
-    // evicting free/closed/LRU entries as needed so total_alloc_bytes() + cap <= budget_bytes_).
+    // evicting free-list then 4-tier victims so total_alloc_bytes() + cap <= budget_bytes_, and
+    // directly reusing a matching-bucket victim slab without unpin/remap churn).
     bool acquire_buf(size_t need_bytes, PinnedHugeBuf& out) {
         if (budget_bytes_ == 0 || need_bytes == 0) return false;
         const size_t rounded = PinnedHugeBuf::round_huge(need_bytes);
@@ -844,8 +899,16 @@ public:
             return true;
         }
 
-        // 2. Make room inside budget_bytes_ (free-list oldest first, then closed LRU, then active LRU).
-        if (!ensure_room(bucket)) return false;
+        // 2. Make room inside budget_bytes_ (free-list oldest first, then 4-tier victim order);
+        //    directly steal a matching-bucket victim slab to avoid unpin/munmap/mmap/mbind/pin churn.
+        PinnedHugeBuf stolen;
+        if (!ensure_room(bucket, need_bytes, &stolen)) return false;
+        if (stolen.ptr != nullptr) {
+            out = std::move(stolen);
+            ++stats_.slab_reuses;
+            ++stats_.direct_victim_reuses;
+            return true;
+        }
 
         PinnedHugeBuf fresh;
         if (!fresh.allocate(bucket, pin_fn_)) return false;
@@ -892,6 +955,7 @@ public:
         while (!entries_.empty() && live_alloc_bytes_ + free_alloc_bytes_ + cap > budget_bytes_) {
             evict_one(/*recycle=*/false);
         }
+        clear_superseded();
         if (live_alloc_bytes_ + cap > budget_bytes_) {
             buf.release(unpin_fn_);
             return;
@@ -905,6 +969,8 @@ public:
         ent.clock = ++clock_;
         ent.last_rid = last_rid;
         ent.closed = closed;
+        ent.stale = false;
+        ent.superseded = false;
         live_alloc_bytes_ += cap;
         entries_.push_back(std::move(ent));
         ++stats_.saves;
@@ -952,6 +1018,18 @@ public:
         if (idx < entries_.size()) {
             entries_[idx].clock = ++clock_;
             entries_[idx].closed = false;
+            if (last_rid >= 0) entries_[idx].last_rid = last_rid;
+            ++stats_.hits;
+        }
+    }
+
+    // Record a restore onto a live GPU slot: this host copy is now an older/outdated turn
+    // (tier 2) and leaves host RAM before unrelated active parked entries under pressure.
+    void mark_outdated(size_t idx, int64_t last_rid = -1) {
+        if (idx < entries_.size()) {
+            entries_[idx].clock = ++clock_;
+            entries_[idx].closed = false;
+            entries_[idx].stale = true;
             if (last_rid >= 0) entries_[idx].last_rid = last_rid;
             ++stats_.hits;
         }
@@ -1013,25 +1091,45 @@ private:
         }
     }
 
-    bool evict_one(bool recycle) {
-        if (entries_.empty()) return false;
+    size_t pick_victim() const {
+        if (entries_.empty()) return SIZE_MAX;
         size_t vic = 0;
         for (size_t i = 1; i < entries_.size(); ++i) {
-            const Entry& a = entries_[i];
-            const Entry& b = entries_[vic];
-            if (a.closed != b.closed ? a.closed : a.clock < b.clock) vic = i;
+            if (is_better_victim(entries_[i], entries_[vic])) vic = i;
         }
+        return vic;
+    }
+
+    bool evict_one(bool recycle) {
+        const size_t vic = pick_victim();
+        if (vic == SIZE_MAX) return false;
         drop_entry(vic, recycle);
         ++stats_.evictions;
         return true;
     }
 
-    bool ensure_room(size_t need_cap) {
+    bool ensure_room(size_t need_cap, size_t min_bytes = 0, PinnedHugeBuf* stolen = nullptr) {
         while (!free_list_.empty() && live_alloc_bytes_ + free_alloc_bytes_ + need_cap > budget_bytes_) {
             drop_oldest_free();
         }
+        const size_t max_steal = (need_cap <= std::numeric_limits<size_t>::max() - (need_cap >> 1))
+                                     ? (need_cap + (need_cap >> 1))
+                                     : std::numeric_limits<size_t>::max();
         while (!entries_.empty() && live_alloc_bytes_ + free_alloc_bytes_ + need_cap > budget_bytes_) {
-            evict_one(/*recycle=*/false);
+            const size_t vic = pick_victim();
+            if (vic == SIZE_MAX) break;
+            if (stolen != nullptr && stolen->ptr == nullptr && min_bytes > 0) {
+                const size_t vc = entries_[vic].buf.cap;
+                if (vc >= min_bytes && vc <= max_steal) {
+                    live_alloc_bytes_ -= vc;
+                    *stolen = std::move(entries_[vic].buf);
+                    entries_.erase(entries_.begin() + (ptrdiff_t) vic);
+                    ++stats_.evictions;
+                    return true;
+                }
+            }
+            drop_entry(vic, /*recycle=*/false);
+            ++stats_.evictions;
         }
         return live_alloc_bytes_ + free_alloc_bytes_ + need_cap <= budget_bytes_;
     }
