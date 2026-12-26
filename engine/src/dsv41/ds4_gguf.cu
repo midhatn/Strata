@@ -3,6 +3,7 @@
 // src/ds4/ds4_gguf.cu - a GGUF's BF16 matrices and MXFP4 experts on the device (see ds4_gguf.cuh).
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_gguf.cuh"
+#include "ds4_bsoa_s22.hpp"
 #if defined(STRATA_METAL)
 #include <ds4_metal_host.h>
 #endif
@@ -3527,6 +3528,74 @@ repack_iq2xxs_bsoa_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__
     }
 }
 
+__global__ void __launch_bounds__(256)
+repack_iq1m_bsoa_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int N, int nb) {
+    const size_t total = (size_t) N * (size_t) nb;
+    uint8_t* dst_qs = dst;
+    uint8_t* dst_qh = dst + total * 32u;
+    uint8_t* dst_sc = dst + total * 48u;
+    for (size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (size_t) gridDim.x * blockDim.x) {
+        const size_t ibs = idx / (size_t) N;
+        const size_t nr  = idx - ibs * (size_t) N;
+        const uint8_t* p = src + (nr * (size_t) nb + ibs) * 56u;
+        uint4 q0, q1, qh;
+        uint2 sc;
+        uint8_t* b0 = reinterpret_cast<uint8_t*>(&q0);
+        uint8_t* b1 = reinterpret_cast<uint8_t*>(&q1);
+        uint8_t* bh = reinterpret_cast<uint8_t*>(&qh);
+        uint8_t* bs = reinterpret_cast<uint8_t*>(&sc);
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            b0[i] = p[i];
+            b1[i] = p[16 + i];
+            bh[i] = p[32 + i];
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) bs[i] = p[48 + i];
+        *reinterpret_cast<uint4*>(dst_qs + ((ibs * 2u + 0u) * (size_t) N + nr) * 16u) = q0;
+        *reinterpret_cast<uint4*>(dst_qs + ((ibs * 2u + 1u) * (size_t) N + nr) * 16u) = q1;
+        *reinterpret_cast<uint4*>(dst_qh + idx * 16u) = qh;
+        *reinterpret_cast<uint2*>(dst_sc + idx * 8u)  = sc;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+repack_iq2s_bsoa_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int N, int nb) {
+    const size_t total = (size_t) N * (size_t) nb;
+    uint8_t*  dst_qs   = dst;
+    uint8_t*  dst_qhsc = dst + total * 64u;
+    uint16_t* dst_d    = reinterpret_cast<uint16_t*>(dst + total * 80u);
+    for (size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (size_t) gridDim.x * blockDim.x) {
+        const size_t ibs = idx / (size_t) N;
+        const size_t nr  = idx - ibs * (size_t) N;
+        const uint8_t* p = src + (nr * (size_t) nb + ibs) * 82u;
+        dst_d[idx] = (uint16_t) p[0] | ((uint16_t) p[1] << 8);
+#pragma unroll
+        for (int ch = 0; ch < 4; ++ch) {
+            uint4 q;
+            uint8_t* b = reinterpret_cast<uint8_t*>(&q);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                b[i]      = p[2  + ch * 8 + i];
+                b[4 + i]  = p[34 + ch * 8 + i];
+                b[8 + i]  = p[2  + ch * 8 + 4 + i];
+                b[12 + i] = p[34 + ch * 8 + 4 + i];
+            }
+            *reinterpret_cast<uint4*>(dst_qs + ((ibs * 4u + (size_t) ch) * (size_t) N + nr) * 16u) = q;
+        }
+        uint4 hs;
+        uint8_t* h = reinterpret_cast<uint8_t*>(&hs);
+#pragma unroll
+        for (int ch = 0; ch < 4; ++ch) {
+            h[ch * 4 + 0] = p[66 + ch * 2 + 0];
+            h[ch * 4 + 1] = p[74 + ch * 2 + 0];
+            h[ch * 4 + 2] = p[66 + ch * 2 + 1];
+            h[ch * 4 + 3] = p[74 + ch * 2 + 1];
+        }
+        *reinterpret_cast<uint4*>(dst_qhsc + idx * 16u) = hs;
+    }
+}
+
 struct RepackBuf {
     uint8_t* ptr = nullptr;
     size_t cap = 0;
@@ -3585,11 +3654,9 @@ int bsoa_eligible_mask(const x3::ExpertLayout& l, int n_embd, int n_ff, size_t b
     }
     int mask = 0;
     const int t0 = expert_type(l, 0), t1 = expert_type(l, 1), t2 = expert_type(l, 2);
-    auto iq_ok = [](int ty, int n, int k, size_t off) -> bool {
-        if (ty != iq::kIQ1_S && ty != iq::kIQ2_XXS) return false;
-        if ((off & 15u) != 0u || (n % 64) != 0 || (k % 256) != 0) return false;
-        const size_t nb = (size_t) (k / 256);
-        return (((size_t) n * nb) & 7u) == 0u;
+    const bool iq2s_iq1m_on = bsoa_s22::iq2s_iq1m_enabled();
+    auto iq_ok = [iq2s_iq1m_on](int ty, int n, int k, size_t off) -> bool {
+        return bsoa_s22::iq_role_eligible(ty, n, k, off, iq2s_iq1m_on);
     };
     if (t0 == t1 && iq_ok(t0, n_ff, n_embd, l.trellis[0]) && iq_ok(t1, n_ff, n_embd, l.trellis[1]))
         mask |= 3;
@@ -3623,6 +3690,8 @@ bool repack_soa_mxfp4_host(const uint8_t* src_aos, uint8_t* dst_soa, int n, int 
 
 bool repack_soa_iq_host(int type, const uint8_t* src_aos, uint8_t* dst_soa, int n, int k) {
     if (src_aos == nullptr || dst_soa == nullptr || n <= 0 || k <= 0 || (k % 256) != 0) return false;
+    if (type == iq::kIQ1_M) return bsoa_s22::repack_iq1m_bsoa_host(src_aos, dst_soa, n, k);
+    if (type == iq::kIQ2_S) return bsoa_s22::repack_iq2s_bsoa_host(src_aos, dst_soa, n, k);
     if (type != iq::kIQ1_S && type != iq::kIQ2_XXS) return false;
     const int nb = k / 256;
     const size_t total = (size_t) n * (size_t) nb;
@@ -3720,10 +3789,18 @@ bool repack_expert_soa_device(const x3::ExpertLayout& l, int n_embd, int n_ff,
             const int nb = k / 256;
             const unsigned blks = (unsigned) std::min<size_t>(((size_t) n * nb + 255u) / 256u, 4096u);
             strata_ds4_launch(bsoa_mx::repack_iq1s_bsoa_kernel, blks, 256, 0, cs, p, tmp, n, nb);
+        } else if (ty == iq::kIQ1_M) {
+            const int nb = k / 256;
+            const unsigned blks = (unsigned) std::min<size_t>(((size_t) n * nb + 255u) / 256u, 4096u);
+            strata_ds4_launch(bsoa_mx::repack_iq1m_bsoa_kernel, blks, 256, 0, cs, p, tmp, n, nb);
         } else if (ty == iq::kIQ2_XXS) {
             const int nb = k / 256;
             const unsigned blks = (unsigned) std::min<size_t>(((size_t) n * nb + 255u) / 256u, 4096u);
             strata_ds4_launch(bsoa_mx::repack_iq2xxs_bsoa_kernel, blks, 256, 0, cs, p, tmp, n, nb);
+        } else if (ty == iq::kIQ2_S) {
+            const int nb = k / 256;
+            const unsigned blks = (unsigned) std::min<size_t>(((size_t) n * nb + 255u) / 256u, 4096u);
+            strata_ds4_launch(bsoa_mx::repack_iq2s_bsoa_kernel, blks, 256, 0, cs, p, tmp, n, nb);
         } else {
             return false;
         }
@@ -3932,8 +4009,9 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
             ia.h16_io = false;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
             if (bsoa_mx::dev_supported()) {
-                gu_bsoa = ((bmask & 3) == 3) && (ia.tg == iq::kIQ1_S || ia.tg == iq::kIQ2_XXS);
-                dn_bsoa = ((bmask & 4) != 0) && (ia.td == iq::kIQ1_S || ia.td == iq::kIQ2_XXS);
+                const bool iq_ext = bsoa_s22::iq2s_iq1m_enabled();
+                gu_bsoa = ((bmask & 3) == 3) && bsoa_s22::iq_type_eligible(ia.tg, iq_ext);
+                dn_bsoa = ((bmask & 4) != 0) && bsoa_s22::iq_type_eligible(ia.td, iq_ext);
             }
 #endif
         }

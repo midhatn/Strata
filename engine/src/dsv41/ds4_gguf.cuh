@@ -94,7 +94,9 @@ void act_q8k(const float* x, int rows, int k, int8_t* q, float* d, cudaStream_t 
 /// expert roles stored in 0-VRAM Block-Major [nb][N] SoA layout:
 ///   - MXFP4 (17 B/32w): qs[nb][N][16] + e[nb][N] (exact same byte count as AoS).
 ///   - IQ1_S (50 B/256w): qs[2*nb][N][16] + qh[nb][N][16] + d[nb][N] (exact same byte count).
+///   - IQ1_M (56 B/256w): qs[2*nb][N][16] + qh[nb][N][16] + sc[nb][N][8] (exact same byte count).
 ///   - IQ2_XXS (66 B/256w): qs[4*nb][N][16] + d[nb][N] (exact same byte count).
+///   - IQ2_S (82 B/256w): qs_sg[4*nb][N][16] + qhsc[nb][N][16] + d[nb][N] (exact same byte count).
 /// Default cb == 2 has (cb & kBsoaMask) == 0, preserving 100% AoS backward compatibility.
 constexpr int kBsoaRole0 = 0x100;   // gate
 constexpr int kBsoaRole1 = 0x200;   // up
@@ -112,7 +114,7 @@ inline void clear_bsoa(x3::ExpertLayout& l) { l.cb &= ~kBsoaMask; }
 bool bsoa_enabled();
 /// Returns the 3-bit role mask (bit r = role r eligible) for an expert blob of dimensions (n_embd, n_ff).
 /// Requires DS4_BSOA!=0, supported device, 16-byte aligned role offsets/blob_bytes, and eligible types
-/// (MXFP4, IQ1_S, IQ2_XXS); gate and up are enabled together as a pair (bits 0|1).
+/// (MXFP4, IQ1_S, IQ1_M, IQ2_XXS, IQ2_S); gate and up are enabled together as a pair (bits 0|1).
 int bsoa_eligible_mask(const x3::ExpertLayout& l, int n_embd, int n_ff, size_t blob_bytes);
 
 /// Host-side 0-VRAM Block-Major [nb][N] SoA repack (thread-safe, zero GPU memory).
