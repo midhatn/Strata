@@ -6663,9 +6663,17 @@ struct Model::Impl {
                         return true;
                     };
                     if (!alloc_p2p(G.ar, p2p_req, true)) return false;
-                    if (chunk > 0 && !alloc_p2p(G.arb, p2p_req, !borrow_all_on())) return false;
+                    const auto prefill_ar_plan = strata::ds4::nvl::plan_prefill_ar_vram(
+                        G.arb.nm, G.p2p_ok, p2p_req, borrow_all_on(), prefill_ar_pull_setting(),
+                        chunk, g.dim, G.arb.slots);
+                    if (chunk > 0 && !alloc_p2p(G.arb, p2p_req, prefill_ar_plan.alloc_arb_p2p_data)) return false;
                     std::fprintf(stderr, "ds4: DS4_AR_P2P: CUDA%d<->CUDA%d direct NVLink P2P all-reduce enabled (mode=%d)\n",
                                  d0.id, d1.id, p2p_req);
+                    if (chunk > 0 && prefill_ar_plan.saved_bytes_per_gpu > 0u) {
+                        std::fprintf(stderr,
+                                     "ds4: DS4_PREFILL_AR_PULL=1: CUDA%d<->CUDA%d zero-staging prefill AR+hc_post active (reclaimed %.1f MiB/GPU VRAM)\n",
+                                     d0.id, d1.id, (double) prefill_ar_plan.saved_bytes_per_gpu / (1024.0 * 1024.0));
+                    }
                 }
             }
 #endif
@@ -7539,6 +7547,13 @@ struct Model::Impl {
         }();
         return on;
     }
+    static bool prefill_ar_pull_setting() {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        return strata::ds4::nvl::prefill_ar_pull_enabled();
+#else
+        return false;
+#endif
+    }
     static bool ffn_graph_setting() {
         static const bool on = [] {
             const char* e = std::getenv("DS4_FFN_GRAPH");
@@ -7806,7 +7821,7 @@ struct Model::Impl {
     size_t p2p_arb_bytes(const Chunk& c, int C) const {
         if (c.dev < 0 || (size_t) c.dev >= devs.size()) return 0;
         const ArGroup& ab = groups[(size_t) devs[(size_t) c.dev].grp].arb;
-        if (ab.nm != 2 || ab.p2p_mode <= 0) return 0;
+        if (ab.nm != 2 || ab.p2p_mode <= 0 || prefill_ar_pull_setting()) return 0;
         return align256((size_t) ab.slots * (size_t) C * (size_t) g.dim * sizeof(float));
     }
     size_t iq_light_bytes() const {
@@ -8083,7 +8098,8 @@ struct Model::Impl {
                 if (!dalloc(d, c.own, lay_chunk(c, chunk, nullptr, part), err)) return false;
                 lay_chunk(c, chunk, c.own, part);
                 ArGroup& ab = groups[(size_t) d.grp].arb;
-                if (borrow_all_on() && ab.nm == 2 && ab.p2p_mode > 0 && ab.p2p_data[d.mi] == nullptr) {
+                if (borrow_all_on() && !prefill_ar_pull_setting() && ab.nm == 2 && ab.p2p_mode > 0 &&
+                    ab.p2p_data[d.mi] == nullptr) {
                     if (!dalloc(d, ab.p2p_data[d.mi], (size_t) ab.slots * ab.stride, err)) return false;
                 }
             }
@@ -22366,6 +22382,61 @@ struct Model::Impl {
         const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn;
         const ArGroup& ab = groups[(size_t) L0.grp].arb;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
+        const bool prefill_ar_pull = prefill_ar_pull_setting() && nm == 2 && ab.p2p_mode > 0 && ab.slots >= 2 &&
+                                     ab.p2p_flags[0] != nullptr && ab.p2p_flags[1] != nullptr;
+        Chunk* peer_c = nullptr;
+        if (nm == 2) {
+            const size_t pdi = (size_t) member(L0, 1 - mi).dev;
+            if (pdi < chunks.size() && chunks[pdi]) peer_c = chunks[pdi].get();
+        }
+        auto can_chunk_shard_pull = [&](const float* my_buf, const float* peer_buf, int rows, int total_cols,
+                                        int own_off) -> bool {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            if (!prefill_ar_pull || my_buf == nullptr || peer_buf == nullptr || (total_cols & 1) != 0) return false;
+            const int half_cols = total_cols / 2;
+            const int peer_off = (1 - mi) * half_cols;
+            const bool aligned16 = ((((uintptr_t) my_buf | (uintptr_t) peer_buf) & 15u) == 0u);
+            return strata::ds4::nvl::can_use_shard_exchange(
+                ab.nm, ab.p2p_mode, ab.slots, true, d.xcnt != nullptr, true,
+                rows, total_cols, own_off, peer_off, half_cols, aligned16);
+#else
+            (void) my_buf; (void) peer_buf; (void) rows; (void) total_cols; (void) own_off;
+            return false;
+#endif
+        };
+        auto exec_chunk_shard_pull = [&](float* my_buf, const float* peer_buf, int rows, int total_cols,
+                                         int own_off) -> bool {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            const int half_cols = total_cols / 2;
+            const int peer_off = (1 - mi) * half_cols;
+            const unsigned sq_ar = ++c.arb_seq;
+            return strata::ds4::nvl::allreduce_shard_pull(
+                my_buf, peer_buf, rows, total_cols, own_off, peer_off, half_cols, ab, mi, sq_ar, d.xcnt, s);
+#else
+            (void) my_buf; (void) peer_buf; (void) rows; (void) total_cols; (void) own_off;
+            return false;
+#endif
+        };
+        auto chunk_ar_hc_post = [&](float* my_acc, const float* peer_acc, float* h_ptr, const float* post_ptr,
+                                    const float* comb_ptr, int n_tok) {
+            bool fused_done = false;
+            if (nm > 1) {
+                const unsigned sq_ar = ++c.arb_seq;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                if (prefill_ar_pull && peer_acc != nullptr) {
+                    const HcPost hp{h_ptr, post_ptr, comb_ptr, D, H, h_ptr};
+                    fused_done = strata::ds4::nvl::allreduce_pull_post_prefill(
+                        my_acc, peer_acc, (size_t) n_tok * (size_t) D, ab, mi, sq_ar, d.xcnt, s, hp);
+                }
+#else
+                (void) peer_acc;
+#endif
+                if (!fused_done) allreduce(my_acc, n_tok * D, ab, mi, sq_ar, d.xcnt, s);
+            }
+            if (!fused_done) hc_post_inplace(my_acc, h_ptr, post_ptr, comb_ptr, D, H, n_tok, s);
+        };
+        (void) prefill_ar_pull;
+        (void) peer_c;
         // Engram, in slabs of 256 tokens
         if (l.eg >= 0) {
             const int cols = (pk.eg_ngram - 1) * pk.eg_heads, ehd = pk.eg_hd;
@@ -22409,10 +22480,21 @@ struct Model::Impl {
                 engram_dequant_tok(c.eg_rows + (size_t) s0 * per, per, cols, ns, ehd, c.eg_x, s, (int) eg_fmt[(size_t) l.eg], eg_rb);
                 x3::rows_f16(c.eg_x, cols * ehd, nullptr, ns, cols * ehd, c.eg_x16, s);
                 if (l.eg_sharded) {
-                    CK(cudaMemsetAsync(c.eg_kv, 0, (size_t) ns * (size_t) (H + 1) * (size_t) D * sizeof(float), s));
-                    if (!gemm(d, c, l.eg_wkv, c.eg_x16, cols * ehd, ns, c.eg_kv + l.eg_wkv_off, (H + 1) * D, 0.0f, err, eg_w16_p))
+                    const int eg_cols = (H + 1) * D;
+                    const float* peer_eg_kv = peer_c != nullptr ? peer_c->eg_kv : nullptr;
+                    const bool pull_eg = can_chunk_shard_pull(c.eg_kv, peer_eg_kv, ns, eg_cols, l.eg_wkv_off);
+                    if (!pull_eg)
+                        CK(cudaMemsetAsync(c.eg_kv, 0, (size_t) ns * (size_t) eg_cols * sizeof(float), s));
+                    if (!gemm(d, c, l.eg_wkv, c.eg_x16, cols * ehd, ns, c.eg_kv + l.eg_wkv_off, eg_cols, 0.0f, err, eg_w16_p))
                         return false;
-                    allreduce_chunks(c.eg_kv, (size_t) ns * (size_t) (H + 1) * (size_t) D, ab, mi, c.arb_seq, d.xcnt, s);
+                    if (pull_eg) {
+                        if (!exec_chunk_shard_pull(c.eg_kv, peer_eg_kv, ns, eg_cols, l.eg_wkv_off)) {
+                            err = "s22 prefill eg_kv shard pull failed";
+                            return false;
+                        }
+                    } else {
+                        allreduce_chunks(c.eg_kv, (size_t) ns * (size_t) eg_cols, ab, mi, c.arb_seq, d.xcnt, s);
+                    }
                 } else {
                     if (!gemm(d, c, l.eg_wkv, c.eg_x16, cols * ehd, ns, c.eg_kv, (H + 1) * D, 0.0f, err, eg_w16_p)) return false;
                 }
@@ -22481,6 +22563,10 @@ struct Model::Impl {
                 float* qr_s = c.qr + (size_t) ro * g.q_lora;
                 float* kvr_s = c.kvr + (size_t) ro * HD;
                 const uint16_t* x16_s = c.x16 + (size_t) ro * D;
+                const float* peer_qr_tbo = peer_c != nullptr ? peer_c->qr : nullptr;
+                const float* peer_kvr_tbo = peer_c != nullptr ? peer_c->kvr : nullptr;
+                const bool pull_wqa_tbo = !fused_qk && l.wqa_sharded && can_chunk_shard_pull(c.qr, peer_qr_tbo, T, g.q_lora, l.wqa_off);
+                const bool pull_wkv_tbo = !fused_qk && l.wkv_sharded && can_chunk_shard_pull(c.kvr, peer_kvr_tbo, T, HD, l.wkv_off);
                 if (fused_qk) {
                     if (!gemm(d, c, l.wq_a, x16_s, D, nr, l.wqa_sharded ? qr_s + l.wqa_off : qr_s, g.q_lora, 0.0f, err))
                         return false;
@@ -22488,13 +22574,15 @@ struct Model::Impl {
                         return false;
                 } else {
                     if (l.wqa_sharded) {
-                        CK(cudaMemsetAsync(qr_s, 0, (size_t) nr * (size_t) g.q_lora * sizeof(float), s));
+                        if (!pull_wqa_tbo)
+                            CK(cudaMemsetAsync(qr_s, 0, (size_t) nr * (size_t) g.q_lora * sizeof(float), s));
                         if (!gemm(d, c, l.wq_a, x16_s, D, nr, qr_s + l.wqa_off, g.q_lora, 0.0f, err)) return false;
                     } else {
                         if (!gemm(d, c, l.wq_a, x16_s, D, nr, qr_s, g.q_lora, 0.0f, err)) return false;
                     }
                     if (l.wkv_sharded) {
-                        CK(cudaMemsetAsync(kvr_s, 0, (size_t) nr * (size_t) HD * sizeof(float), s));
+                        if (!pull_wkv_tbo)
+                            CK(cudaMemsetAsync(kvr_s, 0, (size_t) nr * (size_t) HD * sizeof(float), s));
                         if (!gemm(d, c, l.wkv, x16_s, D, nr, kvr_s + l.wkv_off, HD, 0.0f, err)) return false;
                     } else {
                         if (!gemm(d, c, l.wkv, x16_s, D, nr, kvr_s, HD, 0.0f, err)) return false;
@@ -22513,8 +22601,28 @@ struct Model::Impl {
             if (fused_qk) {
                 s16_wqa_wkv_chunk_exchange(d, c, l, mi, T, s);
             } else {
-                if (l.wqa_sharded) allreduce_chunks(c.qr, (size_t) T * (size_t) g.q_lora, ab, mi, c.arb_seq, d.xcnt, s);
-                if (l.wkv_sharded) allreduce_chunks(c.kvr, (size_t) T * (size_t) HD, ab, mi, c.arb_seq, d.xcnt, s);
+                const float* peer_qr_tbo = peer_c != nullptr ? peer_c->qr : nullptr;
+                const float* peer_kvr_tbo = peer_c != nullptr ? peer_c->kvr : nullptr;
+                if (l.wqa_sharded) {
+                    if (can_chunk_shard_pull(c.qr, peer_qr_tbo, T, g.q_lora, l.wqa_off)) {
+                        if (!exec_chunk_shard_pull(c.qr, peer_qr_tbo, T, g.q_lora, l.wqa_off)) {
+                            err = "s22 prefill wqa tbo shard pull failed";
+                            return false;
+                        }
+                    } else {
+                        allreduce_chunks(c.qr, (size_t) T * (size_t) g.q_lora, ab, mi, c.arb_seq, d.xcnt, s);
+                    }
+                }
+                if (l.wkv_sharded) {
+                    if (can_chunk_shard_pull(c.kvr, peer_kvr_tbo, T, HD, l.wkv_off)) {
+                        if (!exec_chunk_shard_pull(c.kvr, peer_kvr_tbo, T, HD, l.wkv_off)) {
+                            err = "s22 prefill wkv tbo shard pull failed";
+                            return false;
+                        }
+                    } else {
+                        allreduce_chunks(c.kvr, (size_t) T * (size_t) HD, ab, mi, c.arb_seq, d.xcnt, s);
+                    }
+                }
             }
         } else {
             bool x16_done = false;
@@ -22584,16 +22692,36 @@ struct Model::Impl {
                     s16_wqa_wkv_chunk_exchange(d, c, l, mi, T, s);
                 } else {
                     if (l.wqa_sharded) {
-                        CK(cudaMemsetAsync(c.qr, 0, (size_t) T * (size_t) g.q_lora * sizeof(float), s));
+                        const float* peer_qr = peer_c != nullptr ? peer_c->qr : nullptr;
+                        const bool pull_wqa = can_chunk_shard_pull(c.qr, peer_qr, T, g.q_lora, l.wqa_off);
+                        if (!pull_wqa)
+                            CK(cudaMemsetAsync(c.qr, 0, (size_t) T * (size_t) g.q_lora * sizeof(float), s));
                         if (!gemm(d, c, l.wq_a, c.x16, D, T, c.qr + l.wqa_off, g.q_lora, 0.0f, err)) return false;
-                        allreduce_chunks(c.qr, (size_t) T * (size_t) g.q_lora, ab, mi, c.arb_seq, d.xcnt, s);
+                        if (pull_wqa) {
+                            if (!exec_chunk_shard_pull(c.qr, peer_qr, T, g.q_lora, l.wqa_off)) {
+                                err = "s22 prefill wqa shard pull failed";
+                                return false;
+                            }
+                        } else {
+                            allreduce_chunks(c.qr, (size_t) T * (size_t) g.q_lora, ab, mi, c.arb_seq, d.xcnt, s);
+                        }
                     } else {
                         if (!gemm(d, c, l.wq_a, c.x16, D, T, c.qr, g.q_lora, 0.0f, err)) return false;
                     }
                     if (l.wkv_sharded) {
-                        CK(cudaMemsetAsync(c.kvr, 0, (size_t) T * (size_t) HD * sizeof(float), s));
+                        const float* peer_kvr = peer_c != nullptr ? peer_c->kvr : nullptr;
+                        const bool pull_wkv = can_chunk_shard_pull(c.kvr, peer_kvr, T, HD, l.wkv_off);
+                        if (!pull_wkv)
+                            CK(cudaMemsetAsync(c.kvr, 0, (size_t) T * (size_t) HD * sizeof(float), s));
                         if (!gemm(d, c, l.wkv, c.x16, D, T, c.kvr + l.wkv_off, HD, 0.0f, err)) return false;
-                        allreduce_chunks(c.kvr, (size_t) T * (size_t) HD, ab, mi, c.arb_seq, d.xcnt, s);
+                        if (pull_wkv) {
+                            if (!exec_chunk_shard_pull(c.kvr, peer_kvr, T, HD, l.wkv_off)) {
+                                err = "s22 prefill wkv shard pull failed";
+                                return false;
+                            }
+                        } else {
+                            allreduce_chunks(c.kvr, (size_t) T * (size_t) HD, ab, mi, c.arb_seq, d.xcnt, s);
+                        }
                     } else {
                         if (!gemm(d, c, l.wkv, c.x16, D, T, c.kvr, HD, 0.0f, err)) return false;
                     }
@@ -22730,7 +22858,7 @@ struct Model::Impl {
                     const bool sym_ix = tp_idx_split_grp(l.grp);
                     int ix_slab = c.AI;
                     size_t sym_borrow_bytes = c.ffn_borrow_bytes;
-                    if (sym_ix) {
+                    if (sym_ix || (prefill_ar_pull && l.ix_sharded && nm == 2)) {
                         const Group& G = groups[(size_t) l.grp];
                         const Chunk& c0 = *chunks[(size_t) G.mem[0]];
                         const Chunk& c1 = *chunks[(size_t) G.mem[1]];
@@ -22806,11 +22934,26 @@ struct Model::Impl {
                         const int na = std::min(ix_slab, T - a0);
                         const int64_t pa = p0 + a0;
                         if (l.ix_sharded) {
-                            CK(cudaMemsetAsync(ix_iq, 0, (size_t) na * (size_t) g.ix_heads * (size_t) g.ix_hd * sizeof(float), s));
+                            const int ix_cols = g.ix_heads * g.ix_hd;
+                            const float* peer_ix_iq =
+                                peer_c != nullptr
+                                    ? (ix_borrow_used > 0u ? reinterpret_cast<const float*>(peer_c->ffn_borrow_base)
+                                                           : peer_c->iq)
+                                    : nullptr;
+                            const bool pull_ix = can_chunk_shard_pull(ix_iq, peer_ix_iq, na, ix_cols, l.i_wqb_off);
+                            if (!pull_ix)
+                                CK(cudaMemsetAsync(ix_iq, 0, (size_t) na * (size_t) ix_cols * sizeof(float), s));
                             if (!gemm(d, c, l.i_wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, ix_iq + l.i_wqb_off,
-                                      g.ix_heads * g.ix_hd, 0.0f, err, iq_w16_p))
+                                      ix_cols, 0.0f, err, iq_w16_p))
                                 return false;
-                            allreduce_chunks(ix_iq, (size_t) na * (size_t) g.ix_heads * (size_t) g.ix_hd, ab, mi, c.arb_seq, d.xcnt, s);
+                            if (pull_ix) {
+                                if (!exec_chunk_shard_pull(ix_iq, peer_ix_iq, na, ix_cols, l.i_wqb_off)) {
+                                    err = "s22 prefill ix_iq shard pull failed";
+                                    return false;
+                                }
+                            } else {
+                                allreduce_chunks(ix_iq, (size_t) na * (size_t) ix_cols, ab, mi, c.arb_seq, d.xcnt, s);
+                            }
                         } else {
                             if (!gemm(d, c, l.i_wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, ix_iq,
                                       g.ix_heads * g.ix_hd, 0.0f, err, iq_w16_p))
@@ -23068,7 +23211,6 @@ struct Model::Impl {
                                    wob_scr, wob_scr_b, err))
                 return false;
         }
-        if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
         if (c.nv6_pending_seq != 0u && c.nv6_ack != nullptr) {
             if (!stream_memops_active || (tbo != nullptr && tbo->host_wait_only)) {
@@ -23081,7 +23223,7 @@ struct Model::Impl {
         }
 #endif
         dump_sub(d, "h_in", l.il, p0, T, c.h, (size_t) T * H * D * 4);
-        hc_post_inplace(c.acc, c.h, c.a_post, c.a_comb, D, H, T, s);
+        chunk_ar_hc_post(c.acc, peer_c != nullptr ? peer_c->acc : nullptr, c.h, c.a_post, c.a_comb, T);
         if (dump_l != nullptr && mi == 0) dump_layer(d, c.h, 1000 + l.il, p0, T);   // (after the attention, as the window path)
         prof_mark(d, 1);
         // the MoE
@@ -23400,8 +23542,7 @@ struct Model::Impl {
                     const int hb = T - ha;
                     const int half_sl = tbo->out_slices / 2;
                     // Half A: AR + hc_post_inplace + pre copy -> immediately trigger stage-exit DMA/signal!
-                    if (nm > 1) allreduce(c.acc, ha * D, ab, mi, ++c.arb_seq, d.xcnt, s);
-                    hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, ha, s);
+                    chunk_ar_hc_post(c.acc, peer_c != nullptr ? peer_c->acc : nullptr, c.h, c.f_post, c.f_comb, ha);
                     CK(cudaMemcpyAsync(c.pre, c.f_pre, (size_t) ha * 8 * 4, cudaMemcpyDeviceToDevice, s));
                     if (mi == 0) {
                         if (tbo->out_peer_ce) {
@@ -23427,9 +23568,10 @@ struct Model::Impl {
                         }
                     }
                     // Half B: overlaps with downstream PeerCE pull or c.dma_st D2H of Half A!
-                    if (nm > 1) allreduce(c.acc + (size_t) ha * D, hb * D, ab, mi, ++c.arb_seq, d.xcnt, s);
-                    hc_post_inplace(c.acc + (size_t) ha * D, c.h + (size_t) ha * H * D,
-                                    c.f_post + (size_t) ha * 8, c.f_comb + (size_t) ha * 64, D, H, hb, s);
+                    chunk_ar_hc_post(c.acc + (size_t) ha * D,
+                                     peer_c != nullptr ? (peer_c->acc + (size_t) ha * D) : nullptr,
+                                     c.h + (size_t) ha * H * D,
+                                     c.f_post + (size_t) ha * 8, c.f_comb + (size_t) ha * 64, hb);
                     CK(cudaMemcpyAsync(c.pre + (size_t) ha * 8, c.f_pre + (size_t) ha * 8,
                                        (size_t) hb * 8 * 4, cudaMemcpyDeviceToDevice, s));
                     if (mi == 0) {
@@ -23459,8 +23601,7 @@ struct Model::Impl {
                     return true;
                 }
 #endif
-                if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
-                hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
+                chunk_ar_hc_post(c.acc, peer_c != nullptr ? peer_c->acc : nullptr, c.h, c.f_post, c.f_comb, T);
                 CK(cudaMemcpyAsync(c.pre, c.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
                 prof_mark(d, 3);
                 return true;
@@ -23503,8 +23644,7 @@ struct Model::Impl {
                     const int hb = T - ha;
                     const int half_sl = tbo->out_slices / 2;
                     // Half A: AR + hc_post_inplace + pre copy -> immediately trigger stage-exit DMA/signal!
-                    if (nm > 1) allreduce(c.acc, ha * D, ab, mi, ++c.arb_seq, d.xcnt, s);
-                    hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, ha, s);
+                    chunk_ar_hc_post(c.acc, peer_c != nullptr ? peer_c->acc : nullptr, c.h, c.f_post, c.f_comb, ha);
                     CK(cudaMemcpyAsync(c.pre, c.f_pre, (size_t) ha * 8 * 4, cudaMemcpyDeviceToDevice, s));
                     if (mi == 0) {
                         if (tbo->out_peer_ce) {
@@ -23530,9 +23670,10 @@ struct Model::Impl {
                         }
                     }
                     // Half B: overlaps with downstream PeerCE pull or c.dma_st D2H of Half A!
-                    if (nm > 1) allreduce(c.acc + (size_t) ha * D, hb * D, ab, mi, ++c.arb_seq, d.xcnt, s);
-                    hc_post_inplace(c.acc + (size_t) ha * D, c.h + (size_t) ha * H * D,
-                                    c.f_post + (size_t) ha * 8, c.f_comb + (size_t) ha * 64, D, H, hb, s);
+                    chunk_ar_hc_post(c.acc + (size_t) ha * D,
+                                     peer_c != nullptr ? (peer_c->acc + (size_t) ha * D) : nullptr,
+                                     c.h + (size_t) ha * H * D,
+                                     c.f_post + (size_t) ha * 8, c.f_comb + (size_t) ha * 64, hb);
                     CK(cudaMemcpyAsync(c.pre + (size_t) ha * 8, c.f_pre + (size_t) ha * 8,
                                        (size_t) hb * 8 * 4, cudaMemcpyDeviceToDevice, s));
                     if (mi == 0) {
@@ -23562,8 +23703,7 @@ struct Model::Impl {
                     return true;
                 }
 #endif
-                if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
-                hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
+                chunk_ar_hc_post(c.acc, peer_c != nullptr ? peer_c->acc : nullptr, c.h, c.f_post, c.f_comb, T);
                 CK(cudaMemcpyAsync(c.pre, c.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
                 prof_mark(d, 3);
                 return true;

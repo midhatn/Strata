@@ -701,6 +701,20 @@ if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s22_bsoa_iq_test.cpp")
   add_test(NAME ds4_s22_bsoa_iq_test COMMAND ds4_s22_bsoa_iq_test)
 endif()
 
+# Host Wave S22-B zero-staging prefill AR + VRAM reclaim policy, 0-ULP parity & WAR barrier test (zero GPU required).
+if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s22_prefill_ar_test.cpp")
+  add_executable(ds4_s22_prefill_ar_test "${_dsv41_tests_dir}/ds4_s22_prefill_ar_test.cpp")
+  target_include_directories(ds4_s22_prefill_ar_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${_dsv41_engine_root}/include"
+  )
+  if(MSVC)
+    target_compile_options(ds4_s22_prefill_ar_test PRIVATE /utf-8)
+  endif()
+  set_target_properties(ds4_s22_prefill_ar_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME ds4_s22_prefill_ar_test COMMAND ds4_s22_prefill_ar_test)
+endif()
+
 # Wave S17 StreamMemOps + Copy-Engine TBO + Fused DSpark Graph CUDA test.
 if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND EXISTS "${_dsv41_tests_dir}/ds4_s17_sync_test.cu")
   add_executable(ds4_s17_sync_test "${_dsv41_tests_dir}/ds4_s17_sync_test.cu")
