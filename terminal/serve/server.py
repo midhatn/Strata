@@ -6095,6 +6095,23 @@ class _PrefixTokenMemo:
                 self._put_locked(full_key, tuple(ids))
         return ids
 
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._key_delim.clear()
+            self._prefix_counts.clear()
+            self._total_tokens = 0
+
+    def forget(self, ids: list[int]) -> None:
+        """Drop every cached entry (full or prefix) matching `ids` and clean up its prefix metadata."""
+        target = tuple(ids)
+        with self._lock:
+            drop_keys = [k for k, val in self._entries.items() if val == target]
+            for k in drop_keys:
+                ev_ids = self._entries.pop(k)
+                self._total_tokens = max(0, self._total_tokens - len(ev_ids))
+                self._untrack_delim_locked(k)
+
 
 class _ClientDisconnectWatcher:
     """Single Service-owned event-driven select.epoll() disconnect watcher for all active requests.
@@ -7633,6 +7650,9 @@ class Service:
                         entries.clear()
                 else:
                     entries.clear()
+        memo = getattr(self, "_prefix_memo", None)
+        if memo is not None:
+            memo.clear()
         for attr in ("tok", "tokenizer"):
             tok = getattr(self, attr, None)
             clear = getattr(tok, "clear_caches", None)
@@ -8105,14 +8125,24 @@ class Service:
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
-        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         if getattr(self, "nemochonk", False):                # a tool's or a schema's KEY spelled like a control token is text as well (mark_think_literals marks values only)
-            marked_tools, keys_changed = mark_json_literals(marked_tools, self.literals)
-            changed = changed or keys_changed
-            if kwargs.get("json_schema") is not None:
-                schema, schema_changed = mark_json_literals(kwargs["json_schema"], self.literals)
-                if schema_changed:
-                    kwargs, changed = {**kwargs, "json_schema": schema}, True
+            marked_tools, keys_changed = mark_json_literals(tools, self.literals)
+            schema = kwargs.get("json_schema")
+            schema_changed = False
+            if schema is not None:
+                schema, schema_changed = mark_json_literals(schema, self.literals)
+            marked, _, msg_changed = mark_think_literals(messages, None, self.literals,
+                                                         force=keys_changed or schema_changed)
+            changed = msg_changed or keys_changed or schema_changed
+            if changed:
+                if not keys_changed and tools is not None:
+                    marked_tools, _ = mark_json_literals(tools, self.literals, force=True)
+                if not schema_changed and schema is not None:
+                    schema, _ = mark_json_literals(schema, self.literals, force=True)
+                if schema is not None:
+                    kwargs = {**kwargs, "json_schema": schema}
+        else:
+            marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         prompt = (self.render_continuation(marked, marked_tools, kwargs) if continuation_of(messages)
                   else self.render_prompt(marked, marked_tools, kwargs))
         plain = ()
@@ -8276,6 +8306,9 @@ class Service:
     def forget_prompt(self, ids):
         if self.prompts is not None:
             self.prompts.forget(ids)
+        memo = getattr(self, "_prefix_memo", None)
+        if memo is not None:
+            memo.forget(ids)
 
 
     def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):

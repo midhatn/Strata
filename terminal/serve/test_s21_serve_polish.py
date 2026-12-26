@@ -9,6 +9,7 @@ from __future__ import annotations
 import errno
 import io
 import json
+import json
 import os
 import socket
 import sys
@@ -122,6 +123,154 @@ class TestS21Dsv41LiteralTags(unittest.TestCase):
                 self.assertEqual(ids.count(asst_id), 2)
                 self.assertEqual(ids.count(dsml_id), 5)
                 self.assertEqual(ids.count(tok.special_tokens["<dsml:"]), 0)
+
+    def test_preexisting_pua_sentinels_and_escape_char_round_trip_verbatim(self):
+        for hf_style in (False, True):
+            tok = _make_dsv41_tok(hf_style=hf_style)
+            dsml_id = tok.special_tokens[DSML]
+            think_id = tok.special_tokens["<think>"]
+            svc = server.Service(_StubEng(), tok, _Dsv41Tmpl(), model_name="dsv41")
+            samples = [
+                "a\U000F0E0Bb <think>",
+                "a\U000F0E00b",
+                "a\U000F0E0Bb",
+                "x\U000F0E00\U000F0E0B\U000F0E0C\U000F0E0D\U000F0E01y <think> </think>",
+                f"\U000F0E0B before {DSML} after \U000F0E00",
+            ]
+            for text in samples:
+                with self.subTest(hf_style=hf_style, text=text):
+                    ids = svc.encode_prompt([{"role": "user", "content": text}], None, {}, store=False)
+                    self.assertEqual(ids.count(think_id), 1)
+                    self.assertEqual(ids.count(dsml_id), 0)
+                    self.assertIn(text, tok.decode(ids))
+
+    def test_assistant_inline_think_block_marks_dsml_plain_while_preserving_post_think_replay(self):
+        for hf_style in (False, True):
+            tok = _make_dsv41_tok(hf_style=hf_style)
+            dsml_id = tok.special_tokens[DSML]
+            think_id = tok.special_tokens["<think>"]
+            think_end_id = tok.special_tokens["</think>"]
+            svc = server.Service(_StubEng(), tok, _Dsv41Tmpl(), model_name="dsv41")
+            inline_text = (
+                f"<think>considering <{DSML} invoke name=\"inner\"/> and \U000F0E0B</think>"
+                f"<{DSML} calls><{DSML} invoke name=\"outer\"/></{DSML} calls>"
+            )
+            msgs = [
+                {"role": "user", "content": "run outer"},
+                {"role": "assistant", "content": inline_text},
+                {"role": "user", "content": "done"},
+            ]
+            ids = svc.encode_prompt(msgs, None, {}, store=False)
+            self.assertEqual(ids.count(think_id), 2)
+            self.assertEqual(ids.count(think_end_id), 1)
+            self.assertEqual(ids.count(dsml_id), 3)
+            decoded = tok.decode(ids)
+            self.assertIn(f"considering <{DSML} invoke name=\"inner\"/> and \U000F0E0B", decoded)
+            self.assertIn(f"<{DSML} calls><{DSML} invoke name=\"outer\"/></{DSML} calls>", decoded)
+
+    def test_nemochonk_json_literals_do_not_double_escape_or_corrupt_sentinels(self):
+        tok = _make_dsv41_tok(hf_style=False)
+
+        class _JsonTmpl:
+            source = ""
+
+            def render(self, messages, tools=None, **kwargs):
+                parts = [BOS]
+                if tools:
+                    parts.append(json.dumps(tools, ensure_ascii=False))
+                if kwargs.get("json_schema") is not None:
+                    parts.append(json.dumps(kwargs["json_schema"], ensure_ascii=False))
+                for m in messages:
+                    parts.append(f"{USR}{m.get('content', '')}")
+                return "".join(parts)
+
+        svc = server.Service(_StubEng(), tok, _JsonTmpl(), model_name="dsv41")
+        svc.nemochonk = True
+        tools = [{
+            "name": "f",
+            "description": f"val {DSML} and \U000F0E0B",
+            "parameters": {"properties": {f"key_{DSML}": {"type": "string"}}},
+        }]
+        msgs = [{"role": "user", "content": "msg \U000F0E0B \U000F0E00"}]
+        schema = {"properties": {"p": {"description": "schema \U000F0E0B"}}}
+        ids = svc.encode_prompt(msgs, tools, {"json_schema": schema}, store=False)
+        self.assertEqual(ids.count(tok.special_tokens[DSML]), 0)
+        decoded = tok.decode(ids)
+        self.assertIn(f"val {DSML} and \U000F0E0B", decoded)
+        self.assertIn(f"key_{DSML}", decoded)
+        self.assertIn("msg \U000F0E0B \U000F0E00", decoded)
+        self.assertIn("schema \U000F0E0B", decoded)
+
+        ids2 = svc.encode_prompt(
+            [{"role": "user", "content": "quote <think>"}],
+            [{"name": "f", "description": "tool \U000F0E0B"}],
+            {"json_schema": schema},
+            store=False,
+        )
+        decoded2 = tok.decode(ids2)
+        self.assertIn("quote <think>", decoded2)
+        self.assertIn("tool \U000F0E0B", decoded2)
+        self.assertIn("schema \U000F0E0B", decoded2)
+
+
+class TestS21PrefixTokenMemoForgetAndClear(unittest.TestCase):
+    def tearDown(self):
+        frontend.use_family(None)
+
+    def test_forget_removes_exact_prefix_entry_and_overflow_and_unload_cleanup(self):
+        tok = _make_dsv41_tok(hf_style=False)
+        memo = server._PrefixTokenMemo(tok)
+        s = ("a" * 80) + USR
+        memo.encode(tok, s + "tail")
+        ids = memo.encode(tok, s)
+        self.assertEqual((memo.full_hits, memo.misses), (1, 1))
+        self.assertIn((len(s), USR), memo._prefix_counts)
+        memo.forget(ids)
+        self.assertNotIn((len(s), USR), memo._prefix_counts)
+        self.assertEqual(len(memo._key_delim), 0)
+        self.assertEqual(memo.encode(tok, s), ids)
+        self.assertEqual((memo.full_hits, memo.misses), (1, 2))
+
+        class _UnloadEng(_StubEng):
+            def __init__(self):
+                super().__init__(dsv41=True)
+                self._alive = True
+
+            def alive(self):
+                return self._alive
+
+            def unload(self):
+                self._alive = False
+
+        class _PrefixTmpl:
+            source = ""
+
+            def render(self, messages, tools=None, **kwargs):
+                return "".join(f"{m.get('content', '')}{USR}" for m in messages)
+
+        eng = _UnloadEng()
+        tmpl = _PrefixTmpl()
+        svc = server.Service(eng, tok, tmpl, model_name="dsv41")
+        short_msgs = [{"role": "user", "content": "a" * 80}]
+        long_msgs = short_msgs + [{"role": "assistant", "content": "tail"}]
+        short_prompt = tmpl.render(short_msgs)
+        svc.encode_prompt(long_msgs, None, {})
+        self.assertIn((len(short_prompt), USR), svc._prefix_memo._prefix_counts)
+        eng.max_context = 50
+        with self.assertRaises(server.ContextOverflow):
+            svc.prepare(short_msgs, None, {})
+        self.assertNotIn((len(short_prompt), USR), svc._prefix_memo._prefix_counts)
+        hits_before, misses_before = svc._prefix_memo.full_hits, svc._prefix_memo.misses
+        svc.encode_prompt(short_msgs, None, {})
+        self.assertEqual((svc._prefix_memo.full_hits, svc._prefix_memo.misses), (hits_before, misses_before + 1))
+
+        self.assertGreater(len(svc._prefix_memo._entries), 0)
+        self.assertEqual(svc.unload(), "unloaded")
+        self.assertEqual(
+            (len(svc._prefix_memo._entries), len(svc._prefix_memo._key_delim),
+             len(svc._prefix_memo._prefix_counts), svc._prefix_memo._total_tokens),
+            (0, 0, 0, 0),
+        )
 
 
 class TestS21DsPicturesUnloadAndMinPixels(unittest.TestCase):
