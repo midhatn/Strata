@@ -30,6 +30,7 @@
 #include "ds4_sync_s17.cuh"
 #include "ds4_handoff_s21.hpp"
 #include "ds4_head_s32.hpp"
+#include "ds4_l2_restore_s33.hpp"
 #include "ds4_vmm_promote_s23.hpp"
 #include "ds4_pipe_feed_s24.hpp"
 #include "ds4_store_s26.hpp"
@@ -16099,14 +16100,17 @@ struct Model::Impl {
             for (int as : *active_seqs) keep_mask.set(as);
         }
         wrote = true;
+        const bool bypass_pre_sync = strata::ds4::s33::can_bypass_pre_restore_sync(
+            use_dma, sq_bound, active_seqs, strata::ds4::s33::l2_restore_async_enabled());
         if (kv_pool_on) kv_trim(sq_bound, 0, /*allow_zero_s0=*/true);
-        if (n_pos > 0 && !kv_ensure(sq_bound, n_pos + kWin, keep_mask, false, err, /*sync_new=*/true))
+        if (n_pos > 0 && !kv_ensure(sq_bound, n_pos + kWin, keep_mask, false, err, /*sync_new=*/!bypass_pre_sync))
             return false;
         std::vector<bool> dev_busy(devs.size(), false);
         std::vector<bool> dev_synced(devs.size(), false);
         std::vector<bool> dev_dma_ordered(devs.size(), false);
+        std::vector<strata::ds4::s33::HostCopyJob> spill_copy_jobs;
         auto ensure_synced = [&](size_t di) {
-            if (!use_dma) return;
+            if (!use_dma || bypass_pre_sync) return;
             if (!dev_synced[di]) {
                 cudaSetDevice(devs[di].id);
                 (void) strata::ds4::wait_stream_outside_driver(devs[di].st);
@@ -16114,6 +16118,7 @@ struct Model::Impl {
             }
         };
         auto ensure_h2d_ordered = [&](size_t di) {
+            if (bypass_pre_sync) return;
             if (use_dma && devs[di].kv_dma_st != nullptr && devs[di].kv_dma_ev != nullptr && !dev_dma_ordered[di]) {
                 // Non-blocking event handoff: orders H2D after prior d.st work on this slot without freezing other slots!
                 (void) cudaEventRecord(devs[di].kv_dma_ev, devs[di].st);
@@ -16184,8 +16189,8 @@ struct Model::Impl {
 #endif
                 if (ckv_sp && ik_sp) {
                     ensure_synced(di);
-                    if (s.ckv[di] != nullptr) std::memcpy(s.ckv[di], data + soff, cb);
-                    if (s.ik[di] != nullptr) std::memcpy(s.ik[di], data + soff + cb, ib);
+                    if (s.ckv[di] != nullptr && cb > 0) spill_copy_jobs.push_back({s.ckv[di], data + soff, cb});
+                    if (s.ik[di] != nullptr && ib > 0) spill_copy_jobs.push_back({s.ik[di], data + soff + cb, ib});
                     continue;
                 }
                 if (ckv_sp || ik_sp) {
@@ -16194,15 +16199,17 @@ struct Model::Impl {
                     ensure_h2d_ordered(di);
                     const cudaStream_t dst_s = dma_st_of(di);
                     if (s.ckv[di] != nullptr) {
-                        if (ckv_sp) std::memcpy(s.ckv[di], data + soff, cb);
-                        else if (cudaMemcpyAsync(s.ckv[di], data + soff, cb, cudaMemcpyHostToDevice, dst_s) != cudaSuccess) {
+                        if (ckv_sp) {
+                            if (cb > 0) spill_copy_jobs.push_back({s.ckv[di], data + soff, cb});
+                        } else if (cudaMemcpyAsync(s.ckv[di], data + soff, cb, cudaMemcpyHostToDevice, dst_s) != cudaSuccess) {
                             err = "source layer " + std::to_string(s.layer) + "'s compressed KV: " + cudaGetErrorString(cudaGetLastError());
                             return false;
                         }
                     }
                     if (s.ik[di] != nullptr) {
-                        if (ik_sp) std::memcpy(s.ik[di], data + soff + cb, ib);
-                        else if (cudaMemcpyAsync(s.ik[di], data + soff + cb, ib, cudaMemcpyHostToDevice, dst_s) != cudaSuccess) {
+                        if (ik_sp) {
+                            if (ib > 0) spill_copy_jobs.push_back({s.ik[di], data + soff + cb, ib});
+                        } else if (cudaMemcpyAsync(s.ik[di], data + soff + cb, ib, cudaMemcpyHostToDevice, dst_s) != cudaSuccess) {
                             err = "source layer " + std::to_string(s.layer) + "'s index keys: " + cudaGetErrorString(cudaGetLastError());
                             return false;
                         }
@@ -16274,7 +16281,8 @@ struct Model::Impl {
             }
         }
 
-        // Overlap CPU checkpoint deserialization & Engram ctoks rebuild with in-flight multi-stage H2D DMA.
+        // Overlap multi-thread HiSparse spill memcpy + CPU checkpoint deserialization with in-flight H2D DMA.
+        strata::ds4::s33::execute_host_copy_jobs(spill_copy_jobs);
         Check got[3];
         std::vector<Check> got_mk;
         {
