@@ -4950,6 +4950,33 @@ __global__ void __launch_bounds__(kThreads) ar2_p2p_sum_f16_kernel(float* __rest
     }
 }
 
+// Wave S35-A: Direct NV6 NVLink 2.0 2D logits scatter (peer logits_part -> lead d.logits[:, v0:v0+vn]).
+// Strictly ordered: waits on ack_flag >= seq (set by lead before its own head mv), blasts 128-bit st.global.cg.v4.u32,
+// then last CTA publishes done_flag = seq. Zero host PCIe bounce, zero extra VRAM, 0-ULP bit-exact, 0 spills.
+__global__ void __launch_bounds__(kThreads) logits_p2p_put_2d_kernel(
+    const float* __restrict__ src_part, float* __restrict__ lead_logits,
+    int rows, int vn4, int V4, int v04,
+    const unsigned* __restrict__ ack_flag, unsigned* __restrict__ done_flag,
+    unsigned seq, unsigned* __restrict__ cnt) {
+    if (threadIdx.x == 0) wait_at_least(ack_flag, seq);
+    __syncthreads();
+    const float4* src4 = reinterpret_cast<const float4*>(src_part);
+    float4* dst4 = reinterpret_cast<float4*>(lead_logits) + v04;
+    const size_t total = (size_t) rows * (size_t) vn4;
+    for (size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (size_t) gridDim.x * blockDim.x) {
+        const size_t r = idx / (size_t) vn4;
+        const size_t c = idx - r * (size_t) vn4;
+        st_cg_f4(dst4 + r * (size_t) V4 + c, ld_cs_f4_ar(src4 + idx));
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0 && atomicAdd(cnt, 1u) == gridDim.x - 1u) {
+        *cnt = 0u;
+        *(volatile unsigned*) done_flag = seq;
+        __threadfence_system();
+    }
+}
+
 // x[i] = the members' partials summed in member order (this member's from x, the others' from their host rows)
 __global__ void __launch_bounds__(kThreads) ar_sum_kernel(float* x, int n4, const float* peers, size_t stride,
                                                          const unsigned* flags, int nm, int mi, int slot, int slots,
@@ -11973,6 +12000,16 @@ void combine(const float* ed, const float* cpu, const float* sh, const Combine& 
                           cpu != nullptr ? cpu + (size_t) t0 * dim : nullptr,
                           sh != nullptr ? sh + (size_t) t0 * dim : nullptr, cc, dim, out + (size_t) t0 * dim);
     }
+}
+
+void logits_p2p_put_2d(const float* src_part, float* lead_logits, int rows, int vn, int V, int v0,
+                       const unsigned* ack_flag, unsigned* done_flag, unsigned seq, unsigned* cnt, cudaStream_t s) {
+    if (rows <= 0 || vn <= 0 || V <= 0) return;
+    const int vn4 = vn >> 2, V4 = V >> 2, v04 = v0 >> 2;
+    const size_t total = (size_t) rows * (size_t) vn4;
+    const int blocks = std::max(1, std::min(64, (int) ((total + kThreads - 1) / kThreads)));
+    strata_ds4_launch(logits_p2p_put_2d_kernel, blocks, kThreads, 0, s,
+                      src_part, lead_logits, rows, vn4, V4, v04, ack_flag, done_flag, seq, cnt);
 }
 
 void xfer_put(const Xfer& x, unsigned* flag, unsigned seq, unsigned* cnt, cudaStream_t s) {

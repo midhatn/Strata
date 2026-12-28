@@ -457,6 +457,9 @@ struct Xfer {
     int n = 0;
 };
 void xfer_put(const Xfer& x, unsigned* flag, unsigned seq, unsigned* cnt, cudaStream_t s);
+/// Wave S35-A: Direct NVLink P2P 2D logits scatter from peer logits_part[rows x vn] -> lead_logits[rows x V] at col v0.
+void logits_p2p_put_2d(const float* src_part, float* lead_logits, int rows, int vn, int V, int v0,
+                       const unsigned* ack_flag, unsigned* done_flag, unsigned seq, unsigned* cnt, cudaStream_t s);
 // Windows (WDDM, CUDA and HIP alike) holds launches back until the host waits or queries the stream: the work queued on
 // `s` submitted now (cudaStreamQuery, which does not wait).  Elsewhere nothing.  DS4_WIN_SUBMIT=0: off (A/B tests)
 void win_submit(cudaStream_t s);

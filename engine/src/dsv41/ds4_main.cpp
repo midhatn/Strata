@@ -2162,6 +2162,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const char* finish = "length";
             bool cool = false, done = false, inflight = false;
             float spec_ema = 0.75f;  // smoothed per-token acceptance rate for TETRIS/D-cut batched spec
+            int steps_since_spec = 0; // consecutive steps skipped by EMA gate (Wave S35 periodic re-probe)
             bool reading = false;   // its prompt is being read, a piece a turn
             bool ended = false;     // it ended while its prompt was read (its DONE written)
             unsigned long long counter = 0;   // (its own: its picks the same alone or beside others)
@@ -2388,6 +2389,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     hin[(size_t) i].raw_room = raw_room;
                     hin[(size_t) i].spec_ema = a.spec_ema;
                     hin[(size_t) i].has_probed = (a.d_off > 0);
+                    hin[(size_t) i].steps_since_spec = a.steps_since_spec;
                     if (!want_s || raw_room <= 1) continue;
                     if (g_rest.cfg.enabled && raw_room > 2) {
                         const bool cw_ok = (nn == 1) && g_rest.cfg.copy_window;
@@ -2409,19 +2411,23 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 k_cap = hres.k_cap;
                 for (int i = 0; i < nn; ++i) {
                     rooms[(size_t) i] = 1 + k_cap[(size_t) i];
+                    Act& a_s35 = *pg.acts[(size_t) i];
                     if (rest_hit[(size_t) i]) {
+                        a_s35.steps_since_spec = 0;
                         if ((int) pg.drafts[(size_t) i].size() > k_cap[(size_t) i])
                             pg.drafts[(size_t) i].resize((size_t) k_cap[(size_t) i]);
                         continue;
                     }
                     if (!rest_only_batch && hres.use_dspark[(size_t) i] && k_cap[(size_t) i] > 0) {
-                        Act& a = *pg.acts[(size_t) i];
-                        if (db > 0 && m.seq_pos(a.seq) + db <= m.max_context()) {
+                        if (db > 0 && m.seq_pos(a_s35.seq) + db <= m.max_context()) {
+                            a_s35.steps_since_spec = 0;
                             pg.tried[(size_t) i] = 1;
-                            dsv.push_back(a.seq);
-                            dys.push_back(a.tok);
+                            dsv.push_back(a_s35.seq);
+                            dys.push_back(a_s35.tok);
                             dix.push_back(i);
                         }
+                    } else if (hin[(size_t) i].want_spec && hin[(size_t) i].raw_room > 1) {
+                        ++a_s35.steps_since_spec;
                     }
                 }
             } else if ((spipe_adapt || sp_s17.fixed_k > 0 || rest_only_batch) && !group_nospec) {

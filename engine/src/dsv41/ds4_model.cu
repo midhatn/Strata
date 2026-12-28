@@ -31,6 +31,7 @@
 #include "ds4_handoff_s21.hpp"
 #include "ds4_head_s32.hpp"
 #include "ds4_l2_restore_s33.hpp"
+#include "ds4_head_p2p_s35.hpp"
 #include "ds4_vmm_promote_s23.hpp"
 #include "ds4_pipe_feed_s24.hpp"
 #include "ds4_store_s26.hpp"
@@ -26828,10 +26829,34 @@ struct Model::Impl {
 #endif
                                                                                    )
                                         : std::max(1, x3::mv_cols(d.head));
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        const bool use_head_p2p = (G.mem.size() == 2) &&
+            (devs[(size_t) G.mem[0]].logits != nullptr) &&
+            strata::ds4::s35::can_use_head_p2p(gather, nm, G.p2p_ok, rows, v0, vn, V,
+                                               strata::ds4::s35::head_p2p_enabled());
+#else
+        const bool use_head_p2p = false;
+#endif
+        unsigned p2p_seq = 0;
+        if (use_head_p2p && mi == 0) {
+            // Signal peer BEFORE lead's mv(head): guarantees lead finished reading previous step's d.logits!
+            p2p_seq = ++d.head_seq;
+            set_flag(G.lg_ack, p2p_seq, d.st);
+        }
         for (int c = 0; c < rows; c += per)
             if (!mv(d, {job(d.head, xn + (size_t) c * D, out + (size_t) c * ld, std::min(per, rows - c), D, ld)}, err))
                 return false;
         if (nm == 1 || !gather) return true;
+        if (use_head_p2p) {
+            if (mi > 0) {
+                p2p_seq = ++d.head_seq;
+                logits_p2p_put_2d(d.logits_part, devs[(size_t) G.mem[0]].logits, rows, vn, V, v0,
+                                  G.lg_ack, G.lg_flag, p2p_seq, d.xcnt, d.st);
+                return true;
+            }
+            wait_flags(G.lg_flag, 1, 32, p2p_seq, d.st);
+            return true;
+        }
         const unsigned seq = ++d.head_seq;
         const int slot = (int) (seq % 2);
         auto stage = [&](int m) { return G.lg_stage + ((size_t) slot * (nm - 1) + (m - 1)) * kWin * Vmax; };

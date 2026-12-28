@@ -58,6 +58,7 @@ struct PipeSpecHybridCfg {
     int rest_k_hi = 16;      // 0-GPU-cost REST draft K cap for small groups (nn <= 2)
     int rest_k = 6;          // 0-GPU-cost REST draft K cap per slot for medium/large groups (nn >= 3)
     bool probe_first = true; // allow 1 initial DSpark probe when d_off == 0 to calibrate spec_ema
+    int reprobe_interval = 12; // DS4_PIPE_SPEC_HYBRID_REPROBE: re-probe EMA-gated slots every N steps (fixes permanent <think> lockout!)
 
     int effective_off_at(int env_off_at) const {
         if (!enabled) return env_off_at;
@@ -78,6 +79,7 @@ struct PipeSpecHybridCfg {
         c.rest_k_hi = std::clamp(env_int("DS4_PIPE_SPEC_HYBRID_REST_K_HI", 16), 1, 48);
         c.rest_k = std::clamp(env_int("DS4_PIPE_SPEC_HYBRID_REST_K", 6), 1, 48);
         c.probe_first = env_int("DS4_PIPE_SPEC_HYBRID_PROBE", 1) != 0;
+        c.reprobe_interval = std::clamp(env_int("DS4_PIPE_SPEC_HYBRID_REPROBE", 12), 0, 256);
         return c;
     }
 
@@ -94,6 +96,7 @@ struct HybridSlotInput {
     float spec_ema = 0.75f;   // smoothed per-slot DSpark acceptance EMA
     bool has_probed = false;  // true once slot has observed >= 1 DSpark attempt (d_off > 0)
     bool rest_copy_win = false; // true iff single-slot REST copy-window widened K on long match
+    int steps_since_spec = 0;   // consecutive non-speculated steps (Wave S35 periodic re-probe)
 };
 
 struct HybridAllocResult {
@@ -152,7 +155,8 @@ inline HybridAllocResult hybrid_allocate_spipe(const std::vector<HybridSlotInput
         }
         // Tier 2: Selective DSpark candidate gating by group size & EMA.
         if (dspark_k_lim <= 0 || cfg.dspark_cap <= 0) continue;
-        const bool probe_ok = cfg.probe_first && !s.has_probed;
+        const bool probe_ok = (cfg.probe_first && !s.has_probed) ||
+                              (cfg.reprobe_interval > 0 && s.steps_since_spec >= cfg.reprobe_interval);
         if (probe_ok || s.spec_ema >= ema_floor) {
             dspark_cands.push_back(i);
         }
@@ -164,8 +168,10 @@ inline HybridAllocResult hybrid_allocate_spipe(const std::vector<HybridSlotInput
         std::stable_sort(dspark_cands.begin(), dspark_cands.end(), [&](int a, int b) {
             const HybridSlotInput& sa = slots[static_cast<size_t>(a)];
             const HybridSlotInput& sb = slots[static_cast<size_t>(b)];
-            const float ea = (!sa.has_probed && cfg.probe_first) ? std::max(sa.spec_ema, ema_floor) : sa.spec_ema;
-            const float eb = (!sb.has_probed && cfg.probe_first) ? std::max(sb.spec_ema, ema_floor) : sb.spec_ema;
+            const bool pa = (!sa.has_probed && cfg.probe_first) || (cfg.reprobe_interval > 0 && sa.steps_since_spec >= cfg.reprobe_interval);
+            const bool pb = (!sb.has_probed && cfg.probe_first) || (cfg.reprobe_interval > 0 && sb.steps_since_spec >= cfg.reprobe_interval);
+            const float ea = pa ? std::max(sa.spec_ema, ema_floor) : sa.spec_ema;
+            const float eb = pb ? std::max(sb.spec_ema, ema_floor) : sb.spec_ema;
             return ea > eb;
         });
         dspark_cands.resize(static_cast<size_t>(cfg.dspark_cap));
