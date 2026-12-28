@@ -1870,6 +1870,26 @@ struct Model::Impl {
     std::vector<SeqState> sqs;   // empty: one conversation (Options::seqs 1)
     int sq_bound = 0;
     bool sq_parked = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    // Wave S29.1: Always check cudaGraphUpload; never cache a half-uploaded graph on driver OOM,
+    // always clear cudaGetLastError(), and auto-reclaim stale graph driver VRAM on cudaErrorMemoryAllocation.
+    static void reclaim_dev_graphs_on_oom(Dev& dev, cudaError_t e) {
+        (void) cudaGetLastError();
+        if (e == cudaErrorMemoryAllocation) {
+            dev.full_stage_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+            dev.stage_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+            dev.ffn_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+        }
+    }
+    static cudaError_t upload_graph_checked(Dev& dev, cudaGraphExec_t& exec, cudaStream_t st) {
+        const cudaError_t ue = cudaGraphUpload(exec, st);
+        if (ue == cudaSuccess) return cudaSuccess;
+        cudaGraphExecDestroy(exec);
+        exec = nullptr;
+        reclaim_dev_graphs_on_oom(dev, ue);
+        return ue;
+    }
+#endif
     std::vector<size_t> reserve_each_bytes;   // DS4_RESERVE_EACH=r0,r1,... (per-device reserve in bytes)
     size_t dev_reserve(size_t di) const {
         if (di < reserve_each_bytes.size()) return reserve_each_bytes[di];
@@ -20343,8 +20363,9 @@ struct Model::Impl {
                         if (cok && ee == cudaSuccess && gr != nullptr) {
                             const cudaError_t ie = cudaGraphInstantiate(&execs[m], gr, nullptr, nullptr, 0);
                             cudaGraphDestroy(gr);
-                            if (ie == cudaSuccess && execs[m] != nullptr) {
-                                (void) cudaGraphUpload(execs[m], dm.st);
+                            const cudaError_t ue = (ie == cudaSuccess && execs[m] != nullptr) ? upload_graph_checked(dm, execs[m], dm.st) : ie;
+                            if (ue != cudaSuccess) reclaim_dev_graphs_on_oom(dm, ue);
+                            if (ue == cudaSuccess && execs[m] != nullptr) {
                                 dm.mtp_graphs.store(
                                     gkeys[m], execs[m], [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); },
                                     cap_ar, max_mtp_slots);
@@ -20727,8 +20748,9 @@ struct Model::Impl {
                     if (cok && ee == cudaSuccess && gr != nullptr) {
                         const cudaError_t ie = cudaGraphInstantiate(&fexecs[m], gr, nullptr, nullptr, 0);
                         cudaGraphDestroy(gr);
-                        if (ie == cudaSuccess && fexecs[m] != nullptr) {
-                            (void) cudaGraphUpload(fexecs[m], dm.st);
+                        const cudaError_t ue = (ie == cudaSuccess && fexecs[m] != nullptr) ? upload_graph_checked(dm, fexecs[m], dm.st) : ie;
+                        if (ue != cudaSuccess) reclaim_dev_graphs_on_oom(dm, ue);
+                        if (ue == cudaSuccess && fexecs[m] != nullptr) {
                             dm.fused_dspark_graphs.store(
                                 fkeys[m], fexecs[m], cap_ar,
                                 [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
@@ -21144,8 +21166,9 @@ struct Model::Impl {
                             if (cok && ee == cudaSuccess && gr != nullptr) {
                                 const cudaError_t ie = cudaGraphInstantiate(&hexecs[m], gr, nullptr, nullptr, 0);
                                 cudaGraphDestroy(gr);
-                                if (ie == cudaSuccess && hexecs[m] != nullptr) {
-                                    (void) cudaGraphUpload(hexecs[m], e.st);
+                                const cudaError_t ue = (ie == cudaSuccess && hexecs[m] != nullptr) ? upload_graph_checked(e, hexecs[m], e.st) : ie;
+                                if (ue != cudaSuccess) reclaim_dev_graphs_on_oom(e, ue);
+                                if (ue == cudaSuccess && hexecs[m] != nullptr) {
                                     e.head_mk_graphs.store(hkeys[m], hexecs[m],
                                                            [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
                                 } else {
@@ -21670,8 +21693,9 @@ struct Model::Impl {
                 if (cok && ee == cudaSuccess && gr != nullptr) {
                     const cudaError_t ie = cudaGraphInstantiate(&execs[m], gr, nullptr, nullptr, 0);
                     cudaGraphDestroy(gr);
-                    if (ie == cudaSuccess && execs[m] != nullptr) {
-                        (void) cudaGraphUpload(execs[m], dm.st);
+                    const cudaError_t ue = (ie == cudaSuccess && execs[m] != nullptr) ? upload_graph_checked(dm, execs[m], dm.st) : ie;
+                    if (ue != cudaSuccess) reclaim_dev_graphs_on_oom(dm, ue);
+                    if (ue == cudaSuccess && execs[m] != nullptr) {
                         dm.mtp_multi_graphs.store(
                             gkeys[m], execs[m], [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); },
                             cap_ar, max_multi_cap);
@@ -22040,8 +22064,9 @@ struct Model::Impl {
                             if (cok && ee == cudaSuccess && gr != nullptr) {
                                 const cudaError_t ie = cudaGraphInstantiate(&fexecs[m], gr, nullptr, nullptr, 0);
                                 cudaGraphDestroy(gr);
-                                if (ie == cudaSuccess && fexecs[m] != nullptr) {
-                                    (void) cudaGraphUpload(fexecs[m], dm.st);
+                                const cudaError_t ue = (ie == cudaSuccess && fexecs[m] != nullptr) ? upload_graph_checked(dm, fexecs[m], dm.st) : ie;
+                                if (ue != cudaSuccess) reclaim_dev_graphs_on_oom(dm, ue);
+                                if (ue == cudaSuccess && fexecs[m] != nullptr) {
                                     dm.fused_dspark_graphs.store(
                                         fkeys[m], fexecs[m], cap_ar,
                                         [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
@@ -22323,8 +22348,9 @@ struct Model::Impl {
                         if (cok && ee == cudaSuccess && gr != nullptr) {
                             const cudaError_t ie = cudaGraphInstantiate(&hexecs[m], gr, nullptr, nullptr, 0);
                             cudaGraphDestroy(gr);
-                            if (ie == cudaSuccess && hexecs[m] != nullptr) {
-                                (void) cudaGraphUpload(hexecs[m], e.st);
+                            const cudaError_t ue = (ie == cudaSuccess && hexecs[m] != nullptr) ? upload_graph_checked(e, hexecs[m], e.st) : ie;
+                            if (ue != cudaSuccess) reclaim_dev_graphs_on_oom(e, ue);
+                            if (ue == cudaSuccess && hexecs[m] != nullptr) {
                                 e.head_mk_graphs.store(hkeys[m], hexecs[m],
                                                        [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
                             } else {
@@ -27274,8 +27300,9 @@ struct Model::Impl {
                                     cudaGraphExec_t fexec = nullptr;
                                     const cudaError_t ie = cudaGraphInstantiate(&fexec, gr, nullptr, nullptr, 0);
                                     cudaGraphDestroy(gr);
-                                    if (ie == cudaSuccess && fexec != nullptr) {
-                                        (void) cudaGraphUpload(fexec, s);
+                                    const cudaError_t ue = (ie == cudaSuccess && fexec != nullptr) ? upload_graph_checked(d, fexec, s) : ie;
+                                    if (ue != cudaSuccess) reclaim_dev_graphs_on_oom(d, ue);
+                                    if (ue == cudaSuccess && fexec != nullptr) {
                                         int64_t ex_ops = 0;
                                         for (int jl = il; jl <= il_end; ++jl) ex_ops += (int64_t) T * L[(size_t) jl].k_exp;
                                         strata::ds4::s17::FullStageGraphEntry ne{fexec, cap_ar, ex_ops, h_after, h2_after, 0ull};
@@ -28751,8 +28778,9 @@ struct Model::Impl {
                     if (cok && ee == cudaSuccess && gr != nullptr) {
                         const cudaError_t ie = cudaGraphInstantiate(&sexec, gr, nullptr, nullptr, 0);
                         cudaGraphDestroy(gr);
-                        if (ie == cudaSuccess && sexec != nullptr) {
-                            (void) cudaGraphUpload(sexec, s);
+                        const cudaError_t ue = (ie == cudaSuccess && sexec != nullptr) ? upload_graph_checked(d, sexec, s) : ie;
+                        if (ue != cudaSuccess) reclaim_dev_graphs_on_oom(d, ue);
+                        if (ue == cudaSuccess && sexec != nullptr) {
                             d.stage_graphs.store(skey, sexec, cap_ar, stg_cap,
                                                  [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
                             sgr_ready = true;
@@ -30888,8 +30916,9 @@ struct Model::Impl {
                         if (cok && ee == cudaSuccess && gr != nullptr) {
                             const cudaError_t ie = cudaGraphInstantiate(&hexecs[m], gr, nullptr, nullptr, 0);
                             cudaGraphDestroy(gr);
-                            if (ie == cudaSuccess && hexecs[m] != nullptr) {
-                                (void) cudaGraphUpload(hexecs[m], es);
+                            const cudaError_t ue = (ie == cudaSuccess && hexecs[m] != nullptr) ? upload_graph_checked(e, hexecs[m], es) : ie;
+                            if (ue != cudaSuccess) reclaim_dev_graphs_on_oom(e, ue);
+                            if (ue == cudaSuccess && hexecs[m] != nullptr) {
                                 e.head_mk_graphs.store(hkeys[m], hexecs[m],
                                                        [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
                             } else {
