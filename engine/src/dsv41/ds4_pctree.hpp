@@ -214,9 +214,10 @@ struct YocoCone {
     int nl = 0;
     int win = 128;
     int total_n = 0;
-    int base_skip = 0;  // minimum skip applied at yoco layer (0 -> disabled)
+    int base_skip = 0;         // minimum skip applied at yoco layer (0 -> disabled unless short_prompt=true)
+    bool short_prompt = false; // Wave S44-B: enable 0-ULP triangular cone on 256..2,668-tok prompts (a == 0)
 
-    bool active() const { return yoco >= 0 && base_skip > 0 && nl > yoco && win > 1; }
+    bool active() const { return yoco >= 0 && (base_skip > 0 || short_prompt) && nl > yoco && win > 1; }
 
     // Number of trailing tokens layer `il` must evaluate to be 0-ULP bit-exact for the final 128 rows.
     int keep_rows(int il) const {

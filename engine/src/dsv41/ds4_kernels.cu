@@ -4348,6 +4348,24 @@ __global__ void hc_mean_kernel(const float* __restrict__ h, int hc, int dim, flo
     out[(long long) t * out_stride + e] = a / (float) hc;
 }
 
+// Wave S44-C: 128-bit float4 vectorized hc_mean for hc==4 && dim%4==0 (exact 0-ULP left-to-right sum * 0.25f).
+__global__ void __launch_bounds__(256) hc_mean_f4_hc4_kernel(const float* __restrict__ h, int dim,
+                                                             float* __restrict__ out, long long out_stride) {
+    const int e4 = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (e4 >= dim) return;
+    const size_t base = (size_t) blockIdx.y * 4u * (size_t) dim + (size_t) e4;
+    const float4 s0 = *reinterpret_cast<const float4*>(h + base);
+    const float4 s1 = *reinterpret_cast<const float4*>(h + base + (size_t) dim);
+    const float4 s2 = *reinterpret_cast<const float4*>(h + base + (size_t) dim * 2u);
+    const float4 s3 = *reinterpret_cast<const float4*>(h + base + (size_t) dim * 3u);
+    float4 o;
+    o.x = (((s0.x + s1.x) + s2.x) + s3.x) * 0.25f;
+    o.y = (((s0.y + s1.y) + s2.y) + s3.y) * 0.25f;
+    o.z = (((s0.z + s1.z) + s2.z) + s3.z) * 0.25f;
+    o.w = (((s0.w + s1.w) + s2.w) + s3.w) * 0.25f;
+    *reinterpret_cast<float4*>(out + (long long) blockIdx.y * out_stride + e4) = o;
+}
+
 __global__ void iota_rows_kernel(int* out, int n, int stride) {
     const int t = blockIdx.x;
     for (int i = threadIdx.x; i < n; i += blockDim.x) out[(size_t) t * stride + i] = i;
@@ -12217,7 +12235,12 @@ void hc_mean(const float* h, int T, int hc, int dim, float* out, long long out_s
     // hc_mean_kernel on the Metal dispatch; the launch below is the fallback
     if (strata::dsv41::metal_host::hc_mean(h, T, hc, dim, out, out_stride)) return;
 #endif
-    strata_ds4_launch(hc_mean_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, h, hc, dim, out, out_stride);
+    if (hc == 4 && (dim % 4 == 0) && (out_stride % 4 == 0) &&
+        (((uintptr_t) h | (uintptr_t) out) & 15u) == 0u) {
+        strata_ds4_launch(hc_mean_f4_hc4_kernel, dim3(cdiv(dim / 4, kThreads), T), kThreads, 0, s, h, dim, out, out_stride);
+    } else {
+        strata_ds4_launch(hc_mean_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, h, hc, dim, out, out_stride);
+    }
 }
 void iota_rows(int* out, int T, int n, int stride, cudaStream_t s) {
 #if defined(STRATA_METAL)

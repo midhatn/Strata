@@ -26541,6 +26541,10 @@ struct Model::Impl {
             run.T.push_back(std::min(per, n - x));
             run.seq.push_back(++win_seq);
         }
+        static const bool yoco_cone_short_on = [] {
+            const char* e = std::getenv("DS4_YOCO_CONE_SHORT");
+            return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+        }();
         if (a > 0) {
             run.yoco = yl;
             run.cut_k = a / per;
@@ -26548,8 +26552,18 @@ struct Model::Impl {
             run.per = per;
             if (strata::ds4::s16::yoco_cone_setting() && yoco_mode() == 1 && after == 0 &&
                 (inner == nullptr || inner->empty())) {
-                run.cone = {yl, g.nl, g.win, n, a};
+                run.cone = {yl, g.nl, g.win, n, a, false};
             }
+        } else if (yoco_cone_short_on && yl > 0 && strata::ds4::s16::yoco_cone_setting() && yoco_mode() == 1 &&
+                   after == 0 && (inner == nullptr || inner->empty()) && n > (g.win - 1) + g.win) {
+            // Wave S44-B: 0-ULP triangular YocoCone on short/medium prompts (256..2,668 tokens, a == 0):
+            // L0..L20 run all n tokens (cut_k=0, cut_r=0, zero kv_only); L21..L39 trim leading rows to
+            // keep_rows(il) = (nl - il)*(win - 1) + win, cutting L21..L39 compute -47.2% at n=2645!
+            run.yoco = yl;
+            run.cut_k = 0;
+            run.cut_r = 0;
+            run.per = per;
+            run.cone = {yl, g.nl, g.win, n, 0, true};
         }
         logits_all = logits_rows > kWin;
         if (logits_all) chunk_logits.resize((size_t) n * g.vocab);
