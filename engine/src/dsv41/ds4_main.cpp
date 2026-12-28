@@ -2708,6 +2708,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 cands, kv_host_min, strata::ds4::s23::proactive_l2_park_max(),
                 allow_vram_evict, /*include_idle_spilled=*/true, hot_protect);
             if (victims.empty()) return;
+            // Wave S28.1: Drain all in-flight spipe/pipe GPU waves across all 8 GPUs BEFORE bind(v) + m.reset()
+            // (cuMemUnmap!), fixing the cudaErrorIllegalAddress race observed live at 13:31:04 when a slot parked
+            // while 5 companion conversations were still executing in spipe_q!
+            pipe_drain();
             const int orig_bound = m.seq_bound();
             for (int v : victims) {
                 bind(v);

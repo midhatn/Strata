@@ -11278,6 +11278,10 @@ __global__ void __launch_bounds__(256) gather_spilled_fp4_ckv_kernel(
     if (i >= n_sel || i >= kcap) return;
 
     const int src_row = sel_in[(size_t) t * (size_t) sel_stride + (size_t) i];
+    if (src_row < 0) {
+        if (lane == 0) sel_out[(size_t) t * (size_t) kcap + (size_t) i] = -1;
+        return;
+    }
     const uint8_t* src = kv_row_ptr((const uint8_t*) c_src.ckv[t], (const uint8_t*) c_src.pfx[t], c_src.pfx_n[t],
                                     src_row, strata::ds4::s25::kFp4CkvRowBytes);
     uint8_t* dst = dst_ckv + ((size_t) sl * (size_t) kcap + (size_t) i) * strata::ds4::s25::kFp4CkvRowBytes;
