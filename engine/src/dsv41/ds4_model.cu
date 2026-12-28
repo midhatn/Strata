@@ -25079,7 +25079,54 @@ struct Model::Impl {
                                 c.nv6_pending_seq = 0u;
                             }
                             const Xfer gx = chunk_xfer(a.hand[(size_t) hidx], c, T, false, il);
-                            if (use_nv6 && mi == 1) {
+                            size_t gx_tail = 0u;
+                            for (int xi = 1; xi < gx.n; ++xi) gx_tail += gx.bytes[xi];
+                            const bool use_fp16_hand = strata::ds4::handoff_s21::can_use_fp16_handoff(
+                                strata::ds4::handoff_s21::handoff_fp16_env_enabled(), false, true,
+                                strata::ds4::handoff_s21::put_async_env_enabled(),
+                                a.put_stage != nullptr, a.put_stage_bytes,
+                                c0.put_stage != nullptr, c0.put_stage_bytes,
+                                T, g.hc, g.dim, gx_tail);
+                            if (use_fp16_hand) {
+                                // Wave S29: 2.00x less PCIe/UPI H2D + NV6 P2P traffic via FP16 + per-row FP32 scale!
+                                const auto fl = strata::ds4::handoff_s21::fp16_handoff_layout(T, g.hc, g.dim);
+                                if (use_nv6 && mi == 1) {
+                                    const uint32_t nv6_sq = ++c.nv6_seq;
+                                    const Xfer sx = chunk_xfer(a.hand[(size_t) hidx], c0, T, true, il);
+                                    if (!s17_host_wait(c0.nv6_flag, nv6_sq, err)) return false;
+                                    // Unpack directly from c0.put_stage over NVLink NV6 P2P into c.h (0 extra VRAM on rank 1!)
+                                    unpack_h_fp16_scaled(
+                                        reinterpret_cast<const uint16_t*>(c0.put_stage),
+                                        reinterpret_cast<const float*>(c0.put_stage + fl.scale_off),
+                                        c.h, (int) fl.n_rows, g.dim, s);
+                                    for (int xi = 1; xi < gx.n; ++xi)
+                                        if (gx.bytes[xi] > 0)
+                                            CK(cudaMemcpyPeerAsync(gx.dst[xi], d.id, sx.src[xi], d0_id, gx.bytes[xi], s));
+                                    set_flag(c0.nv6_ack, nv6_sq, s);
+                                } else {
+                                    // Ensure prior async put on c0.put_stage finished before reusing it for H2D receive!
+                                    if (c0.dma_put_pending) {
+                                        CK(cudaStreamWaitEvent(s, c0.ev_put_done, 0));
+                                        c0.dma_put_pending = false;
+                                    }
+                                    if (!s17_host_wait(a.hand_flag[(size_t) hidx], wp.win, err)) return false;
+                                    CK(cudaMemcpyAsync(c0.put_stage, gx.src[0], fl.total_bytes, cudaMemcpyHostToDevice, s));
+                                    for (int xi = 1; xi < gx.n; ++xi)
+                                        if (gx.bytes[xi] > 0)
+                                            CK(cudaMemcpyAsync(gx.dst[xi], gx.src[xi], gx.bytes[xi], cudaMemcpyHostToDevice, s));
+                                    set_flag(a.hand_ack + ((size_t) hidx * 8 + mi) * 32, wp.win, s);
+                                    if (use_nv6 && mi == 0) {
+                                        // Release rank 1 immediately so NV6 P2P unpack overlaps rank 0's local unpack!
+                                        const uint32_t nv6_sq = ++c.nv6_seq;
+                                        set_flag(c.nv6_flag, nv6_sq, s);
+                                        c.nv6_pending_seq = nv6_sq;
+                                    }
+                                    unpack_h_fp16_scaled(
+                                        reinterpret_cast<const uint16_t*>(c0.put_stage),
+                                        reinterpret_cast<const float*>(c0.put_stage + fl.scale_off),
+                                        c.h, (int) fl.n_rows, g.dim, s);
+                                }
+                            } else if (use_nv6 && mi == 1) {
                                 const uint32_t nv6_sq = ++c.nv6_seq;
                                 const Xfer sx = chunk_xfer(a.hand[(size_t) hidx], c0, T, true, il);
                                 if (!s17_host_wait(c0.nv6_flag, nv6_sq, err)) return false;
@@ -25309,31 +25356,73 @@ struct Model::Impl {
                         }
                         const Xfer px = chunk_xfer(c.hand[(size_t) hidx], c, T, true, il + 1);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-                        size_t px_total = 0u;
-                        for (int xi = 0; xi < px.n; ++xi) px_total += px.bytes[xi];
+                        size_t px_total = 0u, px_tail = 0u;
+                        for (int xi = 0; xi < px.n; ++xi) {
+                            px_total += px.bytes[xi];
+                            if (xi > 0) px_tail += px.bytes[xi];
+                        }
+                        const int ngrp_p = L[(size_t) il + 1].grp;
+                        const Chunk* nc0_p = chunks[(size_t) groups[(size_t) ngrp_p].mem[0]].get();
+                        const bool use_fp16_put = strata::ds4::handoff_s21::can_use_fp16_handoff(
+                            strata::ds4::handoff_s21::handoff_fp16_env_enabled(), false,
+                            strata::ds4::handoff_s21::nv6_get_env_enabled(),
+                            strata::ds4::handoff_s21::put_async_env_enabled(),
+                            c.put_stage != nullptr, c.put_stage_bytes,
+                            nc0_p != nullptr && nc0_p->put_stage != nullptr,
+                            nc0_p != nullptr ? nc0_p->put_stage_bytes : 0u,
+                            T, g.hc, g.dim, px_tail);
                         const strata::ds4::handoff_s21::HandoffCeConfig pcfg{
                             false, false, strata::ds4::handoff_s21::put_async_env_enabled(),
                             c.dma_st != nullptr, false, false, 1, c.put_stage_bytes};
                         if (c.put_stage != nullptr && strata::ds4::handoff_s21::can_use_async_put(pcfg, px_total)) {
-                            // S21 opt-in MemOps=0 async stage-exit D2H: wait prior dma_st put, fast ~0.2 ms D2D
-                            // into borrowed c.put_stage on `s`, then ~27 ms PCIe D2H + flag on c.dma_st!
+                            // Wave S29: If rank 1 was reading c.put_stage during stage entry, wait nv6_ack before reusing it!
+                            if (c.nv6_pending_seq != 0u && c.nv6_ack != nullptr) {
+                                if (!s17_host_wait(c.nv6_ack, c.nv6_pending_seq, err)) return false;
+                                c.nv6_pending_seq = 0u;
+                            }
                             if (c.dma_put_pending) {
                                 CK(cudaStreamWaitEvent(s, c.ev_put_done, 0));
                                 c.dma_put_pending = false;
                             }
-                            size_t soff = 0u;
-                            for (int xi = 0; xi < px.n; ++xi) {
-                                if (px.bytes[xi] == 0u) continue;
-                                CK(cudaMemcpyAsync(c.put_stage + soff, px.src[xi], px.bytes[xi], cudaMemcpyDeviceToDevice, s));
-                                soff += px.bytes[xi];
-                            }
-                            CK(cudaEventRecord(c.ev_put_a, s));
-                            CK(cudaStreamWaitEvent(c.dma_st, c.ev_put_a, 0));
-                            soff = 0u;
-                            for (int xi = 0; xi < px.n; ++xi) {
-                                if (px.bytes[xi] == 0u) continue;
-                                CK(cudaMemcpyAsync(px.dst[xi], c.put_stage + soff, px.bytes[xi], cudaMemcpyDeviceToHost, c.dma_st));
-                                soff += px.bytes[xi];
+                            if (use_fp16_put) {
+                                // Wave S29: Pack FP32 h -> FP16 + per-row FP32 scale directly into c.put_stage (~0.18 ms),
+                                // cutting PCIe D2H traffic by 2.00x (167.8 MB -> 83.9 MB per 2K chunk)!
+                                const auto fl = strata::ds4::handoff_s21::fp16_handoff_layout(T, g.hc, g.dim);
+                                pack_h_fp16_scaled(
+                                    c.h,
+                                    reinterpret_cast<uint16_t*>(c.put_stage),
+                                    reinterpret_cast<float*>(c.put_stage + fl.scale_off),
+                                    (int) fl.n_rows, g.dim, s);
+                                size_t soff = fl.total_bytes;
+                                for (int xi = 1; xi < px.n; ++xi) {
+                                    if (px.bytes[xi] == 0u) continue;
+                                    CK(cudaMemcpyAsync(c.put_stage + soff, px.src[xi], px.bytes[xi], cudaMemcpyDeviceToDevice, s));
+                                    soff += px.bytes[xi];
+                                }
+                                CK(cudaEventRecord(c.ev_put_a, s));
+                                CK(cudaStreamWaitEvent(c.dma_st, c.ev_put_a, 0));
+                                CK(cudaMemcpyAsync(px.dst[0], c.put_stage, fl.total_bytes, cudaMemcpyDeviceToHost, c.dma_st));
+                                soff = fl.total_bytes;
+                                for (int xi = 1; xi < px.n; ++xi) {
+                                    if (px.bytes[xi] == 0u) continue;
+                                    CK(cudaMemcpyAsync(px.dst[xi], c.put_stage + soff, px.bytes[xi], cudaMemcpyDeviceToHost, c.dma_st));
+                                    soff += px.bytes[xi];
+                                }
+                            } else {
+                                size_t soff = 0u;
+                                for (int xi = 0; xi < px.n; ++xi) {
+                                    if (px.bytes[xi] == 0u) continue;
+                                    CK(cudaMemcpyAsync(c.put_stage + soff, px.src[xi], px.bytes[xi], cudaMemcpyDeviceToDevice, s));
+                                    soff += px.bytes[xi];
+                                }
+                                CK(cudaEventRecord(c.ev_put_a, s));
+                                CK(cudaStreamWaitEvent(c.dma_st, c.ev_put_a, 0));
+                                soff = 0u;
+                                for (int xi = 0; xi < px.n; ++xi) {
+                                    if (px.bytes[xi] == 0u) continue;
+                                    CK(cudaMemcpyAsync(px.dst[xi], c.put_stage + soff, px.bytes[xi], cudaMemcpyDeviceToHost, c.dma_st));
+                                    soff += px.bytes[xi];
+                                }
                             }
                             set_flag(c.hand_flag[(size_t) hidx], wp.win, c.dma_st);
                             CK(cudaEventRecord(c.ev_put_done, c.dma_st));

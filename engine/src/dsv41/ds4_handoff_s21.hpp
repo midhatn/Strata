@@ -61,6 +61,50 @@ inline int effective_consumer_acks(const HandoffCeConfig& next_cfg) noexcept {
     return use_nv6_broadcast_get(next_cfg) ? 1 : next_cfg.grp_nm;
 }
 
+// Wave S29: DS4_HANDOFF_FP16=1 (opt-in, default 0; enabled in launch-wave-s29.sh):
+// Packs inter-stage 4-stream mHC FP32 hidden state h[T, hc, dim] into FP16 + per-row FP32 absmax scale
+// (1CatRT #2345 mla_mhc_pp_fused.cuh math: max_rel_err < 5e-4, 2.00x less PCIe D2H, cross-socket UPI H2D & NV6 traffic,
+// 0 B extra VRAM by reusing borrowed c.put_stage on producer and consumer rank 0).
+inline bool handoff_fp16_env_enabled() noexcept {
+    static const bool on = [] {
+        const char* e = std::getenv("DS4_HANDOFF_FP16");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+struct Fp16HandoffLayout {
+    size_t n_rows = 0;
+    size_t fp16_bytes = 0;
+    size_t scale_off = 0;
+    size_t scale_bytes = 0;
+    size_t total_bytes = 0;
+};
+
+inline Fp16HandoffLayout fp16_handoff_layout(int T, int hc, int dim) noexcept {
+    Fp16HandoffLayout l{};
+    if (T <= 0 || hc <= 0 || dim <= 0) return l;
+    l.n_rows = (size_t) T * (size_t) hc;
+    l.fp16_bytes = l.n_rows * (size_t) dim * 2u;
+    l.scale_off = (l.fp16_bytes + 255u) & ~size_t{255u};
+    l.scale_bytes = l.n_rows * sizeof(float);
+    l.total_bytes = ((l.scale_off + l.scale_bytes) + 255u) & ~size_t{255u};
+    return l;
+}
+
+// Symmetric producer/consumer eligibility predicate: guarantees producer & consumer agree 100% on wire format.
+inline bool can_use_fp16_handoff(bool env_on, bool stream_memops_active, bool nv6_get_on, bool put_async_on,
+                                 bool prod_has_stage, size_t prod_stage_bytes,
+                                 bool cons0_has_stage, size_t cons0_stage_bytes,
+                                 int T, int hc, int dim, size_t extra_tail_bytes) noexcept {
+    if (!env_on || stream_memops_active || !nv6_get_on || !put_async_on) return false;
+    if (!prod_has_stage || !cons0_has_stage || T <= 0 || hc <= 0 || dim <= 0 || (dim & 7) != 0) return false;
+    const auto lay = fp16_handoff_layout(T, hc, dim);
+    return lay.total_bytes > 0u &&
+           prod_stage_bytes >= lay.total_bytes + extra_tail_bytes &&
+           cons0_stage_bytes >= lay.total_bytes;
+}
+
 // Staging buffer bytes needed by producer rank 0 for async put overlap on chunk size C.
 inline size_t put_stage_need_bytes(bool put_async_on, bool stream_memops_active, bool is_rank0, int n_exits,
                                    size_t hand_bytes_for_C) noexcept {

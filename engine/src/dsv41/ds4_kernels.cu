@@ -11999,4 +11999,82 @@ bool allreduce_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, uns
     return false;
 }
 
+// Wave S29: Zero-spill Volta SM70 FP16 + per-row FP32 absmax scale pack/unpack kernels (1CatRT #2345 math).
+// 1 CTA (512 threads, 2 CTAs/SM) per row r in [0, n_rows), dim multiple of 8 (e.g. 5120 -> 1280 float4s / 640 uint4s).
+__global__ void __launch_bounds__(512, 2) pack_h_fp16_scaled_kernel(
+    const float* __restrict__ src_f32, uint16_t* __restrict__ dst_f16, float* __restrict__ dst_scales, int dim) {
+    const int r = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const float4* row4 = reinterpret_cast<const float4*>(src_f32 + (size_t) r * (size_t) dim);
+    const int n4 = dim >> 2;
+
+    float amax = 0.0f;
+    for (int i = tid; i < n4; i += 512) {
+        const float4 v = __ldg(row4 + i);
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
+    __shared__ float s_wmax[16];
+    if (lane == 0) s_wmax[wid] = amax;
+    __syncthreads();
+    if (wid == 0) {
+        float m = (lane < 16) ? s_wmax[lane] : 0.0f;
+#pragma unroll
+        for (int mask = 8; mask > 0; mask >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, mask));
+        if (lane == 0) {
+            const float sc = (m > 0.0f) ? (m / 65504.0f) : 1.0f;
+            dst_scales[r] = sc;
+            s_wmax[0] = (m > 0.0f) ? (65504.0f / m) : 0.0f;
+        }
+    }
+    __syncthreads();
+    const float inv_s = s_wmax[0];
+    uint2* out2 = reinterpret_cast<uint2*>(dst_f16 + (size_t) r * (size_t) dim);
+    for (int i = tid; i < n4; i += 512) {
+        const float4 v = __ldg(row4 + i);
+        const __half2 lo = __floats2half2_rn(v.x * inv_s, v.y * inv_s);
+        const __half2 hi = __floats2half2_rn(v.z * inv_s, v.w * inv_s);
+        const uint2 p = make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};" :: "l"(out2 + i), "r"(p.x), "r"(p.y) : "memory");
+#else
+        out2[i] = p;
+#endif
+    }
+}
+
+__global__ void __launch_bounds__(512, 2) unpack_h_fp16_scaled_kernel(
+    const uint16_t* __restrict__ src_f16, const float* __restrict__ src_scales, float* __restrict__ dst_f32, int dim) {
+    const int r = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const float sc = __ldg(src_scales + r);
+    const uint2* in2 = reinterpret_cast<const uint2*>(src_f16 + (size_t) r * (size_t) dim);
+    float4* out4 = reinterpret_cast<float4*>(dst_f32 + (size_t) r * (size_t) dim);
+    const int n4 = dim >> 2;
+    for (int i = tid; i < n4; i += 512) {
+        const uint2 p = in2[i];
+        const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&p.x));
+        const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&p.y));
+        const float4 o = make_float4(lo.x * sc, lo.y * sc, hi.x * sc, hi.y * sc);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};" :: "l"(out4 + i), "f"(o.x), "f"(o.y), "f"(o.z), "f"(o.w) : "memory");
+#else
+        out4[i] = o;
+#endif
+    }
+}
+
+void pack_h_fp16_scaled(const float* src_f32, uint16_t* dst_f16, float* dst_scales, int n_rows, int dim, cudaStream_t s) {
+    if (n_rows <= 0 || dim <= 0) return;
+    strata_ds4_launch(pack_h_fp16_scaled_kernel, n_rows, 512, 0, s, src_f32, dst_f16, dst_scales, dim);
+}
+
+void unpack_h_fp16_scaled(const uint16_t* src_f16, const float* src_scales, float* dst_f32, int n_rows, int dim, cudaStream_t s) {
+    if (n_rows <= 0 || dim <= 0) return;
+    strata_ds4_launch(unpack_h_fp16_scaled_kernel, n_rows, 512, 0, s, src_f16, src_scales, dst_f32, dim);
+}
+
 }  // namespace strata::ds4
