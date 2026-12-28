@@ -6,6 +6,7 @@
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_iq.cuh"
 #include "ds4_bsoa_s43.hpp"
+#include "ds4_s46_bsoa_shadow.hpp"
 #include "ds4_sample_s36.hpp"
 #if defined(STRATA_METAL)
 #include <ds4_metal_host.h>
@@ -8796,10 +8797,17 @@ q8_0_mma884_kernel(const uint8_t* __restrict__ w, size_t ld, const __half* __res
         x_ptr[tg] = reinterpret_cast<const uint4*>(x + (size_t) tok * K) + 2 * qp;
     }
 
+    const int sl0 = strata::ds4::s46::mma884_scale_lane0(lane);
+    const int sl2 = strata::ds4::s46::mma884_scale_lane2(lane);
 #pragma unroll 1
     for (int win = warp; win < nwin; win += Warps) {
         const uint8_t* bp = wrow + (size_t) (win * 2 + b_off) * 34;
-        const __half2 hd = __half2half2(__ushort_as_half(ld_cs_u16(bp)));
+        // Wave S46-B (Khattak & Mikaitis 2026 [3830409.pdf]): keep exact int8 [-128,127] weights unscaled in FP16
+        // (0 __hmul2 in K-loop, 0 FP16 subnormal underflow), accumulate block-local c=0 in HMMA.884, then apply
+        // owning row scales ONCE per block in IEEE-754 FP32 RNE (eliminating V100 n_eab=0 cross-K truncation drift).
+        const float d_own = __half2float(__ushort_as_half(ld_cs_u16(bp)));
+        const float d0 = __shfl_sync(0xffffffffu, d_own, sl0);
+        const float d2 = __shfl_sync(0xffffffffu, d_own, sl2);
         const uint8_t* qs = bp + 2 + h16;
         uint32_t wreg[8];
 #pragma unroll
@@ -8807,8 +8815,8 @@ q8_0_mma884_kernel(const uint8_t* __restrict__ w, size_t ld, const __half* __res
             const uint32_t q4 = ld2_cs(qs + 4 * g) ^ 0x80808080u;
             const uint32_t u0 = __byte_perm(q4, c64, 0x5150u);
             const uint32_t u1 = __byte_perm(q4, c64, 0x5352u);
-            const __half2 p0 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&u0), c1152), hd);
-            const __half2 p1 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&u1), c1152), hd);
+            const __half2 p0 = __hsub2(*reinterpret_cast<const __half2*>(&u0), c1152);
+            const __half2 p1 = __hsub2(*reinterpret_cast<const __half2*>(&u1), c1152);
             wreg[2 * g + 0] = *reinterpret_cast<const uint32_t*>(&p0);
             wreg[2 * g + 1] = *reinterpret_cast<const uint32_t*>(&p1);
         }
@@ -8816,10 +8824,20 @@ q8_0_mma884_kernel(const uint8_t* __restrict__ w, size_t ld, const __half* __res
         for (int tg = 0; tg < TG; ++tg) {
             const uint4 xa = __ldg(x_ptr[tg] + 8 * win);
             const uint4 xb = __ldg(x_ptr[tg] + 8 * win + 1);
-            acc[tg].mma(wreg[0], wreg[1], xa.x, xa.y);
-            acc[tg].mma(wreg[2], wreg[3], xa.z, xa.w);
-            acc[tg].mma(wreg[4], wreg[5], xb.x, xb.y);
-            acc[tg].mma(wreg[6], wreg[7], xb.z, xb.w);
+            Acc8 bacc;
+            bacc.zero();
+            bacc.mma(wreg[0], wreg[1], xa.x, xa.y);
+            bacc.mma(wreg[2], wreg[3], xa.z, xa.w);
+            bacc.mma(wreg[4], wreg[5], xb.x, xb.y);
+            bacc.mma(wreg[6], wreg[7], xb.z, xb.w);
+            acc[tg].v0 = __fmaf_rn(d0, bacc.v0, acc[tg].v0);
+            acc[tg].v1 = __fmaf_rn(d0, bacc.v1, acc[tg].v1);
+            acc[tg].v2 = __fmaf_rn(d2, bacc.v2, acc[tg].v2);
+            acc[tg].v3 = __fmaf_rn(d2, bacc.v3, acc[tg].v3);
+            acc[tg].v4 = __fmaf_rn(d0, bacc.v4, acc[tg].v4);
+            acc[tg].v5 = __fmaf_rn(d0, bacc.v5, acc[tg].v5);
+            acc[tg].v6 = __fmaf_rn(d2, bacc.v6, acc[tg].v6);
+            acc[tg].v7 = __fmaf_rn(d2, bacc.v7, acc[tg].v7);
         }
     }
 #pragma unroll
@@ -8892,31 +8910,71 @@ q8_0_mma884_multi_kernel(const q5k_wmma::MultiQ8WmmaArgs A) {
 #pragma unroll
     for (int tg = 0; tg < TG; ++tg) tok_u4[tg] = min(tg * 8 + j, M - 1) * (K >> 3);
 
+    const int sl0 = strata::ds4::s46::mma884_scale_lane0(lane);
+    const int sl2 = strata::ds4::s46::mma884_scale_lane2(lane);
 #pragma unroll 1
     for (int win = warp; win < nwin; win += Warps) {
         const uint8_t* bp = wrow + (size_t) (win * 2 + b_off) * 34;
-        const __half2 hd = __half2half2(__ushort_as_half(ld_cs_u16(bp)));
+        const uint16_t d16 = ld_cs_u16(bp);
         const uint8_t* qs = bp + 2 + h16;
-        uint32_t wreg[8];
+        if constexpr (TG <= 2) {
+            const float d_own = __half2float(__ushort_as_half(d16));
+            const float d0 = __shfl_sync(0xffffffffu, d_own, sl0);
+            const float d2 = __shfl_sync(0xffffffffu, d_own, sl2);
+            uint32_t wreg[8];
 #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            const uint32_t q4 = ld2_cs(qs + 4 * g) ^ 0x80808080u;
-            const uint32_t u0 = __byte_perm(q4, c64, 0x5150u);
-            const uint32_t u1 = __byte_perm(q4, c64, 0x5352u);
-            const __half2 p0 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&u0), c1152), hd);
-            const __half2 p1 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&u1), c1152), hd);
-            wreg[2 * g + 0] = *reinterpret_cast<const uint32_t*>(&p0);
-            wreg[2 * g + 1] = *reinterpret_cast<const uint32_t*>(&p1);
-        }
+            for (int g = 0; g < 4; ++g) {
+                const uint32_t q4 = ld2_cs(qs + 4 * g) ^ 0x80808080u;
+                const uint32_t u0 = __byte_perm(q4, c64, 0x5150u);
+                const uint32_t u1 = __byte_perm(q4, c64, 0x5352u);
+                const __half2 p0 = __hsub2(*reinterpret_cast<const __half2*>(&u0), c1152);
+                const __half2 p1 = __hsub2(*reinterpret_cast<const __half2*>(&u1), c1152);
+                wreg[2 * g + 0] = *reinterpret_cast<const uint32_t*>(&p0);
+                wreg[2 * g + 1] = *reinterpret_cast<const uint32_t*>(&p1);
+            }
 #pragma unroll
-        for (int tg = 0; tg < TG; ++tg) {
-            const uint4* xp = xbase + tok_u4[tg] + 8 * win;
-            const uint4 xa = __ldg(xp);
-            const uint4 xb = __ldg(xp + 1);
-            acc[tg].mma(wreg[0], wreg[1], xa.x, xa.y);
-            acc[tg].mma(wreg[2], wreg[3], xa.z, xa.w);
-            acc[tg].mma(wreg[4], wreg[5], xb.x, xb.y);
-            acc[tg].mma(wreg[6], wreg[7], xb.z, xb.w);
+            for (int tg = 0; tg < TG; ++tg) {
+                const uint4* xp = xbase + tok_u4[tg] + 8 * win;
+                const uint4 xa = __ldg(xp);
+                const uint4 xb = __ldg(xp + 1);
+                Acc8 bacc;
+                bacc.zero();
+                bacc.mma(wreg[0], wreg[1], xa.x, xa.y);
+                bacc.mma(wreg[2], wreg[3], xa.z, xa.w);
+                bacc.mma(wreg[4], wreg[5], xb.x, xb.y);
+                bacc.mma(wreg[6], wreg[7], xb.z, xb.w);
+                acc[tg].v0 = __fmaf_rn(d0, bacc.v0, acc[tg].v0);
+                acc[tg].v1 = __fmaf_rn(d0, bacc.v1, acc[tg].v1);
+                acc[tg].v2 = __fmaf_rn(d2, bacc.v2, acc[tg].v2);
+                acc[tg].v3 = __fmaf_rn(d2, bacc.v3, acc[tg].v3);
+                acc[tg].v4 = __fmaf_rn(d0, bacc.v4, acc[tg].v4);
+                acc[tg].v5 = __fmaf_rn(d0, bacc.v5, acc[tg].v5);
+                acc[tg].v6 = __fmaf_rn(d2, bacc.v6, acc[tg].v6);
+                acc[tg].v7 = __fmaf_rn(d2, bacc.v7, acc[tg].v7);
+            }
+        } else {
+            const __half2 hd = __half2half2(__ushort_as_half(d16));
+            uint32_t wreg[8];
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const uint32_t q4 = ld2_cs(qs + 4 * g) ^ 0x80808080u;
+                const uint32_t u0 = __byte_perm(q4, c64, 0x5150u);
+                const uint32_t u1 = __byte_perm(q4, c64, 0x5352u);
+                const __half2 p0 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&u0), c1152), hd);
+                const __half2 p1 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&u1), c1152), hd);
+                wreg[2 * g + 0] = *reinterpret_cast<const uint32_t*>(&p0);
+                wreg[2 * g + 1] = *reinterpret_cast<const uint32_t*>(&p1);
+            }
+#pragma unroll
+            for (int tg = 0; tg < TG; ++tg) {
+                const uint4* xp = xbase + tok_u4[tg] + 8 * win;
+                const uint4 xa = __ldg(xp);
+                const uint4 xb = __ldg(xp + 1);
+                acc[tg].mma(wreg[0], wreg[1], xa.x, xa.y);
+                acc[tg].mma(wreg[2], wreg[3], xa.z, xa.w);
+                acc[tg].mma(wreg[4], wreg[5], xb.x, xb.y);
+                acc[tg].mma(wreg[6], wreg[7], xb.z, xb.w);
+            }
         }
     }
 #pragma unroll

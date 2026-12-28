@@ -38,6 +38,7 @@
 #include "ds4_pipe_feed_s24.hpp"
 #include "ds4_store_s26.hpp"
 #include "ds4_store_s45.hpp"
+#include "ds4_s46_bsoa_shadow.hpp"
 #include "ds4_model.hpp"
 #include "ds4_lane_wave.hpp"
 #include "ds4_pctree.hpp"
@@ -2084,6 +2085,20 @@ struct Model::Impl {
     std::vector<uint8_t*> ram_slots, ram_chunks;
     std::vector<size_t> ram_chunk_bytes;
     bool ram_pinned = false;   // the slots are pinned memory (the prompt path DMAs them from where they lie)
+    // Wave S46-A: Zero-copy pinned NUMA-local pre-packed BSOA half_blob shadow for copy_mode l.ram experts.
+    struct BsoaShadowLayer {
+        int first_slot = -1;
+        int num_slots = 0;
+        int nm = 0;
+        bool is_bsoa = false;
+        std::array<os::ThpBuf, 8> thp{};
+        std::array<uint8_t*, 8> ptr{};
+        std::array<size_t, 8> bytes{};
+        std::array<size_t, 8> unit_b{};
+        std::array<uint8_t, 8> pinned{};
+    };
+    std::vector<BsoaShadowLayer> bsoa_shadow;
+    bool bsoa_shadow_ready = false;
     bool ln_zc = false;        // the stream lane pulls the CPU lane's copied experts in place (zc_pin)
     // the one-GPU decode path (one_gpu_path, at load): the copies pulled in place (DS4_STREAM_ZC), a verify window's
     // experts streamed (DS4_STREAM_WIN), streamed experts kept in a GGUF's recent slots (DS4_LAND), the wait for the
@@ -3500,6 +3515,16 @@ struct Model::Impl {
             }
         }
         kv_pool_free();
+        for (auto& bs : bsoa_shadow) {
+            for (int m = 0; m < bs.nm && m < 8; ++m) {
+                if (bs.pinned[(size_t) m] && bs.ptr[(size_t) m] != nullptr)
+                    (void) cudaHostUnregister(bs.ptr[(size_t) m]);
+                if (bs.thp[(size_t) m].raw != nullptr) os::thp_free(bs.thp[(size_t) m]);
+                else if (bs.ptr[(size_t) m] != nullptr) os::anon_free(bs.ptr[(size_t) m], bs.bytes[(size_t) m]);
+            }
+        }
+        bsoa_shadow.clear();
+        bsoa_shadow_ready = false;
         for (size_t i = 0; i < ram_chunks.size(); ++i) {
             if (ram_pinned || (i < zc_chunk.size() && zc_chunk[i] == 1)) (void) cudaHostUnregister(ram_chunks[i]);
             os::anon_free(ram_chunks[i], ram_chunk_bytes[i]);
@@ -5174,6 +5199,52 @@ struct Model::Impl {
             const size_t nb = (size_t) (mx_n(r) / NH) * mx_row_b(l, r);
             for (int X = 0; X < NH; ++X)
                 std::memcpy(ram_part[(size_t) s][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r], blob + l.lay.trellis[r] + (size_t) X * nb, nb);
+        }
+    }
+    const uint8_t* bsoa_shadow_ptr(int il, int mi, int ram_slot, bool& out_is_bsoa) const {
+        if (!bsoa_shadow_ready || il < 0 || (size_t) il >= bsoa_shadow.size() || mi < 0 || mi >= 8) return nullptr;
+        const BsoaShadowLayer& bs = bsoa_shadow[(size_t) il];
+        if (mi >= bs.nm || bs.ptr[(size_t) mi] == nullptr || !bs.pinned[(size_t) mi]) return nullptr;
+        const size_t off = strata::ds4::s46::shadow_slot_offset(ram_slot, bs.first_slot, bs.num_slots, bs.unit_b[(size_t) mi]);
+        if (off == ~size_t{0}) return nullptr;
+        out_is_bsoa = bs.is_bsoa;
+        return bs.ptr[(size_t) mi] + off;
+    }
+    void fill_bsoa_shadow_from_blob(const Layer& l, const uint8_t* full_blob, int ram_slot, std::vector<uint8_t>& scratch) const {
+        if (!bsoa_shadow_ready || l.il < 0 || (size_t) l.il >= bsoa_shadow.size() || full_blob == nullptr) return;
+        const BsoaShadowLayer& bs = bsoa_shadow[(size_t) l.il];
+        if (bs.num_slots <= 0 || bs.nm <= 0) return;
+        for (int m = 0; m < bs.nm && m < 8; ++m) {
+            if (bs.ptr[(size_t) m] == nullptr) continue;
+            const size_t ub = bs.unit_b[(size_t) m];
+            const size_t off = strata::ds4::s46::shadow_slot_offset(ram_slot, bs.first_slot, bs.num_slots, ub);
+            if (off == ~size_t{0}) continue;
+            uint8_t* dst = bs.ptr[(size_t) m] + off;
+            const Layer& lx = member(l, m);
+            const x3::ExpertLayout& glay = l.nm > 1 ? lx.hlay : l.lay;
+            const int gff = l.nm > 1 ? lx.ffn : g.ff;
+            const bool need_bsoa = bs.is_bsoa && gg::bsoa_role_mask(glay) != 0;
+            const uint8_t* half_src = full_blob;
+            if (l.nm > 1) {
+                if (scratch.size() < ub) scratch.resize(ub);
+                uint8_t* hbuf = scratch.data();
+                for (int r = 0; r < 2; ++r)
+                    std::memcpy(hbuf + glay.trellis[r], full_blob + l.lay.trellis[r] + mx_read_off(l, m, r),
+                                mx_read_len(l, m, r));
+                size_t dr = 0, d0 = 0, dh = 0;
+                down_cut(l, m, dr, d0, dh);
+                const uint8_t* s2 = full_blob + l.lay.trellis[2] + d0;
+                uint8_t* d2 = hbuf + glay.trellis[2];
+                for (int row = 0; row < g.dim; ++row)
+                    std::memcpy(d2 + (size_t) row * dh, s2 + (size_t) row * dr, dh);
+                half_src = hbuf;
+            }
+            if (need_bsoa) {
+                if (!gg::repack_expert_soa_host(glay, g.dim, gff, half_src, dst))
+                    std::memcpy(dst, half_src, ub);
+            } else {
+                std::memcpy(dst, half_src, ub);
+            }
         }
     }
     // expert e (from the file) -> its blob; and member m of nm's part of a blob (gate / up rows [m n_ff / nm, ..), down
@@ -9063,6 +9134,20 @@ struct Model::Impl {
         it.v = v;
         bool in_ram = !l.ram.empty() && l.ram[(size_t) e] >= 0;
         const uint8_t* store_blob = nullptr;   // (lent tail RAM backup or RAM store holds it: zero disk read!)
+        // Wave S46-A: Zero-copy pinned NUMA-local pre-packed BSOA half_blob direct PCIe DMA for copy_mode l.ram!
+        if (in_ram && copy_mode && bsoa_shadow_ready) {
+            bool sh_bsoa = false;
+            const uint8_t* sh_p = bsoa_shadow_ptr(l.il, mi, l.ram[(size_t) e], sh_bsoa);
+            if (sh_p != nullptr) {
+                it.src[0] = sh_p;
+                it.half_blob = true;
+                it.from_bsoa = sh_bsoa;
+                it.stage = -1;
+                it.left.store(0, std::memory_order_relaxed);
+                ++c.it_ram;
+                return;
+            }
+        }
         // Wave S26 Track 1: check lent tail_bak FIRST (direct pinned half_blob DMA, 0 staging memcpy) using exact valid_b0!
         if (!in_ram && l.slot[(size_t) e] >= l.pv_n && l.slot[(size_t) e] >= l.n_main) {
             const Layer& lx = member(l, mi);
@@ -11342,6 +11427,96 @@ struct Model::Impl {
                 }
             }
         }
+        // Wave S46-A: Build zero-copy pinned NUMA-local pre-packed BSOA half_blob shadow for copy_mode experts
+        // when NH > 1 or BSOA is active (eliminates cross-NUMA IoQueue memcpy, 2D down DMA, and GPU BSOA repack!).
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if (strata::ds4::s46::prefill_bsoa_shadow_enabled() && copy_mode && ram_held > 0 && !devs.empty()) {
+            const double ts0 = now_ms();
+            bsoa_shadow.assign(L.size(), BsoaShadowLayer{});
+            size_t total_sh_bytes = 0;
+            int sh_layers = 0;
+            bool sh_ok = true;
+            for (const Layer& l : L) {
+                if (l.il < 0 || (size_t) l.il >= L.size() || l.mtp || l.lay.fmt != gg::kFmtMXFP4) continue;
+                const int ns = n_copy[(size_t) l.il] + (n_copy[(size_t) l.il] > 0 ? spare_of(l) : 0);
+                if (ns <= 0 || first[(size_t) l.il] < 0 || l.nm <= 0 || l.nm > 8) continue;
+                BsoaShadowLayer& bs = bsoa_shadow[(size_t) l.il];
+                bs.first_slot = first[(size_t) l.il];
+                bs.num_slots = ns;
+                bs.nm = l.nm;
+                bs.is_bsoa = gg::bsoa_role_mask(l.nm > 1 ? member(l, 0).hlay : l.lay) != 0;
+                for (int m = 0; m < l.nm && sh_ok; ++m) {
+                    const Layer& lx = member(l, m);
+                    const size_t ub = l.nm > 1 ? unit(lx) : l.blob;
+                    const size_t bytes = (size_t) ns * ub;
+                    bs.unit_b[(size_t) m] = ub;
+                    bs.bytes[(size_t) m] = bytes;
+                    const int nd = (lx.dev >= 0 && (size_t) lx.dev < devs.size()) ? dev_numa_node((size_t) lx.dev) : -1;
+                    os::ThpBuf tb = os::thp_alloc(bytes, true, nd);
+                    if (tb.ptr != nullptr) {
+                        bs.thp[(size_t) m] = tb;
+                        bs.ptr[(size_t) m] = (uint8_t*) tb.ptr;
+                        bs.bytes[(size_t) m] = tb.pin_bytes;
+                    } else {
+                        bs.ptr[(size_t) m] = (uint8_t*) os::anon_alloc(bytes, nd, 1);
+                    }
+                    if (bs.ptr[(size_t) m] == nullptr) { sh_ok = false; break; }
+                    if (lx.dev >= 0 && (size_t) lx.dev < devs.size()) (void) cudaSetDevice(devs[(size_t) lx.dev].id);
+                    if (cudaHostRegister(bs.ptr[(size_t) m], bs.bytes[(size_t) m], cudaHostRegisterPortable) == cudaSuccess) {
+                        bs.pinned[(size_t) m] = 1;
+                        total_sh_bytes += bytes;
+                    } else {
+                        (void) cudaGetLastError();
+                        sh_ok = false;
+                        break;
+                    }
+                }
+                if (sh_ok) ++sh_layers;
+            }
+            if (sh_ok && sh_layers > 0) {
+                bsoa_shadow_ready = true;
+                struct ShJob { int il, slot; };
+                std::vector<ShJob> sjobs;
+                sjobs.reserve((size_t) ram_held);
+                for (const Layer& l : L) {
+                    if (l.il < 0 || (size_t) l.il >= bsoa_shadow.size() || bsoa_shadow[(size_t) l.il].num_slots <= 0) continue;
+                    for (int e = 0; e < l.n_exp; ++e)
+                        if (!l.ram.empty() && l.ram[(size_t) e] >= 0) sjobs.push_back({l.il, l.ram[(size_t) e]});
+                }
+                std::atomic<size_t> sidx{0};
+                const size_t nthr = std::min<size_t>(16, std::max<size_t>(1, sjobs.size()));
+                std::vector<std::thread> sths;
+                sths.reserve(nthr);
+                for (size_t t = 0; t < nthr; ++t) {
+                    sths.emplace_back([&] {
+                        std::vector<uint8_t> full_b, half_b;
+                        while (true) {
+                            const size_t i = sidx.fetch_add(1, std::memory_order_relaxed);
+                            if (i >= sjobs.size()) break;
+                            const Layer& l = L[(size_t) sjobs[i].il];
+                            if (full_b.size() < l.blob) full_b.resize(l.blob);
+                            ram_to_blob(l, sjobs[i].slot, full_b.data());
+                            fill_bsoa_shadow_from_blob(l, full_b.data(), sjobs[i].slot, half_b);
+                        }
+                    });
+                }
+                for (auto& th : sths) th.join();
+                std::fprintf(stderr, "ds4: Wave S46-A pre-packed BSOA pinned NUMA-local shadow: %zu experts across %d layer(s) (%.2f GB) in %.2f s\n",
+                             sjobs.size(), sh_layers, (double) total_sh_bytes / 1e9, (now_ms() - ts0) / 1000.0);
+            } else {
+                for (auto& bs : bsoa_shadow) {
+                    for (int m = 0; m < bs.nm && m < 8; ++m) {
+                        if (bs.pinned[(size_t) m] && bs.ptr[(size_t) m] != nullptr)
+                            (void) cudaHostUnregister(bs.ptr[(size_t) m]);
+                        if (bs.thp[(size_t) m].raw != nullptr) os::thp_free(bs.thp[(size_t) m]);
+                        else if (bs.ptr[(size_t) m] != nullptr) os::anon_free(bs.ptr[(size_t) m], bs.bytes[(size_t) m]);
+                    }
+                }
+                bsoa_shadow.clear();
+                bsoa_shadow_ready = false;
+            }
+        }
+#endif
         zc_pin();
         return true;
     }
@@ -17794,23 +17969,35 @@ struct Model::Impl {
                       cudaStreamSynchronize(cs) == cudaSuccess;
                 if (got && l.nm > 1) half_to_blob(l, sw_h, m, sw_b);
             }
-            if (got) blob_to_ram(l, sw_b, sw.ram);
-            else sw.ram = -1;   // (back to the file's pages then)
+            if (got) {
+                blob_to_ram(l, sw_b, sw.ram);
+                if (bsoa_shadow_ready) {
+                    std::vector<uint8_t> sh_tmp;
+                    fill_bsoa_shadow_from_blob(l, sw_b, sw.ram, sh_tmp);
+                }
+            } else sw.ram = -1;   // (back to the file's pages then)
         } else if (sw.ram >= 0 && layer_bsoa) {
             // Wave S45-A: VRAM holds BSOA bytes, so populate the spare AoS RAM slot from ExpertStore (0 ms RAM hit)
             // or background read_mx_file() instead of permanently leaking --ram_held to slow SSD disk!
             bool got = false;
             if (ok && strata::ds4::s45::bsoa_swap_ram_preserve_enabled()) {
+                const uint8_t* src_blob = nullptr;
                 if (store) {
                     const int ss = store->find(l.il, sw.out);
                     if (ss >= 0) {
-                        blob_to_ram(l, store->blob(ss), sw.ram);
+                        src_blob = store->blob(ss);
+                        blob_to_ram(l, src_blob, sw.ram);
                         got = true;
                     }
                 }
                 if (!got && read_mx_file(l, sw.out, sw_b)) {
+                    src_blob = sw_b;
                     blob_to_ram(l, sw_b, sw.ram);
                     got = true;
+                }
+                if (got && bsoa_shadow_ready && src_blob != nullptr) {
+                    std::vector<uint8_t> sh_tmp;
+                    fill_bsoa_shadow_from_blob(l, src_blob, sw.ram, sh_tmp);
                 }
             }
             if (!got) sw.ram = -1;
