@@ -31,6 +31,7 @@
 #include "ds4_evt.hpp"
 #include "ds4_marks.hpp"
 #include "ds4_model.hpp"
+#include "ds4_kv_l3_s27.hpp"
 #include "ds4_pld.hpp"
 #include "ds4_pctree.hpp"
 #include "ds4_hold_s18.hpp"
@@ -881,6 +882,28 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                          (double) pinned_r / 1073741824.0);
         }
     }
+    // Wave S27: Persistent NVMe L3 tier behind RAM L2 (DS4_KV_L3_DIR / DS4_KV_L3_GB / DS4_KV_L3_MIN_TOK).
+    strata::ds4::s27::KvL3DiskCache kv_l3_cache;
+    strata::ds4::s27::KvL3AsyncWriter kv_l3_writer;
+    const size_t kv_l3_min_tok = (size_t) std::max(1.0, env_num("DS4_KV_L3_MIN_TOK", 16384));
+    if (kv_host_cache.enabled()) {
+        const char* l3_dir_env = std::getenv("DS4_KV_L3_DIR");
+        const double l3_gb = env_num("DS4_KV_L3_GB", 64.0);
+        if (l3_dir_env != nullptr && l3_dir_env[0] != '\0' && l3_gb > 0.0) {
+            const uint64_t l3_cap = (uint64_t) (l3_gb * 1073741824.0);
+            size_t loaded_l3 = 0, pruned_l3 = 0;
+            if (kv_l3_cache.configure(std::filesystem::path(l3_dir_env), l3_cap, m.slot_identity(),
+                                      strata::ds4::s27::KvL3DiskCache::kDefaultFreeFloor, &loaded_l3, &pruned_l3)) {
+                kv_l3_writer.start(&kv_l3_cache);
+                std::fprintf(stderr,
+                             "ds4: host KV L3 NVMe pool: %s (%.1f GiB cap, min %zu tok; %zu saved / %.2f GiB ready, %zu pruned)\n",
+                             l3_dir_env, l3_gb, kv_l3_min_tok, loaded_l3,
+                             (double) kv_l3_cache.total_bytes() / 1073741824.0, pruned_l3);
+            } else {
+                std::fprintf(stderr, "ds4: host KV L3 NVMe pool: failed to open %s (disabled)\n", l3_dir_env);
+            }
+        }
+    }
     const auto to_slot_pics = [](const std::vector<Pic>& pv) {
         std::vector<strata::ds4::SlotPic> out;
         out.reserve(pv.size());
@@ -910,6 +933,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
         const double ms = now_ms() - tp0;
         const bool was_pinned = buf.pinned;
+        if (kv_l3_cache.enabled() && t.size() >= kv_l3_min_tok && !kv_l3_cache.has_exact(t, sp)) {
+            (void) kv_l3_writer.enqueue(t, sp, m.check_positions(), buf.ptr, saved);
+        }
         kv_host_cache.commit(t, sp, m.check_positions(), std::move(buf), saved, false, (int64_t) cur_rid);
         std::fprintf(stderr,
                      "ds4: host KV L2 parked %zu tok (%zu pics, %.1f MB in %.1f ms, %.1f GB/s, %s); %zu entries (%.2f/%.2f GiB)\n",
@@ -929,6 +955,46 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         const auto pp = to_slot_pics(prompt_pics);
         size_t len = 0;
         const size_t best = kv_host_cache.pick(prompt, pp, floor, len);
+        size_t l3_len = 0, l3_whole_len = 0;
+        uint64_t l3_bytes = 0;
+        const size_t l3_best = kv_l3_cache.enabled()
+                                   ? kv_l3_cache.pick(prompt, pp, floor, l3_len, &l3_bytes, &l3_whole_len)
+                                   : SIZE_MAX;
+        if (l3_best != SIZE_MAX && l3_len > len && l3_len > floor) {
+            strata::ds4::PinnedHugeBuf buf;
+            if (kv_host_cache.acquire_buf((size_t) l3_bytes, buf)) {
+                const double tr0 = now_ms();
+                uint64_t got_b = 0;
+                size_t got_w = 0;
+                if (kv_l3_cache.load_into(l3_best, buf.ptr, buf.cap, got_b, got_w)) {
+                    std::string e;
+                    if (m.slot_load_pics(buf.ptr, (size_t) got_b, (int64_t) got_w, restored_pics, e, active_seqs)) {
+                        if (l3_len < got_w && !(m.restore((int64_t) l3_len) && (size_t) m.pos() == l3_len)) {
+                            std::fprintf(stderr, "ds4: host KV L3 rewind to %zu of %zu failed - reading prompt again\n",
+                                         l3_len, got_w);
+                            m.reset();
+                            restored_pics.clear();
+                            kv_host_cache.recycle_buf(std::move(buf));
+                            return 0;
+                        }
+                        const double ms = now_ms() - tr0;
+                        whole = (l3_len == got_w);
+                        const bool was_pinned = buf.pinned;
+                        // Promote loaded NVMe L3 slot into RAM L2 for future turns!
+                        kv_host_cache.commit(m.tokens(), restored_pics, m.check_positions(), std::move(buf), got_b,
+                                             false, (int64_t) rid);
+                        std::fprintf(stderr,
+                                     "ds4: host KV L3 NVMe restored %zu/%zu tok (%zu pics, %.1f MB in %.1f ms, %.1f GB/s, %s); %zu new tok\n",
+                                     l3_len, got_w, restored_pics.size(), (double) got_b / 1e6, ms,
+                                     ms > 0.0 ? ((double) got_b / 1e9) / (ms / 1e3) : 0.0,
+                                     was_pinned ? "pinned-2M" : "pageable", prompt.size() - l3_len);
+                        return l3_len;
+                    }
+                    std::fprintf(stderr, "ds4: host KV L3 restore failed (%s)\n", e.c_str());
+                }
+                kv_host_cache.recycle_buf(std::move(buf));
+            }
+        }
         if (best == SIZE_MAX) return 0;
         const auto& ent = kv_host_cache.entry(best);
         const size_t whole_len = ent.tokens.size();
@@ -1344,7 +1410,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             slot_trim("");   // (the folder over STRATA_DS4_SLOT_GB: the least recently used conversation goes first)
         }
     }
-    if (slot_max > 0) {
+    if (slot_max > 0 || kv_l3_cache.enabled()) {
 #if !defined(_WIN32)
         // (the server ends the engine with QUIT and waits for it; a SIGTERM to the whole process group - systemd
         // stopping a service, a supervisor killing the server's group - must not end it mid-write, and a server that
@@ -1591,8 +1657,15 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             int64_t gpu_len = 0;
             find_seq_clone(local_floor, gpu_src, gpu_len);
             size_t l2_peek = 0;
-            if (reuse && kv_host_cache.enabled() && r.ids.size() >= 2)
-                (void) kv_host_cache.pick(r.ids, to_slot_pics(pics), local_floor, l2_peek);
+            if (reuse && kv_host_cache.enabled() && r.ids.size() >= 2) {
+                const auto pp_peek = to_slot_pics(pics);
+                (void) kv_host_cache.pick(r.ids, pp_peek, local_floor, l2_peek);
+                if (kv_l3_cache.enabled()) {
+                    size_t l3_peek = 0;
+                    (void) kv_l3_cache.pick(r.ids, pp_peek, local_floor, l3_peek);
+                    if (l3_peek > l2_peek) l2_peek = l3_peek;
+                }
+            }
             const int64_t cloned = strata::ds4::kv_host_prefer_gpu_clone((size_t) std::max<int64_t>(0, gpu_len), l2_peek, local_floor)
                                        ? exec_seq_clone(gpu_src, gpu_len)
                                        : 0;
@@ -3946,6 +4019,40 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         eng.run();
         reader.join();
         settle_stop();
+        // Wave S27: Clean-shutdown persist of ALL active live GPU slots (>= kv_host_min) to NVMe L3 so restarts resume in <1 s!
+        if (kv_l3_cache.enabled()) {
+            const double ts0 = now_ms();
+            size_t live_saved = 0;
+            for (int s = 0; s < nseq; ++s) {
+                if (seq_closed[(size_t) s]) continue;
+                const auto& st = m.seq_tokens(s);
+                if (st.size() < kv_host_min) continue;
+                const auto sp = to_slot_pics((s == m.seq_bound()) ? held : held_of[(size_t) s]);
+                if (kv_l3_cache.has_exact(st, sp)) continue;
+                m.seq_bind(s);
+                const size_t need = m.slot_bytes(-1, sp.size());
+                std::vector<uint8_t> tmp(need);
+                std::string e;
+                const uint64_t got = m.slot_save_buf(tmp.data(), tmp.size(), sp, e, -1, /*mark_held=*/false);
+                if (got > 0 && kv_l3_cache.save_bytes(st, sp, m.check_positions(), tmp.data(), got)) {
+                    ++live_saved;
+                }
+            }
+            // Flush any RAM L2 entries not yet mirrored to NVMe L3 & drain async writer
+            for (size_t i = 0; i < kv_host_cache.entry_count(); ++i) {
+                const auto& ent = kv_host_cache.entry(i);
+                if (ent.closed || ent.tokens.size() < kv_host_min || ent.used_bytes == 0 || ent.buf.ptr == nullptr) continue;
+                if (kv_l3_cache.has_exact(ent.tokens, ent.pics)) continue;
+                if (kv_l3_cache.save_bytes(ent.tokens, ent.pics, ent.cks, ent.buf.ptr, ent.used_bytes)) {
+                    ++live_saved;
+                }
+            }
+            kv_l3_writer.stop_and_flush();
+            std::fprintf(stderr,
+                         "ds4: host KV L3 shutdown flush: %zu slot(s) persisted in %.0f ms (%zu total / %.2f GiB in %s)\n",
+                         live_saved, now_ms() - ts0, kv_l3_cache.entry_count(),
+                         (double) kv_l3_cache.total_bytes() / 1073741824.0, kv_l3_cache.dir_str().c_str());
+        }
     }
     // the engine ends (QUIT or the end of its input): the conversation in the model is set aside, and every one in
     // RAM is written to the folder, so the next run reads on from them
