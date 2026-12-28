@@ -11846,6 +11846,30 @@ struct Model::Impl {
         cfg.ram_avail = [] { return ram_avail(); };
         cfg.reserve = (size_t) (std::getenv("DS4_STORE_RESERVE") ? std::atoi(std::getenv("DS4_STORE_RESERVE")) : 192);
         cfg.vis_percent = std::getenv("DS4_STORE_ZC_FRAC") ? std::atoi(std::getenv("DS4_STORE_ZC_FRAC")) : 50;
+        // Wave S28: Strict per-stage NUMA-local ExpertStore (DS4_STORE_NUMA=1 default on multi-socket hosts).
+        const bool store_numa_on = std::getenv("DS4_STORE_NUMA") == nullptr || std::atoi(std::getenv("DS4_STORE_NUMA")) != 0;
+        if (store_numa_on && devs.size() > 1) {
+            cfg.layer_numa.assign((size_t) g.nl, -1);
+            for (const Layer& l : L) {
+                if (l.il >= 0 && l.il < g.nl && l.dev >= 0 && (size_t) l.dev < devs.size()) {
+                    const int nd = dev_numa_node((size_t) l.dev);
+                    if (nd >= 0) cfg.layer_numa[(size_t) l.il] = nd;
+                }
+            }
+            cfg.bind_chunk = [](void* h, size_t n, int nd) -> bool {
+#if defined(__linux__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                bool ok = strata::ds4::bind_host_numa(h, n, nd, /*move_pages=*/true);
+#if defined(MADV_HUGEPAGE)
+                const bool want_thp = std::getenv("DS4_STORE_HUGEPAGE") == nullptr || std::atoi(std::getenv("DS4_STORE_HUGEPAGE")) != 0;
+                if (want_thp) (void) ::madvise(h, n, MADV_HUGEPAGE);
+#endif
+                return ok;
+#else
+                (void) h; (void) n; (void) nd;
+                return false;
+#endif
+            };
+        }
         // (the GPU computing the store's experts over PCIe is opt-in, DS4_STORE_ZC=1: measured slower than the CPU lane alone on a
         // 5070 / PCIe 5.0 - the staging copy sits in the layer's critical path - and its answers depend on the timing of which lane
         // took which expert, the CPU lane's are the mmap path's byte for byte)
@@ -11902,9 +11926,10 @@ struct Model::Impl {
         if (std::getenv("DS4_AHEAD") == nullptr) ahead_mode = 0;
         for (Layer& l : L)
             if (l.il < g.nl && want_zc) l.zc.assign((size_t) l.n_exp, 0);
-        std::fprintf(stderr, "ds4: RAM store: up to %zu slots of %.1f MB (%.1f GB), policy %d, %d reader threads, %s reads\n",
+        std::fprintf(stderr, "ds4: RAM store: up to %zu slots of %.1f MB (%.1f GB), policy %d, %d reader threads, %s reads%s\n",
                      store->slots_max(), store->slot_bytes() / 1e6, store->slots_max() * (double) store->slot_bytes() / 1e9,
-                     (int) cfg.policy, cfg.threads, direct ? "unbuffered" : "BUFFERED (no direct handle)");
+                     (int) cfg.policy, cfg.threads, direct ? "unbuffered" : "BUFFERED (no direct handle)",
+                     store->numa_enabled() ? ", DS4_STORE_NUMA=1 (per-stage MPOL_BIND)" : "");
         if (want_zc) {
             if (!store->gpu_mapped()) {
                 std::fprintf(stderr, "ds4: RAM store: the arena could not be mapped for the GPU: zero-copy off\n");
@@ -11989,9 +12014,24 @@ struct Model::Impl {
                                  : std::min(list.size(), (size_t) (48e9 / (double) std::max<size_t>(1, L[0].blob)));
         const std::vector<std::pair<int, int>> head(list.begin(), list.begin() + (long) first), tail(list.begin() + (long) first, list.end());
         const size_t n = store->preload(head, leave);
-        std::fprintf(stderr, "ds4: RAM store: %zu of the profile's hottest experts read in (%.1f GB) in %.1f s%s\n", n,
-                     (double) n * (double) L[0].blob / 1e9, (now_ms() - t0) / 1000.0,
-                     tail.empty() ? "" : "; the rest is read in the background");
+        if (store->numa_enabled()) {
+            const int64_t loc = store->stats().numa_local_fills.load();
+            const int64_t rem = store->stats().numa_remote_fills.load();
+            size_t c0 = 0, c1 = 0;
+            for (size_t ci = 0; ci < store->chunk_count(); ++ci) {
+                if (store->chunk_numa(ci) == 0) ++c0;
+                else if (store->chunk_numa(ci) == 1) ++c1;
+            }
+            std::fprintf(stderr, "ds4: RAM store: %zu of the profile's hottest experts read in (%.1f GB) in %.1f s%s (NUMA chunks n0=%zu n1=%zu, locality=%.1f%% [%lld local / %lld remote])\n",
+                         n, (double) n * (double) L[0].blob / 1e9, (now_ms() - t0) / 1000.0,
+                         tail.empty() ? "" : "; the rest is read in the background",
+                         c0, c1, (loc + rem) > 0 ? 100.0 * (double) loc / (double) (loc + rem) : 100.0,
+                         (long long) loc, (long long) rem);
+        } else {
+            std::fprintf(stderr, "ds4: RAM store: %zu of the profile's hottest experts read in (%.1f GB) in %.1f s%s\n", n,
+                         (double) n * (double) L[0].blob / 1e9, (now_ms() - t0) / 1000.0,
+                         tail.empty() ? "" : "; the rest is read in the background");
+        }
         if (tail.empty()) return;
         store_bg = std::thread([this, tail, leave] {
             const double tb = now_ms();

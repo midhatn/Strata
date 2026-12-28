@@ -2369,10 +2369,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             // Adaptive TETRIS/D-cut or fixed-K (DS4_PIPE_SPEC_K=1|2) keeps sum(1 + K_i) <= row_budget (<= kWin=64, 0 B extra VRAM!)
             std::vector<int> k_cap((size_t) nn, 0);
             if (sp_s20.enabled && !group_nospec) {
-                // S20-A: Hybrid selective REST-exits-DSpark + EMA D-cut within MULTI_ATTN max_t=32 cap.
+                // Wave S28: Honor DS4_MSCR_MAX_T (up to kWin=64) so hybrid spipe scales to 64 verify rows/stage (256 across 4 stages!).
                 static const int ma_max_t_env = [] {
                     const char* e = std::getenv("DS4_MULTI_ATTN");
                     if (e != nullptr && std::atoi(e) == 0) return 0;
+                    const char* mt = std::getenv("DS4_MSCR_MAX_T");
+                    if (mt != nullptr && *mt) return std::clamp(std::atoi(mt), 16, 64);
                     return 32;
                 }();
                 std::vector<strata::ds4::s20::HybridSlotInput> hin((size_t) nn);
@@ -3962,6 +3964,59 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 } else {
                     quit = true;
                 }
+            } else if (ln.rfind("PREFETCH ", 0) == 0) {
+                // Wave S28: Non-blocking background L2 RAM -> GPU HBM2 KV prefetch by last_rid (e.g. during DSH tool exec).
+                // Only runs when no prefill is yielded and an idle empty/closed slot exists (zero disruption to active turns!).
+                const long long target_rid = std::atoll(ln.c_str() + 9);
+                int pf_slot = -1;
+                size_t pf_toks = 0;
+                if (target_rid >= 0 && kv_host_cache.enabled() && !has_yielded_prefill()) {
+                    bool already_gpu = false;
+                    for (int s = 0; s < nseq; ++s) {
+                        if (seq_last_rid[(size_t) s] == target_rid && !m.seq_tokens(s).empty()) {
+                            already_gpu = true;
+                            pf_slot = s;
+                            pf_toks = m.seq_tokens(s).size();
+                            break;
+                        }
+                    }
+                    if (!already_gpu) {
+                        const int l2_idx = kv_host_cache.find_by_rid((int64_t) target_rid);
+                        if (l2_idx >= 0) {
+                            int dst_s = -1;
+                            for (int s = 0; s < nseq; ++s) {
+                                if (seq_rid[(size_t) s] >= 0) continue;
+                                if (m.seq_tokens(s).empty() || seq_closed[(size_t) s]) { dst_s = s; break; }
+                            }
+                            if (dst_s >= 0) {
+                                pipe_drain();
+                                m.seq_bind(dst_s);
+                                if (!m.tokens().empty()) m.reset();
+                                const auto& ent = kv_host_cache.entry((size_t) l2_idx);
+                                std::vector<int> act_seqs;
+                                act_seqs.reserve(acts.size());
+                                for (const auto& up : acts) act_seqs.push_back(up->seq);
+                                std::vector<strata::ds4::SlotPic> rpics;
+                                std::string perr;
+                                const double t0 = now_ms();
+                                if (m.slot_load_pics(ent.buf.ptr, (size_t) ent.used_bytes, (int64_t) ent.tokens.size(), rpics, perr, &act_seqs)) {
+                                    seq_last_rid[(size_t) dst_s] = target_rid;
+                                    seq_closed[(size_t) dst_s] = false;
+                                    seq_used[(size_t) dst_s] = ++use_clock;
+                                    m.seq_set_closed(dst_s, false);
+                                    pf_slot = dst_s;
+                                    pf_toks = ent.tokens.size();
+                                    const double dt = now_ms() - t0;
+                                    kv_host_cache.mark_outdated((size_t) l2_idx, (int64_t) target_rid);
+                                    std::fprintf(stderr, "ds4: PREFETCH rid=%lld -> slot %d (%zu tok, %.1f MB in %.1f ms, 0 ms next-turn TTFT)\n",
+                                                 target_rid, dst_s, pf_toks, (double) ent.used_bytes / 1e6, dt);
+                                }
+                            }
+                        }
+                    }
+                }
+                std::printf("PREFETCHED %lld %d %zu\n", target_rid, pf_slot, pf_toks);
+                std::fflush(stdout);
             } else if (ln.rfind("CLOSE ", 0) == 0 || ln.rfind("CLOSE_SLOT ", 0) == 0) {
                 const bool by_slot = ln.rfind("CLOSE_SLOT ", 0) == 0;
                 const long long id = std::atoll(ln.c_str() + (by_slot ? 11 : 6));

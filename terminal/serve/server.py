@@ -11397,6 +11397,35 @@ def make_handler(svc: Service):
             # the same for the slot files: else any site could overwrite a saved conversation or replace the live one
             if path.startswith("/slots/") and not self._own_page("conversations can be saved or restored"):
                 return
+            if path == "/v1/kv/prefetch":
+                # Wave S28: Non-blocking L2 RAM -> GPU HBM2 KV prefetch hint (e.g. from DSH during tool exec).
+                try:
+                    raw = self._read_body()
+                    data = json.loads(raw.decode("utf-8")) if raw else {}
+                except Exception:
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": "invalid JSON body"}})
+                    return
+                rid = data.get("rid")
+                if not isinstance(rid, int) or rid < 0:
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": "rid must be a non-negative integer"}})
+                    return
+                eng = getattr(svc, "engine", None)
+                sent = False
+                if eng is not None and getattr(eng, "proc", None) is not None and eng.proc.stdin is not None:
+                    try:
+                        wl = getattr(eng, "write_lock", None)
+                        if wl is not None:
+                            with wl:
+                                eng.proc.stdin.write(f"PREFETCH {rid}\n".encode("ascii"))
+                                eng.proc.stdin.flush()
+                        else:
+                            eng.proc.stdin.write(f"PREFETCH {rid}\n".encode("ascii"))
+                            eng.proc.stdin.flush()
+                        sent = True
+                    except Exception:
+                        sent = False
+                self._json(202, {"status": "queued" if sent else "skipped", "rid": rid})
+                return
             if path == "/unload":                            # give the GPU back now (between requests)
                 try:
                     wait_s = unload_wait(parse_qs(urlsplit(self.path).query).get("wait", [None])[0],

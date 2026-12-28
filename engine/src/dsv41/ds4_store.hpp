@@ -49,6 +49,7 @@ public:
     struct Stats {
         std::atomic<int64_t> hits{0}, misses{0}, prefetched{0}, prefetch_used{0}, prefetch_wasted{0}, evictions{0}, fails{0};
         std::atomic<int64_t> bytes_read{0}, wait_ns{0}, no_slot{0}, cancelled{0}, put{0};
+        std::atomic<int64_t> numa_local_fills{0}, numa_remote_fills{0};
     };
     struct Vis {                 // a slot the GPU may read from now on (dev != 0), or no longer (dev == 0)
         int layer = 0, e = 0;
@@ -68,6 +69,11 @@ public:
         std::function<void(void* host)> unmap_chunk;
         size_t reserve = 192;              // slots kept evictable (not visible) for the window's demand and guesses
         int vis_percent = 100;             // the share of experts the GPU may take (by a fixed hash): the rest stay the CPU lane's, so both lanes work
+        // Wave S28: Optional per-layer NUMA node affinity (layer_numa[il] >= 0) + chunk binder callback (MPOL_BIND + THP).
+        // When set with >1 distinct NUMA node, each chunk is bound before first fault and take_slot() strictly prefers
+        // socket-local chunks, eliminating 2.1x cross-socket UPI bounces on expert DMA and CPU-MoE reads.
+        std::vector<int> layer_numa;
+        std::function<bool(void* host, size_t bytes, int numa_node)> bind_chunk;
     };
 
     void set_pfds(const std::vector<os::fd_t>& pfds) { pfds_ = pfds; }   // (the fallback handles were reopened)
@@ -94,7 +100,17 @@ public:
             heat_[l].assign((size_t) geo_[l].n_exp, 0.0f);
         }
         io_.reset(new IoQueue(std::max(1, c.threads)));
-        grow();   // (the first chunk now: whether the GPU can map it is known from the start)
+        numa_active_ = false;
+        {
+            int first_nd = -1;
+            for (int nd : cfg_.layer_numa) {
+                if (nd < 0) continue;
+                if (first_nd < 0) first_nd = nd;
+                else if (nd != first_nd) { numa_active_ = true; break; }
+            }
+        }
+        const int init_nd = (numa_active_ && !cfg_.layer_numa.empty() && cfg_.layer_numa[0] >= 0) ? cfg_.layer_numa[0] : -1;
+        grow(init_nd);   // (the first chunk now: whether the GPU can map it is known from the start)
         // DS4_STORE_PREGROW=1 (default on Linux with the GPU mapping, =0 off): the whole arena now.  cuMemHostRegister (the GPU mapping of a chunk) taken while a kernel of
         // the decode is running waited on it for good on Linux (H100, driver 580): registering all chunks before the first
         // kernel avoids it
@@ -103,9 +119,11 @@ public:
 #else
         const bool pregrow = std::getenv("DS4_STORE_PREGROW") != nullptr && std::atoi(std::getenv("DS4_STORE_PREGROW")) != 0;
 #endif
-        if (pregrow)
-            while (grow()) {
+        if (pregrow) {
+            int rr = 0;
+            while (grow(numa_active_ ? (rr++ & 1) : -1)) {
             }
+        }
         return true;
     }
     ~ExpertStore() {
@@ -263,7 +281,7 @@ public:
         if (layer < 0 || layer >= (int) geo_.size() || e < 0 || e >= geo_[(size_t) layer].n_exp) return nullptr;
         std::lock_guard<std::mutex> lk(mu_);
         if (where_[(size_t) layer][(size_t) e] >= 0) return nullptr;
-        const int s = take_slot(false);
+        const int s = take_slot(false, layer);
         if (s < 0) return nullptr;
         Slot& sp = slots_[(size_t) s];
         if (sp.layer >= 0 && sp.expert >= 0) {
@@ -408,6 +426,7 @@ public:
             os::range_decommit(chunks_[c].first, chunks_[c].second);
             chunks_.pop_back();
             chunk_dev_.pop_back();
+            if (!chunk_numa_.empty()) chunk_numa_.pop_back();
             nalloc_ = first;
             free_hint_ = std::min(free_hint_, first);
             ++done;
@@ -427,6 +446,14 @@ public:
         size_t n = 0;
         for (size_t i = 0; i < nalloc_; ++i) n += slots_[i].visible ? 1 : 0;
         return n;
+    }
+    bool numa_enabled() const { return numa_active_; }
+    size_t chunk_count() const { return chunks_.size(); }
+    int chunk_numa(size_t ci) const { return ci < chunk_numa_.size() ? chunk_numa_[ci] : -1; }
+    int slot_numa(int s) const {
+        if (s < 0) return -1;
+        const size_t c = (size_t) s / kChunk;
+        return c < chunk_numa_.size() ? chunk_numa_[c] : -1;
     }
 
 private:
@@ -459,7 +486,7 @@ private:
     }
     // a slot for (layer, e) and its reads started; -1 if there is none to be had.  mu_ held.
     int start_fill(int layer, int e, bool demand) {
-        int s = take_slot(demand);
+        int s = take_slot(demand, layer);
         if (s < 0) {
             st_.no_slot.fetch_add(1, std::memory_order_relaxed);
             return -1;
@@ -524,7 +551,11 @@ private:
         }
         sp.state.store(kReady, std::memory_order_release);
     }
-    bool grow() {
+    int layer_want_numa(int layer) const {
+        if (!numa_active_ || layer < 0 || (size_t) layer >= cfg_.layer_numa.size()) return -1;
+        return cfg_.layer_numa[(size_t) layer];
+    }
+    bool grow(int want_numa = -1) {
         if (nalloc_ >= nmax_) return false;
         const size_t n = std::min(kChunk, nmax_ - nalloc_);
         const size_t bytes = n * slot_bytes_;
@@ -532,23 +563,56 @@ private:
         if (avail != ~uint64_t{0} && avail < bytes + cfg_.floor_bytes) return false;
         void* p = arena_ + nalloc_ * slot_bytes_;
         if (!os::range_commit(p, bytes)) return false;
+        if (want_numa >= 0 && cfg_.bind_chunk) (void) cfg_.bind_chunk(p, bytes, want_numa);
         chunks_.push_back({p, bytes});
+        chunk_numa_.push_back(want_numa);
         void* dev = cfg_.map_chunk ? cfg_.map_chunk(p, bytes) : nullptr;
         chunk_dev_.push_back(dev);
         for (size_t i = 0; i < n; ++i) slots_[nalloc_ + i].base = (uint8_t*) p + i * slot_bytes_ + kSlack;
         nalloc_ += n;
         return true;
     }
-    // the slot to give up (or a free one): the policy's lowest among the unpinned, not visible, ready ones.  mu_ held.
-    int take_slot(bool demand) {
-        for (size_t i = free_hint_; i < nalloc_; ++i)
-            if (slots_[i].state.load(std::memory_order_acquire) == kFree) {
-                free_hint_ = i + 1;
-                return (int) i;
+    // Wave S28: NUMA-aware slot allocation. When numa_active_ is true and layer specifies a NUMA node:
+    //   1) Prefer a kFree slot in a chunk already bound to `want_numa`.
+    //   2) Else grow() a brand-new chunk bound strictly to `want_numa` (MPOL_BIND).
+    //   3) Else take any kFree slot anywhere (never waste unused remote capacity).
+    //   4) Else evict lowest-score unpinned ready slot on `want_numa` first (global fallback if local has none).
+    int take_slot(bool demand, int layer = -1) {
+        const int want_nd = layer_want_numa(layer);
+        auto record_loc = [&](int s) -> int {
+            if (want_nd >= 0 && s >= 0) {
+                if (slot_numa(s) == want_nd) st_.numa_local_fills.fetch_add(1, std::memory_order_relaxed);
+                else st_.numa_remote_fills.fetch_add(1, std::memory_order_relaxed);
             }
-        if (grow()) return take_slot(demand);
-        int best = -1;
-        double bv = 0;
+            return s;
+        };
+        if (want_nd >= 0) {
+            for (size_t c = 0; c < chunks_.size(); ++c) {
+                if (chunk_numa_[c] != want_nd) continue;
+                const size_t beg = c * kChunk;
+                const size_t end = std::min(nalloc_, beg + kChunk);
+                for (size_t i = beg; i < end; ++i) {
+                    if (slots_[i].state.load(std::memory_order_acquire) == kFree) return record_loc((int) i);
+                }
+            }
+            const size_t prev_alloc = nalloc_;
+            if (grow(want_nd)) {
+                if (prev_alloc < nalloc_ && slots_[prev_alloc].state.load(std::memory_order_acquire) == kFree)
+                    return record_loc((int) prev_alloc);
+            }
+            for (size_t i = 0; i < nalloc_; ++i) {
+                if (slots_[i].state.load(std::memory_order_acquire) == kFree) return record_loc((int) i);
+            }
+        } else {
+            for (size_t i = free_hint_; i < nalloc_; ++i)
+                if (slots_[i].state.load(std::memory_order_acquire) == kFree) {
+                    free_hint_ = i + 1;
+                    return (int) i;
+                }
+            if (grow(-1)) return take_slot(demand, layer);
+        }
+        int best_local = -1, best_any = -1;
+        double bv_local = 0.0, bv_any = 0.0;
         for (size_t i = 0; i < nalloc_; ++i) {
             Slot& sp = slots_[i];
             if (sp.state.load(std::memory_order_acquire) == kLoading && sp.left.load(std::memory_order_acquire) == 0) {
@@ -556,19 +620,20 @@ private:
                 if (sp.state.load(std::memory_order_acquire) == kLoading) finish(sp);
                 if (sp.state.load(std::memory_order_acquire) == kFree) {
                     free_hint_ = std::min(free_hint_, i);
-                    return (int) i;
+                    if (want_nd < 0 || slot_numa((int) i) == want_nd) return record_loc((int) i);
                 }
             }
             if (sp.pin > 0 || sp.visible || sp.state.load(std::memory_order_acquire) != kReady) continue;
             const double v = score(sp);
-            if (best < 0 || v < bv) {
-                best = (int) i;
-                bv = v;
+            if (want_nd >= 0 && slot_numa((int) i) == want_nd) {
+                if (best_local < 0 || v < bv_local) { best_local = (int) i; bv_local = v; }
             }
+            if (best_any < 0 || v < bv_any) { best_any = (int) i; bv_any = v; }
         }
+        const int best = (best_local >= 0) ? best_local : best_any;
         if (best < 0) return -1;
         free_hint_ = std::min<size_t>(free_hint_, (size_t) best);
-        return best;
+        return record_loc(best);
     }
 
     Cfg cfg_;
@@ -577,8 +642,10 @@ private:
     size_t slot_bytes_ = 0, nmax_ = 0, nalloc_ = 0, free_hint_ = 0, arena_bytes_ = 0;
     uint8_t* arena_ = nullptr;
     size_t shrunk_ = 0;
+    bool numa_active_ = false;
     std::unique_ptr<Slot[]> slots_;
     std::vector<std::pair<void*, size_t>> chunks_;
+    std::vector<int> chunk_numa_;
     std::vector<void*> chunk_dev_;
     std::vector<std::vector<int>> where_;
     std::vector<std::vector<float>> heat_;

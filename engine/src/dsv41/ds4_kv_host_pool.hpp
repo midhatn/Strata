@@ -822,6 +822,22 @@ public:
         free_alloc_bytes_ = 0;
     }
 
+    // Wave S28: Locate most recent parked L2 entry by conversation last_rid (for non-blocking PREFETCH <rid>).
+    int find_by_rid(int64_t rid) const {
+        if (rid < 0) return -1;
+        int best = -1;
+        uint64_t best_clk = 0;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const Entry& e = entries_[i];
+            if (e.last_rid != rid || e.buf.ptr == nullptr || e.tokens.empty()) continue;
+            if (best < 0 || e.clock > best_clk) {
+                best = (int) i;
+                best_clk = e.clock;
+            }
+        }
+        return best;
+    }
+
     // True if an identical (tokens, pics) state is already cached (bumps clock, restores active status, skips D2H).
     bool has_exact(const std::vector<int32_t>& tokens, const std::vector<SlotPic>& pics, int64_t last_rid = -1) {
         for (Entry& e : entries_) {
