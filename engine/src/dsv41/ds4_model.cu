@@ -31,6 +31,7 @@
 #include "ds4_handoff_s21.hpp"
 #include "ds4_vmm_promote_s23.hpp"
 #include "ds4_pipe_feed_s24.hpp"
+#include "ds4_store_s26.hpp"
 #include "ds4_model.hpp"
 #include "ds4_lane_wave.hpp"
 #include "ds4_pctree.hpp"
@@ -900,7 +901,7 @@ struct Dev {
     int tail_k = 0;
     // Host RAM backup of lent tail region so borrow_end() restores via fast PCIe DMA instead of slow disk reads
     uint8_t* tail_bak = nullptr;
-    size_t tail_bak_cap = 0, tail_bak_alloc = 0, tail_bak_b0 = 0, tail_bak_len = 0;
+    size_t tail_bak_cap = 0, tail_bak_alloc = 0, tail_bak_b0 = 0, tail_bak_len = 0, tail_bak_valid_b0 = 0;
     std::vector<uint8_t> tail_step_clean;
     // (--parallel) a multi step's new compressed rows of each row's conversation gathered for the other groups' readers:
     // kWin ckv rows, then kWin index-key rows
@@ -3418,7 +3419,7 @@ struct Model::Impl {
 #endif
                 os::anon_free(d.tail_bak, d.tail_bak_alloc > 0 ? d.tail_bak_alloc : d.tail_bak_cap);
                 d.tail_bak = nullptr;
-                d.tail_bak_cap = d.tail_bak_alloc = d.tail_bak_b0 = d.tail_bak_len = 0;
+                d.tail_bak_cap = d.tail_bak_alloc = d.tail_bak_b0 = d.tail_bak_len = d.tail_bak_valid_b0 = 0;
             }
         }
         quit.store(true);
@@ -9007,15 +9008,9 @@ struct Model::Impl {
         it.e = e;
         it.v = v;
         bool in_ram = !l.ram.empty() && l.ram[(size_t) e] >= 0;
-        const uint8_t* store_blob = nullptr;   // (the RAM store or lent tail RAM backup holds it: copied into staging, zero disk read!)
-        if (!in_ram && store && l.nm == 1) {
-            const int ss = store->find(l.il, e);
-            if (ss >= 0) {
-                store_blob = store->blob(ss);
-                in_ram = true;
-            }
-        }
-        if (!in_ram && l.slot[(size_t) e] >= l.pv_n) {
+        const uint8_t* store_blob = nullptr;   // (lent tail RAM backup or RAM store holds it: zero disk read!)
+        // Wave S26 Track 1: check lent tail_bak FIRST (direct pinned half_blob DMA, 0 staging memcpy) using exact valid_b0!
+        if (!in_ram && l.slot[(size_t) e] >= l.pv_n && l.slot[(size_t) e] >= l.n_main) {
             const Layer& lx = member(l, mi);
             if (lx.dev >= 0 && lx.dev < (int) devs.size()) {
                 const Dev& dl = devs[(size_t) lx.dev];
@@ -9023,7 +9018,8 @@ struct Model::Impl {
                 if (dl.tail_bak != nullptr && dl.tail_bak_len > 0 && lx.xbase != nullptr && dl.tail != nullptr) {
                     const size_t t_off = (size_t) (lx.xbase - dl.tail) + (size_t) (l.slot[(size_t) e] - l.n_main) * dl.tail_step;
                     const size_t base_b0 = dl.tail_bytes - std::min(dl.tail_bytes, dl.tail_bak_cap);
-                    if (t_off >= dl.tail_bak_b0 && t_off >= base_b0 && t_off + ub <= dl.tail_bak_b0 + dl.tail_bak_len) {
+                    const size_t cov_b0 = dl.tail_bak_valid_b0 < dl.tail_bak_b0 ? dl.tail_bak_valid_b0 : dl.tail_bak_b0;
+                    if (strata::ds4::s26::tail_bak_covers_expert(t_off, ub, cov_b0, dl.tail_bytes, base_b0)) {
                         store_blob = dl.tail_bak + (t_off - base_b0);
                         in_ram = true;
                         it.half_blob = true;
@@ -9038,6 +9034,14 @@ struct Model::Impl {
                         }
                     }
                 }
+            }
+        }
+        // Wave S26 Track 2: query 2 MB THP ExpertStore on BOTH TP=1 and TP=2 (flow_pump slices TP=2 via mx_read_off + dpart!).
+        if (!in_ram && store && (l.nm == 1 || strata::ds4::s26::store_tp2_enabled())) {
+            const int ss = store->find(l.il, e);
+            if (ss >= 0) {
+                store_blob = store->blob(ss);
+                in_ram = true;
             }
         }
         if (in_ram && ((ram_pinned && !(copy_mode && NH > 1)) || (copy_mode && flow_copy_dma_on() && NH == 1)) &&
@@ -11952,18 +11956,24 @@ struct Model::Impl {
         // token on the 251 GB R9700 box, 2.9 ms of a 49 ms token), then the lane's experts the profile never saw.  Last in the list: they
         // take only the slots the likely ones left.  DS4_STORE_SPARE=0: off.
         if (strata::ds4::store_feature_default(env_tri("DS4_STORE_SPARE"), defaults_026())) {
-            std::vector<std::pair<double, std::pair<int, int>>> vr, zero;
+            // Wave S26 Track 2: prioritize lent-tail experts (slot >= n_main) ahead of permanent VRAM so 100% of
+            // streamable experts are guaranteed resident in 2 MB THP RAM!
+            std::vector<std::pair<double, std::pair<int, int>>> tail_vr, perm_vr, zero;
             for (const Layer& l : L) {
                 if (l.il >= g.nl) continue;
                 const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
                 for (int e = 0; e < l.n_exp; ++e) {
-                    if (l.slot[(size_t) e] >= 0) vr.push_back({(double) p[e] / (double) l.blob, {l.il, e}});
-                    else if (p[e] == 0) zero.push_back({0.0, {l.il, e}});
+                    const int tier = strata::ds4::s26::preload_tier(l.slot[(size_t) e], l.n_main, p[e]);
+                    if (tier == 1) tail_vr.push_back({(double) p[e] / (double) l.blob, {l.il, e}});
+                    else if (tier == 2) zero.push_back({0.0, {l.il, e}});
+                    else if (tier == 3) perm_vr.push_back({(double) p[e] / (double) l.blob, {l.il, e}});
                 }
             }
-            std::stable_sort(vr.begin(), vr.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-            for (const auto& c : vr) list.push_back(c.second);
+            std::stable_sort(tail_vr.begin(), tail_vr.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            std::stable_sort(perm_vr.begin(), perm_vr.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (const auto& c : tail_vr) list.push_back(c.second);
             for (const auto& c : zero) list.push_back(c.second);
+            for (const auto& c : perm_vr) list.push_back(c.second);
         }
         const double t0 = now_ms();
         // (with the spare experts in the list the reserve is theirs: last in the list, so the oldest ticks, so the first a demand read replaces)
@@ -25694,17 +25704,19 @@ struct Model::Impl {
             borrow_bind(c, C, d.tail + b0);
             c.C = C;
             cudaSetDevice(d.id);
-            // Coalesced per-step D2H backup into pre-faulted host RAM (0 ms on clean steps across repeat prompts!)
+            // Wave S26 Track 1: coalesced per-step D2H backup covering straddling & asymmetric peer min(pv_n) steps!
             d.tail_bak_len = 0;
-            const size_t bak_b0 = (d.tail_step > 0) ? (b0 / d.tail_step) * d.tail_step : b0;
-            const size_t bak_need = d.tail_bytes - bak_b0;
+            d.tail_bak_valid_b0 = b0;
+            const auto cov = strata::ds4::s26::plan_tail_bak_coverage(
+                b0, d.tail_bytes, d.tail_step, d.tail_k, d.tail_bak_cap,
+                strata::ds4::s26::tail_bak_full_step_enabled());
+            const size_t bak_need = d.tail_bytes - cov.valid_b0;
             if (d.tail_bak != nullptr && d.tail_bak_cap >= bak_need && lend_len > 0 && d.tail_step > 0 && d.tail_k > 0) {
                 const size_t base_b0 = d.tail_bytes - std::min(d.tail_bytes, d.tail_bak_cap);
-                const int st0 = (int) (bak_b0 / d.tail_step);
                 bool ok = true;
                 const bool tb_unpinned = (di >= tail_bak_pinned.size() || tail_bak_pinned[di] <= 0);
                 bool tb_drained = false;
-                int st = st0;
+                int st = cov.st0;
                 while (st < d.tail_k) {
                     if (d.tail_step_clean[(size_t) st]) { ++st; continue; }
                     int st1 = st + 1;
@@ -25725,11 +25737,13 @@ struct Model::Impl {
                     st = st1;
                 }
                 if (ok) {
-                    d.tail_bak_b0 = b0;
-                    d.tail_bak_len = lend_len;
+                    d.tail_bak_b0 = cov.restore_b0;
+                    d.tail_bak_len = cov.restore_len;
+                    d.tail_bak_valid_b0 = cov.valid_b0;
                 } else {
                     d.tail_step_clean.assign((size_t) d.tail_k, 0);
                     d.tail_bak_len = 0;
+                    d.tail_bak_valid_b0 = d.tail_bytes;
                 }
             }
             CK(cudaMemsetAsync(d.tail + b0, 0, lend_len, d.st));
