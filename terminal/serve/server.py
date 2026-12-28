@@ -11400,7 +11400,8 @@ def make_handler(svc: Service):
             if path == "/v1/kv/prefetch":
                 # Wave S28: Non-blocking L2 RAM -> GPU HBM2 KV prefetch hint (e.g. from DSH during tool exec).
                 try:
-                    raw = self._read_body()
+                    clen = int(self.headers.get("Content-Length") or 0)
+                    raw = self.rfile.read(clen) if clen > 0 else b""
                     data = json.loads(raw.decode("utf-8")) if raw else {}
                 except Exception:
                     self._json(400, {"error": {"type": "invalid_request_error", "message": "invalid JSON body"}})
