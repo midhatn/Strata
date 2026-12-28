@@ -22942,7 +22942,7 @@ struct Model::Impl {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
             if (c.nv6_pending_seq != 0u && c.nv6_ack != nullptr) {
                 if (!stream_memops_active || (tbo != nullptr && tbo->host_wait_only)) {
-                    if (!s17_host_wait(c.nv6_ack, c.nv6_pending_seq, err)) return false;
+                    wait_flags(c.nv6_ack, 1, 32, c.nv6_pending_seq, s);
                 } else if (!strata::ds4::sync_s17::stream_wait_ge_u32(s, c.nv6_ack, c.nv6_pending_seq)) {
                     err = "s17 engram nv6_ack wait failed";
                     return false;
@@ -23397,7 +23397,7 @@ struct Model::Impl {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
                     if (c.nv6_pending_seq != 0u && c.nv6_ack != nullptr) {
                         if (!stream_memops_active || (tbo != nullptr && tbo->host_wait_only)) {
-                            if (!s17_host_wait(c.nv6_ack, c.nv6_pending_seq, err)) return false;
+                            wait_flags(c.nv6_ack, 1, 32, c.nv6_pending_seq, s);
                         } else if (!strata::ds4::sync_s17::stream_wait_ge_u32(s, c.nv6_ack, c.nv6_pending_seq)) {
                             err = "s17 indexer topk/cand nv6_ack wait failed";
                             return false;
@@ -23689,7 +23689,7 @@ struct Model::Impl {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
         if (c.nv6_pending_seq != 0u && c.nv6_ack != nullptr) {
             if (!stream_memops_active || (tbo != nullptr && tbo->host_wait_only)) {
-                if (!s17_host_wait(c.nv6_ack, c.nv6_pending_seq, err)) return false;
+                wait_flags(c.nv6_ack, 1, 32, c.nv6_pending_seq, s);
             } else if (!strata::ds4::sync_s17::stream_wait_ge_u32(s, c.nv6_ack, c.nv6_pending_seq)) {
                 err = "s17 attn hc_post nv6_ack wait failed";
                 return false;
@@ -24830,7 +24830,7 @@ struct Model::Impl {
             }
             if (c.nv6_pending_seq != 0u && c.nv6_ack != nullptr) {
                 if (!stream_memops_active) {
-                    if (!s17_host_wait(c.nv6_ack, c.nv6_pending_seq, err)) return false;
+                    wait_flags(c.nv6_ack, 1, 32, c.nv6_pending_seq, s);
                 } else if (!strata::ds4::sync_s17::stream_wait_ge_u32(s, c.nv6_ack, c.nv6_pending_seq)) {
                     err = "s17 final nv6_ack wait failed";
                     return false;
@@ -24963,7 +24963,7 @@ struct Model::Impl {
                         }
                         if (c.nv6_pending_seq != 0u && c.nv6_ack != nullptr) {
                             if (!stream_memops_active || !s17_stage_warmed) {
-                                if (!s17_host_wait(c.nv6_ack, c.nv6_pending_seq, err)) return false;
+                                wait_flags(c.nv6_ack, 1, 32, c.nv6_pending_seq, s);
                             } else if (!strata::ds4::sync_s17::stream_wait_ge_u32(s, c.nv6_ack, c.nv6_pending_seq)) {
                                 err = "s17 il0 nv6_ack wait failed";
                                 return false;
@@ -25018,7 +25018,7 @@ struct Model::Impl {
                                     c.peer_pending_ack = nullptr;
                                 }
                                 if (c.nv6_pending_seq != 0u && c.nv6_ack != nullptr) {
-                                    if (!s17_host_wait(c.nv6_ack, c.nv6_pending_seq, err)) return false;
+                                    wait_flags(c.nv6_ack, 1, 32, c.nv6_pending_seq, s);
                                     c.nv6_pending_seq = 0u;
                                 }
                                 if (use_nv6 && mi == 1) {
@@ -25138,7 +25138,7 @@ struct Model::Impl {
                                 c0.nv6_flag != nullptr && c0.nv6_ack != nullptr, L0.nm, 0u};
                             const bool use_nv6 = strata::ds4::handoff_s21::use_nv6_broadcast_get(gcfg);
                             if (c.nv6_pending_seq != 0u && c.nv6_ack != nullptr) {
-                                if (!s17_host_wait(c.nv6_ack, c.nv6_pending_seq, err)) return false;
+                                wait_flags(c.nv6_ack, 1, 32, c.nv6_pending_seq, s);
                                 c.nv6_pending_seq = 0u;
                             }
                             const Xfer gx = chunk_xfer(a.hand[(size_t) hidx], c, T, false, il);
@@ -25156,7 +25156,7 @@ struct Model::Impl {
                                 if (use_nv6 && mi == 1) {
                                     const uint32_t nv6_sq = ++c.nv6_seq;
                                     const Xfer sx = chunk_xfer(a.hand[(size_t) hidx], c0, T, true, il);
-                                    if (!s17_host_wait(c0.nv6_flag, nv6_sq, err)) return false;
+                                    wait_flags(c0.nv6_flag, 1, 32, nv6_sq, s);
                                     // Unpack directly from c0.put_stage over NVLink NV6 P2P into c.h (0 extra VRAM on rank 1!)
                                     unpack_h_fp16_scaled(
                                         reinterpret_cast<const uint16_t*>(c0.put_stage),
@@ -25172,7 +25172,8 @@ struct Model::Impl {
                                         CK(cudaStreamWaitEvent(s, c0.ev_put_done, 0));
                                         c0.dma_put_pending = false;
                                     }
-                                    if (!s17_host_wait(a.hand_flag[(size_t) hidx], wp.win, err)) return false;
+                                    // Wave S41-A: GPU-stream wait_flags strictly orders CE H2D without blocking CPU worker threads!
+                                    wait_flags(a.hand_flag[(size_t) hidx], 1, 32, wp.win, s);
                                     CK(cudaMemcpyAsync(c0.put_stage, gx.src[0], fl.total_bytes, cudaMemcpyHostToDevice, s));
                                     for (int xi = 1; xi < gx.n; ++xi)
                                         if (gx.bytes[xi] > 0)
@@ -25192,13 +25193,14 @@ struct Model::Impl {
                             } else if (use_nv6 && mi == 1) {
                                 const uint32_t nv6_sq = ++c.nv6_seq;
                                 const Xfer sx = chunk_xfer(a.hand[(size_t) hidx], c0, T, true, il);
-                                if (!s17_host_wait(c0.nv6_flag, nv6_sq, err)) return false;
+                                wait_flags(c0.nv6_flag, 1, 32, nv6_sq, s);
                                 for (int xi = 0; xi < gx.n; ++xi)
                                     if (gx.bytes[xi] > 0)
                                         CK(cudaMemcpyPeerAsync(gx.dst[xi], d.id, sx.src[xi], d0_id, gx.bytes[xi], s));
                                 set_flag(c0.nv6_ack, nv6_sq, s);
                             } else {
-                                if (!s17_host_wait(a.hand_flag[(size_t) hidx], wp.win, err)) return false;
+                                // Wave S41-A: GPU-stream wait_flags strictly orders CE H2D without blocking CPU worker threads!
+                                wait_flags(a.hand_flag[(size_t) hidx], 1, 32, wp.win, s);
                                 for (int xi = 0; xi < gx.n; ++xi)
                                     if (gx.bytes[xi] > 0)
                                         CK(cudaMemcpyAsync(gx.dst[xi], gx.src[xi], gx.bytes[xi], cudaMemcpyHostToDevice, s));
@@ -25411,11 +25413,21 @@ struct Model::Impl {
                             eff_nnext = strata::ds4::handoff_s21::effective_consumer_acks(ncfg);
                         }
 #endif
+                        unsigned prev_ack_win_s41 = 0u;
                         if (k >= 2 && run.runs(k - 2, il + 1)) {
                             const unsigned prev_win = run.seq[(size_t) (k - 2)];
-                            for (int m = 0; m < eff_nnext; ++m)
-                                if (!s17_host_wait(c.hand_ack + ((size_t) hidx * 8 + m) * 32, prev_win, err)) return false;
-                            wait_flags(c.hand_ack + (size_t) hidx * 8 * 32, eff_nnext, 32, prev_win, s);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                            if (strata::ds4::handoff_s21::put_async_env_enabled() || strata::ds4::handoff_s21::nv6_get_env_enabled()) {
+                                // Wave S41-A: Pure GPU-stream wait_flags (zero CPU-thread deadlock!).
+                                // Deferred to c.dma_st in async-put path so compute stream `s` packs c.put_stage immediately!
+                                prev_ack_win_s41 = prev_win;
+                            } else
+#endif
+                            {
+                                for (int m = 0; m < eff_nnext; ++m)
+                                    if (!s17_host_wait(c.hand_ack + ((size_t) hidx * 8 + m) * 32, prev_win, err)) return false;
+                                wait_flags(c.hand_ack + (size_t) hidx * 8 * 32, eff_nnext, 32, prev_win, s);
+                            }
                         }
                         const Xfer px = chunk_xfer(c.hand[(size_t) hidx], c, T, true, il + 1);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
@@ -25437,10 +25449,13 @@ struct Model::Impl {
                         const strata::ds4::handoff_s21::HandoffCeConfig pcfg{
                             false, false, strata::ds4::handoff_s21::put_async_env_enabled(),
                             c.dma_st != nullptr, false, false, 1, c.put_stage_bytes};
-                        if (c.put_stage != nullptr && strata::ds4::handoff_s21::can_use_async_put(pcfg, px_total)) {
+                        const size_t px_stage_need = use_fp16_put
+                            ? (strata::ds4::handoff_s21::fp16_handoff_layout(T, g.hc, g.dim).total_bytes + px_tail)
+                            : px_total;
+                        if (c.put_stage != nullptr && strata::ds4::handoff_s21::can_use_async_put(pcfg, px_stage_need)) {
                             // Wave S29: If rank 1 was reading c.put_stage during stage entry, wait nv6_ack before reusing it!
                             if (c.nv6_pending_seq != 0u && c.nv6_ack != nullptr) {
-                                if (!s17_host_wait(c.nv6_ack, c.nv6_pending_seq, err)) return false;
+                                wait_flags(c.nv6_ack, 1, 32, c.nv6_pending_seq, s);
                                 c.nv6_pending_seq = 0u;
                             }
                             if (c.dma_put_pending) {
@@ -25464,6 +25479,8 @@ struct Model::Impl {
                                 }
                                 CK(cudaEventRecord(c.ev_put_a, s));
                                 CK(cudaStreamWaitEvent(c.dma_st, c.ev_put_a, 0));
+                                if (prev_ack_win_s41 != 0u)
+                                    wait_flags(c.hand_ack + (size_t) hidx * 8 * 32, eff_nnext, 32, prev_ack_win_s41, c.dma_st);
                                 CK(cudaMemcpyAsync(px.dst[0], c.put_stage, fl.total_bytes, cudaMemcpyDeviceToHost, c.dma_st));
                                 soff = fl.total_bytes;
                                 for (int xi = 1; xi < px.n; ++xi) {
@@ -25480,6 +25497,8 @@ struct Model::Impl {
                                 }
                                 CK(cudaEventRecord(c.ev_put_a, s));
                                 CK(cudaStreamWaitEvent(c.dma_st, c.ev_put_a, 0));
+                                if (prev_ack_win_s41 != 0u)
+                                    wait_flags(c.hand_ack + (size_t) hidx * 8 * 32, eff_nnext, 32, prev_ack_win_s41, c.dma_st);
                                 soff = 0u;
                                 for (int xi = 0; xi < px.n; ++xi) {
                                     if (px.bytes[xi] == 0u) continue;
@@ -25493,6 +25512,8 @@ struct Model::Impl {
                         } else
 #endif
                         {
+                            if (prev_ack_win_s41 != 0u)
+                                wait_flags(c.hand_ack + (size_t) hidx * 8 * 32, eff_nnext, 32, prev_ack_win_s41, s);
                             if (!xfer_put_dma(px, c.hand_flag[(size_t) hidx], wp.win, d.xcnt, s, err)) return false;
                         }
                     }

@@ -225,7 +225,7 @@ class Ds4ControlByteTokenizer(ByteTokenizer):
 
 class Dsv41ParallelArgsAndConfig(unittest.TestCase):
     def test_parallel_up_to_128_and_never_batch(self):
-        self.assertEqual(dsv41_family.PARALLEL_MAX, 128)
+        self.assertEqual(dsv41_family.PARALLEL_MAX, 256)
         cfg = {"arch": "deepseek41", "args": ["--model", "m.gguf", "--max-context", "131072"]}
         self.assertNotIn("--parallel", dsv41_kind.engine_args({**cfg, "parallel": 1}, announce=False))
         self.assertNotIn("--parallel", dsv41_kind.engine_args(cfg, announce=False))
