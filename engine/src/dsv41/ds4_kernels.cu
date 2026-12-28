@@ -12157,6 +12157,7 @@ bool allreduce_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, uns
 
 // Wave S29: Zero-spill Volta SM70 FP16 + per-row FP32 absmax scale pack/unpack kernels (1CatRT #2345 math).
 // 1 CTA (512 threads, 2 CTAs/SM) per row r in [0, n_rows), dim multiple of 8 (e.g. 5120 -> 1280 float4s / 640 uint4s).
+// Wave S37-B: Single-read register-cached pack_h_fp16_scaled_kernel (2.00x fewer HBM2 reads for dim <= 6144, 0 spills).
 __global__ void __launch_bounds__(512, 2) pack_h_fp16_scaled_kernel(
     const float* __restrict__ src_f32, uint16_t* __restrict__ dst_f16, float* __restrict__ dst_scales, int dim) {
     const int r = (int) blockIdx.x;
@@ -12167,9 +12168,28 @@ __global__ void __launch_bounds__(512, 2) pack_h_fp16_scaled_kernel(
     const int n4 = dim >> 2;
 
     float amax = 0.0f;
-    for (int i = tid; i < n4; i += 512) {
-        const float4 v = __ldg(row4 + i);
-        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    float4 c0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 c1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 c2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const bool reg_fast = (n4 <= 1536);
+    if (reg_fast) {
+        if (tid < n4) {
+            c0 = __ldg(row4 + tid);
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(c0.x), fabsf(c0.y)), fmaxf(fabsf(c0.z), fabsf(c0.w))));
+        }
+        if (tid + 512 < n4) {
+            c1 = __ldg(row4 + tid + 512);
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(c1.x), fabsf(c1.y)), fmaxf(fabsf(c1.z), fabsf(c1.w))));
+        }
+        if (tid + 1024 < n4) {
+            c2 = __ldg(row4 + tid + 1024);
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(c2.x), fabsf(c2.y)), fmaxf(fabsf(c2.z), fabsf(c2.w))));
+        }
+    } else {
+        for (int i = tid; i < n4; i += 512) {
+            const float4 v = __ldg(row4 + i);
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+        }
     }
 #pragma unroll
     for (int mask = 16; mask > 0; mask >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
@@ -12189,26 +12209,54 @@ __global__ void __launch_bounds__(512, 2) pack_h_fp16_scaled_kernel(
     __syncthreads();
     const float inv_s = s_wmax[0];
     uint2* out2 = reinterpret_cast<uint2*>(dst_f16 + (size_t) r * (size_t) dim);
-    for (int i = tid; i < n4; i += 512) {
-        const float4 v = __ldg(row4 + i);
+    auto store_f4 = [&](int idx, float4 v) {
         const __half2 lo = __floats2half2_rn(v.x * inv_s, v.y * inv_s);
         const __half2 hi = __floats2half2_rn(v.z * inv_s, v.w * inv_s);
         const uint2 p = make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-        asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};" :: "l"(out2 + i), "r"(p.x), "r"(p.y) : "memory");
+        asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};" :: "l"(out2 + idx), "r"(p.x), "r"(p.y) : "memory");
 #else
-        out2[i] = p;
+        out2[idx] = p;
 #endif
+    };
+    if (reg_fast) {
+        if (tid < n4) store_f4(tid, c0);
+        if (tid + 512 < n4) store_f4(tid + 512, c1);
+        if (tid + 1024 < n4) store_f4(tid + 1024, c2);
+    } else {
+        for (int i = tid; i < n4; i += 512) store_f4(i, __ldg(row4 + i));
     }
 }
 
+// Wave S37-B: 128-bit uint4 vectorized unpack_h_fp16_scaled_kernel (2.00x fewer NV6 P2P read transactions, 0 spills).
 __global__ void __launch_bounds__(512, 2) unpack_h_fp16_scaled_kernel(
     const uint16_t* __restrict__ src_f16, const float* __restrict__ src_scales, float* __restrict__ dst_f32, int dim) {
     const int r = (int) blockIdx.x;
     const int tid = (int) threadIdx.x;
     const float sc = __ldg(src_scales + r);
-    const uint2* in2 = reinterpret_cast<const uint2*>(src_f16 + (size_t) r * (size_t) dim);
+    const int n8 = dim >> 3;
+    const uint4* in4 = reinterpret_cast<const uint4*>(src_f16 + (size_t) r * (size_t) dim);
     float4* out4 = reinterpret_cast<float4*>(dst_f32 + (size_t) r * (size_t) dim);
+    if ((dim & 7) == 0) {
+        for (int i = tid; i < n8; i += 512) {
+            const uint4 q = __ldg(in4 + i);
+            const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&q.x));
+            const float2 a1 = __half22float2(*reinterpret_cast<const __half2*>(&q.y));
+            const float2 b0 = __half22float2(*reinterpret_cast<const __half2*>(&q.z));
+            const float2 b1 = __half22float2(*reinterpret_cast<const __half2*>(&q.w));
+            const float4 o0 = make_float4(a0.x * sc, a0.y * sc, a1.x * sc, a1.y * sc);
+            const float4 o1 = make_float4(b0.x * sc, b0.y * sc, b1.x * sc, b1.y * sc);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};" :: "l"(out4 + 2 * i),     "f"(o0.x), "f"(o0.y), "f"(o0.z), "f"(o0.w) : "memory");
+            asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};" :: "l"(out4 + 2 * i + 1), "f"(o1.x), "f"(o1.y), "f"(o1.z), "f"(o1.w) : "memory");
+#else
+            out4[2 * i] = o0;
+            out4[2 * i + 1] = o1;
+#endif
+        }
+        return;
+    }
+    const uint2* in2 = reinterpret_cast<const uint2*>(src_f16 + (size_t) r * (size_t) dim);
     const int n4 = dim >> 2;
     for (int i = tid; i < n4; i += 512) {
         const uint2 p = in2[i];

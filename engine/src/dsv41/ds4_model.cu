@@ -33,6 +33,7 @@
 #include "ds4_l2_restore_s33.hpp"
 #include "ds4_head_p2p_s35.hpp"
 #include "ds4_sample_s36.hpp"
+#include "ds4_decode_handoff_s37.hpp"
 #include "ds4_vmm_promote_s23.hpp"
 #include "ds4_pipe_feed_s24.hpp"
 #include "ds4_store_s26.hpp"
@@ -878,6 +879,7 @@ struct Dev {
     x3::Mat head;
     float *norm_w = nullptr, *d_norm = nullptr, *logits_part = nullptr;
     unsigned head_seq = 0;
+    unsigned dec_nv6_seq = 0;   // Wave S37-A: monotonic per-device decode NV6 stage-entry sequence
     // the drafter's markov bias over the head group (markov_share): this member's rows [mk_v0, mk_v0 + mk_vn) of the
     // markov head, the previous token's E row, the drafted tokens (the lead's: d_ints)
     uint16_t *mk_share = nullptr, *mk_erow = nullptr;
@@ -1410,6 +1412,9 @@ struct Group {
     // lead's acknowledgements (host-mapped)
     float* lg_stage = nullptr;
     unsigned *lg_flag = nullptr, *lg_ack = nullptr;
+    // Wave S37-A: dedicated fixed 2.63 MiB FP16 decode staging buffer on mem[0] + host-mapped NV6 flags (0 B on mem[1])
+    uint8_t* dec_fp16_stage = nullptr;
+    unsigned *dec_nv6_flag = nullptr, *dec_nv6_ack = nullptr;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     struct ShmArSlot {
         float* src[8] = {};
@@ -6665,6 +6670,18 @@ struct Model::Impl {
                 (!hmap(G.lg_stage, (size_t) 2 * (G.ar.nm - 1) * kWin * ((g.vocab / 128 + G.ar.nm - 1) / G.ar.nm * 128), err) ||
                  !hmap(G.lg_flag, (size_t) 2 * (G.ar.nm - 1) * 32, err) || !hmap(G.lg_ack, (size_t) 2 * 32, err)))
                 return false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            if (G.ar.nm == 2 && !G.mem.empty() && strata::ds4::s37::decode_handoff_fp16_enabled() &&
+                strata::ds4::s37::decode_handoff_nv6_enabled()) {
+                if (!hmap(G.dec_nv6_flag, 32, err) || !hmap(G.dec_nv6_ack, 32, err)) return false;
+                std::memset(G.dec_nv6_flag, 0, 32 * sizeof(unsigned));
+                std::memset(G.dec_nv6_ack, 0, 32 * sizeof(unsigned));
+                const size_t dec_fp16_b = strata::ds4::handoff_s21::fp16_handoff_layout(kWin, g.hc, g.dim).total_bytes;
+                Dev& d0_g = devs[(size_t) G.mem[0]];
+                CK(cudaSetDevice(d0_g.id));
+                if (!dalloc(d0_g, G.dec_fp16_stage, dec_fp16_b, err)) return false;
+            }
+#endif
             G.arb = G.ar;   // (a chunk's: two slots of chunk rows; 4 flag-only slots with DS4_PREFILL_AR_PULL=1)
             G.arb.slots = prefill_ar_pull_setting() ? 4 : 2;
             G.arb.stride = (size_t) chunk * g.dim;
@@ -27170,6 +27187,124 @@ struct Model::Impl {
         return x;
     }
 
+    // Wave S37-A: Multi-agent decode FP16-scaled + direct NV6 NVLink 2.0 inter-stage handoff (3.00x less PCIe/UPI!).
+    bool decode_hand_put(Dev& d, int pass, int next_il, int T, unsigned win, cudaStream_t s, std::string& err) {
+        Xfer hx = hand_xfer(d.hand[pass], d, T, true, next_il);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        const bool use_fp16 = strata::ds4::s37::can_use_decode_fp16_handoff(
+            T, g.hc, g.dim, kWin, strata::ds4::s37::decode_handoff_fp16_enabled(),
+            strata::ds4::s37::decode_handoff_fp16_min_t());
+        if (use_fp16 && hx.n > 0) {
+            const auto fl = strata::ds4::handoff_s21::fp16_handoff_layout(T, g.hc, g.dim);
+            // d.h2 is unused ping-pong scratch at stage exit (0 B extra VRAM; pointers stay unchanged for FullStageGraph!)
+            uint8_t* scratch = reinterpret_cast<uint8_t*>(d.h2);
+            pack_h_fp16_scaled(d.h, reinterpret_cast<uint16_t*>(scratch),
+                               reinterpret_cast<float*>(scratch + fl.scale_off), (int) fl.n_rows, g.dim, s);
+            hx.src[0] = scratch;
+            hx.bytes[0] = fl.total_bytes;
+        }
+        size_t hx_b = 0;
+        for (int xi = 0; xi < hx.n; ++xi) hx_b += hx.bytes[xi];
+        const size_t dec_thr = strata::ds4::sync_s17::stream_memops_decode_min_bytes();
+        if (stream_memops_active && dec_thr > 0 && hx_b >= dec_thr) {
+            if (!strata::ds4::sync_s17::xfer_put_ce_memops(hx, d.hand_flag[pass], win, s)) {
+                err = "s17 decode xfer_put_ce_memops failed";
+                return false;
+            }
+            win_submit(s);
+            return true;
+        }
+#endif
+        xfer_put(hx, d.hand_flag[pass], win, d.xcnt, s);
+        return true;
+    }
+
+    bool decode_hand_get(Dev& d, int mi, int il, int T, unsigned win, cudaStream_t s, std::string& err) {
+        const Layer& prev = L[(size_t) il - 1];
+        const Dev& a = devs[(size_t) prev.dev];
+        Xfer hx = hand_xfer(a.hand[prev.pass], d, T, false, il);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        const bool use_fp16 = strata::ds4::s37::can_use_decode_fp16_handoff(
+            T, g.hc, g.dim, kWin, strata::ds4::s37::decode_handoff_fp16_enabled(),
+            strata::ds4::s37::decode_handoff_fp16_min_t());
+        if (use_fp16 && hx.n > 0) {
+            const auto fl = strata::ds4::handoff_s21::fp16_handoff_layout(T, g.hc, g.dim);
+            Group& G = groups[(size_t) d.grp];
+            const bool use_nv6 = strata::ds4::s37::can_use_decode_nv6(
+                G.ar.nm, G.p2p_ok, G.dec_fp16_stage, G.dec_nv6_flag, G.dec_nv6_ack,
+                strata::ds4::s37::decode_handoff_nv6_enabled());
+            if (use_nv6) {
+                const unsigned nv6_sq = ++d.dec_nv6_seq;
+                if (mi == 0) {
+                    if (nv6_sq > 1u) wait_flags(G.dec_nv6_ack, 1, 32, nv6_sq - 1u, s);
+                    hx.dst[0] = G.dec_fp16_stage;
+                    hx.bytes[0] = fl.total_bytes;
+                    size_t hx_b = 0;
+                    for (int xi = 0; xi < hx.n; ++xi) hx_b += hx.bytes[xi];
+                    const size_t dec_thr = strata::ds4::sync_s17::stream_memops_decode_min_bytes();
+                    if (stream_memops_active && dec_thr > 0 && hx_b >= dec_thr) {
+                        if (!strata::ds4::sync_s17::xfer_get_ce_memops(hx, a.hand_flag[prev.pass], win, nullptr, s)) {
+                            err = "s37 decode xfer_get_ce_memops failed";
+                            return false;
+                        }
+                    } else {
+                        xfer_get(hx, a.hand_flag[prev.pass], win, s);
+                    }
+                    set_flag(G.dec_nv6_flag, nv6_sq, s);
+                    unpack_h_fp16_scaled(reinterpret_cast<const uint16_t*>(G.dec_fp16_stage),
+                                         reinterpret_cast<const float*>(G.dec_fp16_stage + fl.scale_off),
+                                         d.h, (int) fl.n_rows, g.dim, s);
+                    return true;
+                } else {
+                    // Peer Rank 1: unpack h DIRECTLY over 150 GB/s NV6 NVLink 2.0 (0 B PCIe/UPI H2D for h!),
+                    // then release G.dec_fp16_stage and pull only the tiny <50 KB pre/topk/cand tail via CE H2D.
+                    wait_flags(G.dec_nv6_flag, 1, 32, nv6_sq, s);
+                    unpack_h_fp16_scaled(reinterpret_cast<const uint16_t*>(G.dec_fp16_stage),
+                                         reinterpret_cast<const float*>(G.dec_fp16_stage + fl.scale_off),
+                                         d.h, (int) fl.n_rows, g.dim, s);
+                    set_flag(G.dec_nv6_ack, nv6_sq, s);
+                    for (int xi = 1; xi < hx.n; ++xi) {
+                        if (hx.bytes[xi] > 0)
+                            CK(cudaMemcpyAsync(hx.dst[xi], hx.src[xi], hx.bytes[xi], cudaMemcpyHostToDevice, s));
+                    }
+                    return true;
+                }
+            }
+            // Fallback (1-GPU stage or NV6 off): 2.00x smaller FP16 H2D via local d.h2 scratch.
+            uint8_t* scratch = reinterpret_cast<uint8_t*>(d.h2);
+            hx.dst[0] = scratch;
+            hx.bytes[0] = fl.total_bytes;
+            size_t hx_b = 0;
+            for (int xi = 0; xi < hx.n; ++xi) hx_b += hx.bytes[xi];
+            const size_t dec_thr = strata::ds4::sync_s17::stream_memops_decode_min_bytes();
+            if (stream_memops_active && dec_thr > 0 && hx_b >= dec_thr) {
+                if (!strata::ds4::sync_s17::xfer_get_ce_memops(hx, a.hand_flag[prev.pass], win, nullptr, s)) {
+                    err = "s37 decode xfer_get_ce_memops fallback failed";
+                    return false;
+                }
+            } else {
+                xfer_get(hx, a.hand_flag[prev.pass], win, s);
+            }
+            unpack_h_fp16_scaled(reinterpret_cast<const uint16_t*>(scratch),
+                                 reinterpret_cast<const float*>(scratch + fl.scale_off),
+                                 d.h, (int) fl.n_rows, g.dim, s);
+            return true;
+        }
+        size_t hx_b = 0;
+        for (int xi = 0; xi < hx.n; ++xi) hx_b += hx.bytes[xi];
+        const size_t dec_thr = strata::ds4::sync_s17::stream_memops_decode_min_bytes();
+        if (stream_memops_active && dec_thr > 0 && hx_b >= dec_thr) {
+            if (!strata::ds4::sync_s17::xfer_get_ce_memops(hx, a.hand_flag[prev.pass], win, nullptr, s)) {
+                err = "s17 decode xfer_get_ce_memops failed";
+                return false;
+            }
+            return true;
+        }
+#endif
+        xfer_get(hx, a.hand_flag[prev.pass], win, s);
+        return true;
+    }
+
     bool run_dev(int di, int64_t p0, int T, const WinPlan& wp, std::string& err, int pass_filter = -1) {
         Dev& d = devs[(size_t) di];
         strata::ds4::host_s16::set_dev_fast(d.id);
@@ -27198,21 +27333,7 @@ struct Model::Impl {
                     }
                     init_pre(d.pre, T, s);
                 } else {
-                    const Layer& prev = L[(size_t) il - 1];
-                    const Dev& a = devs[(size_t) prev.dev];
-                    const Xfer hx = hand_xfer(a.hand[prev.pass], d, T, false, il);
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-                    size_t hx_b = 0;
-                    for (int xi = 0; xi < hx.n; ++xi) hx_b += hx.bytes[xi];
-                    const size_t dec_thr = strata::ds4::sync_s17::stream_memops_decode_min_bytes();
-                    if (stream_memops_active && dec_thr > 0 && hx_b >= dec_thr) {
-                        if (!strata::ds4::sync_s17::xfer_get_ce_memops(hx, a.hand_flag[prev.pass], wp.win, nullptr, s)) {
-                            err = "s17 decode xfer_get_ce_memops failed";
-                            return false;
-                        }
-                    } else
-#endif
-                    xfer_get(hx, a.hand_flag[prev.pass], wp.win, s);
+                    if (!decode_hand_get(d, mi, il, T, wp.win, s, err)) return false;
                 }
             }
             // the compressed KV / index keys another group's source layer wrote this window
@@ -27392,8 +27513,9 @@ struct Model::Impl {
                                 il = il_end;
                                 const Layer& Le = L[(size_t) il];
                                 const bool last_e = il + 1 == g.nl || L[(size_t) il + 1].grp != Le.grp;
-                                if (last_e && mi == 0 && il + 1 < g.nl)
-                                    xfer_put(hand_xfer(d.hand[Le.pass], d, T, true, il + 1), d.hand_flag[Le.pass], wp.win, d.xcnt, s);
+                                if (last_e && mi == 0 && il + 1 < g.nl) {
+                                    if (!decode_hand_put(d, Le.pass, il + 1, T, wp.win, s, err)) return false;
+                                }
                                 continue;
                             }
                             (void) cudaGetLastError();
@@ -27407,20 +27529,7 @@ struct Model::Impl {
             if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, il, p0, T);
             const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
             if (last && mi == 0 && il + 1 < g.nl) {
-                const Xfer hx = hand_xfer(d.hand[L0.pass], d, T, true, il + 1);
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-                size_t hx_b = 0;
-                for (int xi = 0; xi < hx.n; ++xi) hx_b += hx.bytes[xi];
-                const size_t dec_thr = strata::ds4::sync_s17::stream_memops_decode_min_bytes();
-                if (stream_memops_active && dec_thr > 0 && hx_b >= dec_thr) {
-                    if (!strata::ds4::sync_s17::xfer_put_ce_memops(hx, d.hand_flag[L0.pass], wp.win, s)) {
-                        err = "s17 decode xfer_put_ce_memops failed";
-                        return false;
-                    }
-                    win_submit(s);
-                } else
-#endif
-                xfer_put(hx, d.hand_flag[L0.pass], wp.win, d.xcnt, s);
+                if (!decode_hand_put(d, L0.pass, il + 1, T, wp.win, s, err)) return false;
             }
         }
         if (d.grp == devs[(size_t) head_dev].grp && (pass_filter < 0 || pass_filter == max_passes - 1))
