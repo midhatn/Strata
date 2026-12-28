@@ -4,6 +4,7 @@
 // angles, the softmaxes and the roundings follow the reference's F32 arithmetic.  A window's token is blockIdx.y.
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_kernels.cuh"
+#include "ds4_ar_s34.hpp"
 #if defined(STRATA_METAL)
 #include <ds4_metal_host.h>
 #endif
@@ -77,6 +78,40 @@ __device__ __forceinline__ float pow2_ceil(float x) {
     const uint32_t b = __float_as_uint(x);
     const int e = (int) ((b >> 23) & 0xffu) - 127 + ((b & 0x7fffffu) != 0u ? 1 : 0);
     return __uint_as_float((uint32_t) (e + 127) << 23);
+}
+
+// Wave S34 (1CatRT #2345): 128-bit streaming NVLink 2.0 peer store (cache-global, bypasses L1) & L2-preserving streaming load.
+__device__ __forceinline__ void st_cg_f4(float4* p, float4 v) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    __stcg(reinterpret_cast<uint4*>(p), make_uint4(__float_as_uint(v.x), __float_as_uint(v.y),
+                                                   __float_as_uint(v.z), __float_as_uint(v.w)));
+#else
+    *p = v;
+#endif
+}
+
+__device__ __forceinline__ void st_cg_u4(uint4* p, uint4 v) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    __stcg(p, v);
+#else
+    *p = v;
+#endif
+}
+
+__device__ __forceinline__ void st_cg_u2(uint2* p, uint2 v) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    __stcg(p, v);
+#else
+    *p = v;
+#endif
+}
+
+__device__ __forceinline__ float4 ld_cs_f4_ar(const float4* p) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    return __ldcs(p);
+#else
+    return *p;
+#endif
 }
 
 // a load of memory another device or the host writes, never from a stale cache line (CUDA's __ldcv; HIP: volatile
@@ -4808,7 +4843,8 @@ __global__ void __launch_bounds__(kThreads) ar2_p2p_put_f32_kernel(const float* 
     const float4* x4 = (const float4*) x;
     float4* d4 = (float4*) (peer_base + (size_t) slot * stride);
     unsigned* peer_flag = peer_flags_base + (size_t) slot * 32;
-    for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x) d4[q] = x4[q];
+    for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x)
+        st_cg_f4(d4 + q, ld_cs_f4_ar(x4 + q));
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0 && atomicAdd(cnt, 1u) == gridDim.x - 1u) {
@@ -4832,7 +4868,7 @@ __global__ void __launch_bounds__(kThreads) ar2_p2p_sum_f32_kernel(float* __rest
     float4* x4 = (float4*) x;
     const float4* s4 = (const float4*) (my_base + (size_t) slot * stride);
     for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x) {
-        const float4 a = x4[q];
+        const float4 a = ld_cs_f4_ar(x4 + q);
         const float4 b = ld_fresh(s4 + q);
         x4[q] = make_float4(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y), __fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
     }
@@ -4847,10 +4883,23 @@ __global__ void __launch_bounds__(kThreads) ar2_p2p_put_f16_kernel(const float* 
     const unsigned eff_seq = seq_ptr != nullptr ? (*seq_ptr + seq_off) : seq;
     const int slot = (int) (eff_seq % (unsigned) slots);
     const float4* x4 = (const float4*) x;
-    uint2* peer_dst = (uint2*) (peer_base + (size_t) slot * stride);
+    uint2* peer_dst2 = (uint2*) (peer_base + (size_t) slot * stride);
     unsigned* peer_flag = peer_flags_base + (size_t) slot * 32;
-    for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x)
-        peer_dst[q] = to_h4(sat4(x4[q]));
+    // Wave S34: pair 2x float4 -> 1x uint4 (128-bit, 8x FP16) streaming NVLink 2.0 store when aligned.
+    const int n8 = n4 >> 1;
+    if (((uintptr_t) peer_dst2 & 15u) == 0u) {
+        uint4* peer_dst4 = (uint4*) peer_dst2;
+        for (int q8 = blockIdx.x * blockDim.x + threadIdx.x; q8 < n8; q8 += gridDim.x * blockDim.x) {
+            const uint2 h0 = to_h4(sat4(ld_cs_f4_ar(x4 + (q8 << 1))));
+            const uint2 h1 = to_h4(sat4(ld_cs_f4_ar(x4 + (q8 << 1) + 1)));
+            st_cg_u4(peer_dst4 + q8, make_uint4(h0.x, h0.y, h1.x, h1.y));
+        }
+        if ((n4 & 1) != 0 && blockIdx.x == 0 && threadIdx.x == 0)
+            st_cg_u2(peer_dst2 + (n4 - 1), to_h4(sat4(ld_cs_f4_ar(x4 + (n4 - 1)))));
+    } else {
+        for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x)
+            st_cg_u2(peer_dst2 + q, to_h4(sat4(ld_cs_f4_ar(x4 + q))));
+    }
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0 && atomicAdd(cnt, 1u) == gridDim.x - 1u) {
@@ -4872,11 +4921,32 @@ __global__ void __launch_bounds__(kThreads) ar2_p2p_sum_f16_kernel(float* __rest
     if (threadIdx.x == 0) wait_at_least(my_flag, eff_seq);
     __syncthreads();
     float4* x4 = (float4*) x;
-    const uint2* my_src = (const uint2*) (my_base + (size_t) slot * stride);
-    for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x) {
-        const float4 a = x4[q];
-        const float4 b = from_h4(ld_fresh(my_src + q));
-        x4[q] = make_float4(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y), __fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
+    const uint2* my_src2 = (const uint2*) (my_base + (size_t) slot * stride);
+    const int n8 = n4 >> 1;
+    if (((uintptr_t) my_src2 & 15u) == 0u) {
+        const uint4* my_src4 = (const uint4*) my_src2;
+        for (int q8 = blockIdx.x * blockDim.x + threadIdx.x; q8 < n8; q8 += gridDim.x * blockDim.x) {
+            const uint4 pk = ld_fresh(my_src4 + q8);
+            const int q0 = q8 << 1;
+            const float4 a0 = ld_cs_f4_ar(x4 + q0);
+            const float4 b0 = from_h4(make_uint2(pk.x, pk.y));
+            x4[q0] = make_float4(__fadd_rn(a0.x, b0.x), __fadd_rn(a0.y, b0.y), __fadd_rn(a0.z, b0.z), __fadd_rn(a0.w, b0.w));
+            const float4 a1 = ld_cs_f4_ar(x4 + q0 + 1);
+            const float4 b1 = from_h4(make_uint2(pk.z, pk.w));
+            x4[q0 + 1] = make_float4(__fadd_rn(a1.x, b1.x), __fadd_rn(a1.y, b1.y), __fadd_rn(a1.z, b1.z), __fadd_rn(a1.w, b1.w));
+        }
+        if ((n4 & 1) != 0 && blockIdx.x == 0 && threadIdx.x == 0) {
+            const int q = n4 - 1;
+            const float4 a = ld_cs_f4_ar(x4 + q);
+            const float4 b = from_h4(ld_fresh(my_src2 + q));
+            x4[q] = make_float4(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y), __fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
+        }
+    } else {
+        for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x) {
+            const float4 a = ld_cs_f4_ar(x4 + q);
+            const float4 b = from_h4(ld_fresh(my_src2 + q));
+            x4[q] = make_float4(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y), __fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
+        }
     }
 }
 
@@ -6058,8 +6128,8 @@ __global__ void __launch_bounds__(kThreads) ar2_p2p_post_kernel(
     float* peer_buf = peer_base + (size_t) slot * stride;
     const float* local_buf = local_base + (size_t) slot * stride;
     for (int q = lo + (int) threadIdx.x; q < hi; q += blockDim.x) {
-        if constexpr (F16) ((uint2*) peer_buf)[q] = to_h4(sat4(x4[q]));
-        else ((float4*) peer_buf)[q] = x4[q];
+        if constexpr (F16) st_cg_u2(((uint2*) peer_buf) + q, to_h4(sat4(ld_cs_f4_ar(x4 + q))));
+        else st_cg_f4(((float4*) peer_buf) + q, ld_cs_f4_ar(x4 + q));
     }
     __threadfence_system();
     __syncthreads();
@@ -12023,15 +12093,14 @@ bool allreduce_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, uns
                     const HcPost& hp, const unsigned* seq_ptr, unsigned seq_off) {
     (void) cnt;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-    if (a.nm == 2 && a.p2p_mode > 0 && a.slots >= 2 && a.p2p_data[0] != nullptr && a.p2p_data[1] != nullptr &&
+    if (a.p2p_data[0] != nullptr && a.p2p_data[1] != nullptr &&
         a.p2p_flags[0] != nullptr && a.p2p_flags[1] != nullptr && hp.res != nullptr && hp.out != nullptr &&
-        hp.dim > 0 && (hp.dim & 3) == 0 && hp.hc >= 1 && hp.hc <= 8 && n > 0 && (size_t) n <= a.stride &&
-        (n % hp.dim) == 0) {
-        const int T = n / hp.dim;
-        if (T <= 8) {
+        strata::ds4::s34::ar2_p2p_post_eligible(a.nm, a.p2p_mode, a.slots, hp.hc, hp.dim, n, a.stride,
+                                                strata::ds4::s34::ar_post_max_t())) {
+        {
             const int peer = 1 - mi;
             const int n4 = n / 4;
-            const int blocks = std::max(1, std::min(32, cdiv(n4, kThreads)));
+            const int blocks = strata::ds4::s34::ar2_p2p_post_blocks(n4, kThreads);
             if (a.p2p_mode == 2)
                 strata_ds4_launch(ar2_p2p_post_kernel<true>, blocks, kThreads, 0, s, x, n4, a.p2p_data[peer],
                                   a.p2p_data[mi], a.p2p_flags[peer], a.p2p_flags[mi], a.stride, a.slots, seq, seq_ptr,
