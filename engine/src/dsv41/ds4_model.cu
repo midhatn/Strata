@@ -29154,8 +29154,8 @@ struct Model::Impl {
             if (!fgr_ready) {
                 static const size_t ffn_cap = [] {
                     const char* e = std::getenv("DS4_FFN_GRAPH_CAP");
-                    const int v = e != nullptr ? std::atoi(e) : 128;
-                    return strata::ds4::nvl::FfnGraphCache<cudaGraphExec_t>::clamp_cap(v > 0 ? (size_t) v : 128u);
+                    const int v = e != nullptr ? std::atoi(e) : 48;
+                    return strata::ds4::nvl::FfnGraphCache<cudaGraphExec_t>::clamp_cap(v > 0 ? (size_t) v : 48u);
                 }();
                 d.ffn_graphs.evict_for(fkey, [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); }, ffn_cap);
                 float *h_sv = d.h, *h2_sv = d.h2;
@@ -29299,7 +29299,10 @@ struct Model::Impl {
                     if (cok && ee == cudaSuccess && gr != nullptr) {
                         const cudaError_t ie = cudaGraphInstantiate(&fexec, gr, nullptr, nullptr, 0);
                         cudaGraphDestroy(gr);
-                        if (ie == cudaSuccess && fexec != nullptr) {
+                        // Wave S43-B: Checked eager upload + OOM stale-graph reclaim (parity with stage_graphs!).
+                        const cudaError_t ue = (ie == cudaSuccess && fexec != nullptr) ? upload_graph_checked(d, fexec, s) : ie;
+                        if (ue != cudaSuccess) reclaim_dev_graphs_on_oom(d, ue);
+                        if (ue == cudaSuccess && fexec != nullptr) {
                             d.ffn_graphs.store(fkey, fexec, [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); },
                                                cap_ar, ffn_cap);
                             fgr_ready = true;

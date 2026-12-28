@@ -5,6 +5,7 @@
 // plus cleanroom Q1_0 (1-bit, 18 B / 128 values) CUDA kernels.
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_iq.cuh"
+#include "ds4_bsoa_s43.hpp"
 #include "ds4_sample_s36.hpp"
 #if defined(STRATA_METAL)
 #include <ds4_metal_host.h>
@@ -6353,6 +6354,7 @@ static void cfg_bsoa_one() {
     carve(iq_bsoa_skinny_m8_win_kernel<TY, GU, false>);
     carve(iq_bsoa_skinny_m8_win_kernel<TY, GU, true>);
     carve(iq_bsoa_regdirect_win_kernel<TY, GU, false>);
+    carve(iq_bsoa_regdirect_win_kernel<TY, GU, true>);
 
     constexpr int R64 = (TY == kIQ2_XXS) ? 32 : 8;
     constexpr int R32 = (TY == kIQ2_XXS) ? 16 : 4;
@@ -6456,7 +6458,9 @@ static void dispatch_bsoa_decode_t(const Args& a, int groups, int ne_max, int de
         const unsigned sl = ds.slot.fetch_add(1u, std::memory_order_relaxed) % (unsigned) kRingSlots;
         int* buf = reinterpret_cast<int*>(ds.d_ring + (size_t) sl * kMaxTiles);
         const int max_g = std::min(groups, 4080);
-        const bool use_m16 = (ne_max >= 48);
+        // Wave S43-A: Activate BM=16 HMMA.884 Tensor Cores at DS4_BSOA_M16_MIN (default 16 vs old 48),
+        // honor a.h16_io on regdirect_win, and retain 20-warp Split-K on Bucket 1 (r=2..3) at ne_max>32!
+        const bool use_m16 = strata::ds4::s43::should_use_bsoa_m16(ne_max, strata::ds4::s43::bsoa_m16_min());
         const int bflags = (has_q8 ? 0 : 1) | (use_m16 ? 2 : 0);
         strata_ds4_launch(build_win_buckets_kernel, dim3(1u), 32u, 0, s,
                           a.grp_start, a.n_groups, max_g, bflags, buf);
@@ -6465,7 +6469,7 @@ static void dispatch_bsoa_decode_t(const Args& a, int groups, int ne_max, int de
         if (has_q8) {
             launch_flute_splitk<TY, GU, 1>(a, bkt_list, buf + 0, buf + 4, max_g, nb, N, s);
             if (ne_max >= 2) {
-                if (ne_max > 32) {
+                if (!strata::ds4::s43::should_use_bkt1_splitk(ne_max, strata::ds4::s43::bsoa_bkt1_splitk_always())) {
                     constexpr int R32 = (TY == kIQ2_XXS) ? 16 : 4;
                     constexpr size_t sm3 = flute_smem_bytes<TY, GU, 3, 12, 1, R32>();
                     const int n_tiles = (N + 31) >> 5;
@@ -6489,8 +6493,12 @@ static void dispatch_bsoa_decode_t(const Args& a, int groups, int ne_max, int de
         }
         if (use_m16) {
             const int gr_m16 = std::min(GU ? 240 : 320, std::max(1, max_g * gx));
-            strata_ds4_launch(iq_bsoa_regdirect_win_kernel<TY, GU, false>, (unsigned) gr_m16, 128, 0, s,
-                              a, bkt_list, buf + 3, buf + 7, max_g, gx_div);
+            if (a.h16_io)
+                strata_ds4_launch(iq_bsoa_regdirect_win_kernel<TY, GU, true>, (unsigned) gr_m16, 128, 0, s,
+                                  a, bkt_list, buf + 3, buf + 7, max_g, gx_div);
+            else
+                strata_ds4_launch(iq_bsoa_regdirect_win_kernel<TY, GU, false>, (unsigned) gr_m16, 128, 0, s,
+                                  a, bkt_list, buf + 3, buf + 7, max_g, gx_div);
         }
         return;
     }
@@ -9063,10 +9071,7 @@ bool q5k_wmma_enabled() {
 }
 
 int q5k_wmma_min_t() {
-    static const int v = [] {
-        const char* e = std::getenv("DS4_Q5K_WMMA_MIN_T");
-        return e != nullptr ? std::max(16, std::atoi(e)) : 24;
-    }();
+    static const int v = strata::ds4::s43::q5k_wmma_min_t_from_env(std::getenv("DS4_Q5K_WMMA_MIN_T"));
     return v;
 }
 
