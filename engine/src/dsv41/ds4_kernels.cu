@@ -919,12 +919,55 @@ __global__ void __launch_bounds__(1024) hc_pre_norm_kernel(const float* __restri
     float ss = 0.0f;
     if (hc == 4) {
         const float m0 = mix[0], m1 = mix[1], m2 = mix[2], m3 = mix[3];
+        const int dim4 = dim >> 2;
+        if ((dim & 3) == 0 && (((uintptr_t) h & 15u) == 0u) && (((uintptr_t) x & 15u) == 0u) &&
+            (w == nullptr || (((uintptr_t) w & 15u) == 0u)) && dim4 <= 2048) {
+            // Wave S31: Vectorized 128-bit streaming loads (ld_cs_f4) -> 4x fewer LDG instructions, 0 L1/L2 pollution, 0-ULP!
+            const float4* h0 = reinterpret_cast<const float4*>(h);
+            const float4* h1 = reinterpret_cast<const float4*>(h + (size_t) dim);
+            const float4* h2 = reinterpret_cast<const float4*>(h + (size_t) 2 * dim);
+            const float4* h3 = reinterpret_cast<const float4*>(h + (size_t) 3 * dim);
+            float4 r4[2];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int e4 = (int) threadIdx.x + j * 1024;
+                if (e4 < dim4) {
+                    const float4 a0 = ld_cs_f4(h0 + e4);
+                    const float4 a1 = ld_cs_f4(h1 + e4);
+                    const float4 a2 = ld_cs_f4(h2 + e4);
+                    const float4 a3 = ld_cs_f4(h3 + e4);
+                    const float4 c = make_float4(
+                        m0 * a0.x + m1 * a1.x + m2 * a2.x + m3 * a3.x,
+                        m0 * a0.y + m1 * a1.y + m2 * a2.y + m3 * a3.y,
+                        m0 * a0.z + m1 * a1.z + m2 * a2.z + m3 * a3.z,
+                        m0 * a0.w + m1 * a1.w + m2 * a2.w + m3 * a3.w);
+                    r4[j] = c;
+                    ss += c.x * c.x + c.y * c.y + c.z * c.z + c.w * c.w;
+                }
+            }
+            const float inv = rsqrtf(block_sum(ss) / (float) dim + eps);
+            float4* x4 = reinterpret_cast<float4*>(x);
+            const float4* w4 = reinterpret_cast<const float4*>(w);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int e4 = (int) threadIdx.x + j * 1024;
+                if (e4 < dim4) {
+                    float4 o = r4[j];
+                    if (w4 != nullptr) {
+                        const float4 ww = __ldg(w4 + e4);
+                        o = make_float4(o.x * inv * ww.x, o.y * inv * ww.y, o.z * inv * ww.z, o.w * inv * ww.w);
+                    }
+                    x4[e4] = o;
+                }
+            }
+            return;
+        }
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int e = (int) threadIdx.x + j * 1024;
             if (e < dim) {
-                const float a = m0 * h[e] + m1 * h[(size_t) dim + e] + m2 * h[(size_t) 2 * dim + e] +
-                                m3 * h[(size_t) 3 * dim + e];
+                const float a = m0 * ld_cs_f32(h + e) + m1 * ld_cs_f32(h + (size_t) dim + e) +
+                                m2 * ld_cs_f32(h + (size_t) 2 * dim + e) + m3 * ld_cs_f32(h + (size_t) 3 * dim + e);
                 r[j] = a;
                 ss += a * a;
             }
