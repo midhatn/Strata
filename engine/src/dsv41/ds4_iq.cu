@@ -6773,36 +6773,47 @@ __global__ void __launch_bounds__(kThreads, 2) iq1_bk128_kernel(
     const int xr_base = tid >> 4, xc8 = tid & 15;
     constexpr int X_PASSES = BM / 16;
 
-    auto unpack_one = [&](const uint8_t* b, int ib) {
+    // Wave S27.2: Hoist IQ1_M/IQ1_S block scale loads once per 256-elem blk (3x fewer global scale loads),
+    // precompute FP16 dl/delta outside the 4-way loop using bit-exact IEEE-754 sign-bit XOR, and __ldg(x16).
+    auto flip_h2_sign = [](__half2 h) -> __half2 {
+        const uint32_t u = (*reinterpret_cast<const uint32_t*>(&h)) ^ 0x80008000u;
+        return *reinterpret_cast<const __half2*>(&u);
+    };
+    auto unpack_one = [&](const uint8_t* b, int ib, float d_blk, uint32_t sc_w0, uint32_t sc_w1) {
         __half* dst = sw + wr * LD + sb4 * 32;
         if constexpr (!IS_M) {
-            const float d = h2f_cs(b);
             const uint32_t qs4 = ld2_cs(b + 2 + 4 * ib);
             const uint16_t qh = ld_cs_u16(b + 34 + 2 * ib);
-            const float dl = d * (float) (2 * (int) ((qh >> 12) & 7u) + 1);
+            const float dl = d_blk * (float) (2 * (int) ((qh >> 12) & 7u) + 1);
             const bool neg = (qh & 0x8000u) != 0;
             const __half2 dl_h2 = __float2half2_rn(dl);
-            const __half2 delta_h2 = __float2half2_rn(dl * (neg ? -0.125f : 0.125f));
+            const __half2 delta_pos = __float2half2_rn(dl * 0.125f);
+            const __half2 delta_h2 = neg ? flip_h2_sign(delta_pos) : delta_pos;
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
                 const uint32_t g = tab[((qs4 >> (8 * l)) & 255u) | (((qh >> (3 * l)) & 7u) << 8)];
                 *reinterpret_cast<uint4*>(dst + l * 8) = iq1_8_to_u4(g, dl_h2, delta_h2);
             }
         } else {
-            const float d = __half2float(__ushort_as_half(iq1m_d<true>(b)));
             const uint32_t qs4 = ld2_cs(b + 4 * ib);
             const uint16_t qh = ld_cs_u16(b + 32 + 2 * ib);
-            const uint16_t sc16 = ld_cs_u16(b + 48 + 2 * (ib >> 1));
+            const uint32_t sc_pair = (ib >= 4) ? sc_w1 : sc_w0;
+            const uint16_t sc16 = (uint16_t) (((ib >> 1) & 1) ? (sc_pair >> 16) : (sc_pair & 0xffffu));
             const int sc0 = (ib & 1) ? ((sc16 >> 6) & 7) : (sc16 & 7);
             const int sc1 = (ib & 1) ? ((sc16 >> 9) & 7) : ((sc16 >> 3) & 7);
-            const float dl0 = d * (float) (2 * sc0 + 1);
-            const float dl1 = d * (float) (2 * sc1 + 1);
+            const float dl0 = d_blk * (float) (2 * sc0 + 1);
+            const float dl1 = d_blk * (float) (2 * sc1 + 1);
+            const __half2 dl0_h2 = __float2half2_rn(dl0);
+            const __half2 dl1_h2 = __float2half2_rn(dl1);
+            const __half2 dp0_h2 = __float2half2_rn(dl0 * 0.125f);
+            const __half2 dp1_h2 = __float2half2_rn(dl1 * 0.125f);
+            const __half2 dn0_h2 = flip_h2_sign(dp0_h2);
+            const __half2 dn1_h2 = flip_h2_sign(dp1_h2);
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
-                const float dl = (l < 2) ? dl0 : dl1;
                 const bool neg = ((qh >> (4 * l + 3)) & 1u) != 0;
-                const __half2 dl_h2 = __float2half2_rn(dl);
-                const __half2 delta_h2 = __float2half2_rn(dl * (neg ? -0.125f : 0.125f));
+                const __half2 dl_h2 = (l < 2) ? dl0_h2 : dl1_h2;
+                const __half2 delta_h2 = (l < 2) ? (neg ? dn0_h2 : dp0_h2) : (neg ? dn1_h2 : dp1_h2);
                 const uint32_t g = tab[((qs4 >> (8 * l)) & 255u) | (((qh >> (4 * l)) & 7u) << 8)];
                 *reinterpret_cast<uint4*>(dst + l * 8) = iq1_8_to_u4(g, dl_h2, delta_h2);
             }
@@ -6813,6 +6824,25 @@ __global__ void __launch_bounds__(kThreads, 2) iq1_bk128_kernel(
     for (int blk = 0; blk < nblk; ++blk) {
         const uint8_t* b0 = w0_row + (size_t) blk * kBlkBytes;
         const uint8_t* b1 = GU ? (w1_row + (size_t) blk * kBlkBytes) : nullptr;
+        uint32_t sc0_w0 = 0u, sc0_w1 = 0u, sc1_w0 = 0u, sc1_w1 = 0u;
+        float d0_blk = 0.0f, d1_blk = 0.0f;
+        if constexpr (!IS_M) {
+            d0_blk = h2f_cs(b0);
+            if constexpr (GU) d1_blk = h2f_cs(b1);
+        } else {
+            sc0_w0 = ld2_cs(b0 + 48);
+            sc0_w1 = ld2_cs(b0 + 52);
+            const uint16_t d0_u16 = (uint16_t) (((sc0_w0 >> 12) & 0x000fu) | ((sc0_w0 >> 24) & 0x00f0u) |
+                                                ((sc0_w1 >> 4) & 0x0f00u) | ((sc0_w1 >> 16) & 0xf000u));
+            d0_blk = __half2float(__ushort_as_half(d0_u16));
+            if constexpr (GU) {
+                sc1_w0 = ld2_cs(b1 + 48);
+                sc1_w1 = ld2_cs(b1 + 52);
+                const uint16_t d1_u16 = (uint16_t) (((sc1_w0 >> 12) & 0x000fu) | ((sc1_w0 >> 24) & 0x00f0u) |
+                                                    ((sc1_w1 >> 4) & 0x0f00u) | ((sc1_w1 >> 16) & 0xf000u));
+                d1_blk = __half2float(__ushort_as_half(d1_u16));
+            }
+        }
 #pragma unroll 1
         for (int hb = 0; hb < 2; ++hb) {
             const int k0 = blk * 256 + hb * 128;
@@ -6822,10 +6852,10 @@ __global__ void __launch_bounds__(kThreads, 2) iq1_bk128_kernel(
                 const int rr = xr_base + p * 16;
                 const int sr = GU ? src[rr] : (rr < nr ? (r0 + rr) : -1);
                 *reinterpret_cast<uint4*>(sx + rr * LD + xc8 * 8) =
-                    (sr >= 0) ? *reinterpret_cast<const uint4*>(x16 + (size_t) sr * a.ldx + k0 + xc8 * 8)
+                    (sr >= 0) ? __ldg(reinterpret_cast<const uint4*>(x16 + (size_t) sr * a.ldx + k0 + xc8 * 8))
                               : make_uint4(0u, 0u, 0u, 0u);
             }
-            unpack_one(b0, ib);
+            unpack_one(b0, ib, d0_blk, sc0_w0, sc0_w1);
             __syncthreads();
 #pragma unroll
             for (int kk = 0; kk < BK; kk += 16) {
@@ -6840,7 +6870,7 @@ __global__ void __launch_bounds__(kThreads, 2) iq1_bk128_kernel(
             }
             __syncthreads();
             if constexpr (GU) {
-                unpack_one(b1, ib);
+                unpack_one(b1, ib, d1_blk, sc1_w0, sc1_w1);
                 __syncthreads();
 #pragma unroll
                 for (int kk = 0; kk < BK; kk += 16) {
