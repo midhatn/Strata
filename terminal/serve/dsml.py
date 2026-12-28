@@ -37,6 +37,11 @@ _INVOKE = re.compile(r'<｜DSML｜\s*invoke\s+name\s*=\s*"([^"]*)"\s*(/?)\s*>')
 _INVOKE_END = re.compile(r"</｜DSML｜\s*invoke\s*>")
 _PARAM = re.compile(r'<｜DSML｜\s*parameter\s+name\s*=\s*"([^"]*)"(?:\s+string\s*=\s*"(true|false)")?\s*>')
 _PARAM_END = re.compile(r"</｜DSML｜\s*parameter\s*>")
+# Wave S24 (dspy-dsml-adapter): repair fused close+open boundaries `</｜DSML｜ parameter name="next" string="...">`
+_FUSED_PARAM = re.compile(r'</｜DSML｜\s*parameter\s+name\s*=\s*"([^"]*)"(?:\s+string\s*=\s*"(true|false)")?\s*>')
+_RE_OP_INVOKE_PREFIX = re.compile(r"<｜DSML｜\s*invoke(?=\s|>)")
+_RE_CL_INVOKE_ANY = re.compile(r"</｜DSML｜\s*invoke\s*>")
+_RE_CL_PARAM_ANY = re.compile(r'</｜DSML｜\s*parameter(?:\s+name\s*=\s*"[^"]*"(?:\s+string\s*=\s*"(?:true|false)")?)?\s*>')
 # a tag cut short is held while it can still become one of those: "<", "<｜DS", '<｜DSML｜ invoke name="get_we'
 _PARTIAL = re.compile(r"^</?(?:｜(?:D(?:S(?:M(?:L(?:｜[^<>]*)?)?)?)?)?)?$")
 
@@ -117,17 +122,30 @@ class DsmlTranslator:
         """Keep balanced quoted <｜DSML｜ invoke>...</｜DSML｜ invoke> inside parameter values as literal data."""
         buf = self.buf
         if self._pv is None:
-            inv = self._find_tag(buf, self._OP_INVOKE)
-            c1 = buf.find(self._CL_PARAM)
+            m_inv = _RE_OP_INVOKE_PREFIX.search(buf)
+            inv = m_inv.start() if m_inv else -1
+            m_c1 = _RE_CL_PARAM_ANY.search(buf)
+            c1 = m_c1.start() if m_c1 else -1
             if inv >= 0 and (c1 < 0 or inv < c1):
                 self._pv = {"held": False, "opens": 0}
                 return self._param_step(out, final)
             if c1 >= 0:
                 if c1:
                     out.append(buf[:c1])
-                self.buf = buf[c1 + len(self._CL_PARAM):]
-                self.state = "invoke"
-                out.append("\n</parameter>\n")
+                matched = m_c1.group(0)
+                self.buf = buf[m_c1.end():]
+                fm = _FUSED_PARAM.fullmatch(matched)
+                if fm:
+                    self.state = "param"
+                    self._layout = False
+                    out.append("\n</parameter>\n")
+                    if self.on_param is not None:
+                        self.on_param(self.tool, fm.group(1), fm.group(2) != "false")
+                    out.append(f"<parameter={fm.group(1)}>\n")
+                else:
+                    self.state = "invoke"
+                    self._layout = True
+                    out.append("\n</parameter>\n")
                 return True
             if final:
                 out.append(buf)
@@ -284,6 +302,17 @@ class DsmlTranslator:
         if not (head.startswith(_OPEN) or head.startswith(_CLOSE)):
             return None
         out = outl.append
+        m = _FUSED_PARAM.fullmatch(head)
+        if m and self.state == "param":
+            # Fused close+open boundary (observed in long V4.1 RLM/agentic generations): close current param and open next
+            self.buf = s[gt + 1:]
+            self.state = "param"
+            self._layout = False
+            out("\n</parameter>\n")
+            if self.on_param is not None:
+                self.on_param(self.tool, m.group(1), m.group(2) != "false")
+            out(f"<parameter={m.group(1)}>\n")
+            return True
         m = _PARAM_END.fullmatch(head)
         if m:
             if self.state == "param":
@@ -359,6 +388,9 @@ class DsmlOutputParser(OutputParser):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._declared_schemas = self.schemas.copy()
+        # Wave S24 (dspy-dsml-adapter Trap #4): do not intercept/strip DSML tags when no tools are declared
+        # and deferred mode is off, so structured DSML outputs (dspy.Predict/RLM) pass cleanly in content.
+        self._dsml_active = bool(self._declared_schemas) or bool(getattr(self, "deferred", False)) or not bool(getattr(self, "declared_only", False))
         self.dsml = DsmlTranslator(self._on_param, self._on_invoke)
         self._reasoning: list[str] = []
         self._answered = False
@@ -393,6 +425,8 @@ class DsmlOutputParser(OutputParser):
             self.sdeclared[name] = "string"
 
     def _feed_dsml(self, text: str):
+        if not self._dsml_active:
+            return self._watch(super().feed(text))
         out = []
         for part in self.dsml.parts(text):
             out.extend(super().feed(part))
@@ -409,14 +443,16 @@ class DsmlOutputParser(OutputParser):
         return self._feed_dsml(delta)
 
     def finish(self, reason: str | None = None):
-        rest = self.dsml.flush()
+        rest = self.dsml.flush() if self._dsml_active else ""
         out = self._watch(super().feed(rest) if rest else [])
         out += self._watch(super().finish(reason))
         text = "".join(self._reasoning).strip()
-        if text and not self._answered:
-            # Salvage the last complete DSML tool call written inside reasoning when no answer/call was emitted
-            ci = text.rfind("</" + DSML + " invoke>")
-            oi = text.rfind("<" + DSML + " invoke")
+        if text and not self._answered and self._dsml_active:
+            # Salvage the last complete DSML tool call (spaced V4.1 or unspaced V4) written inside reasoning
+            ci_m = list(_RE_CL_INVOKE_ANY.finditer(text))
+            oi_m = list(_RE_OP_INVOKE_PREFIX.finditer(text))
+            ci = ci_m[-1].start() if ci_m else -1
+            oi = oi_m[-1].start() if oi_m else -1
             if ci > oi >= 0:
                 salvage = DsmlOutputParser(thinking=False, tools=list(self._declared_schemas.values()))
                 sev = salvage.feed(text) + salvage.finish("stop")

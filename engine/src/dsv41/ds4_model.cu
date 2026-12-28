@@ -30,6 +30,7 @@
 #include "ds4_sync_s17.cuh"
 #include "ds4_handoff_s21.hpp"
 #include "ds4_vmm_promote_s23.hpp"
+#include "ds4_pipe_feed_s24.hpp"
 #include "ds4_model.hpp"
 #include "ds4_lane_wave.hpp"
 #include "ds4_pctree.hpp"
@@ -6639,8 +6640,8 @@ struct Model::Impl {
                 (!hmap(G.lg_stage, (size_t) 2 * (G.ar.nm - 1) * kWin * ((g.vocab / 128 + G.ar.nm - 1) / G.ar.nm * 128), err) ||
                  !hmap(G.lg_flag, (size_t) 2 * (G.ar.nm - 1) * 32, err) || !hmap(G.lg_ack, (size_t) 2 * 32, err)))
                 return false;
-            G.arb = G.ar;   // (a chunk's: two slots of chunk rows)
-            G.arb.slots = 2;
+            G.arb = G.ar;   // (a chunk's: two slots of chunk rows; 4 flag-only slots with DS4_PREFILL_AR_PULL=1)
+            G.arb.slots = prefill_ar_pull_setting() ? 4 : 2;
             G.arb.stride = (size_t) chunk * g.dim;
             G.arb.p2p_data[0] = G.arb.p2p_data[1] = nullptr;
             G.arb.p2p_flags[0] = G.arb.p2p_flags[1] = nullptr;
@@ -25488,9 +25489,76 @@ struct Model::Impl {
     // The flow factor is learned only within the prompt's own size class; an unmeasured class stays at one (Project Maya
     // #612: a slow tiny warm-up no longer slows a larger prompt's estimate).
     double pm_k(int c) const { return pm.flow.factor_for_size_class(c); }
-    // n tokens through windows of 16, the last one's logits_rows rows of logits
+    // Wave S24 Track 1: 4-stage looped-pipeline single-seq window feed (DS4_PIPE_FEED_WIN=1).
+    // Overlaps 2..4 kWin=64 windows across all 4 TP=2 pairs (0 B extra VRAM, 0 borrowing, 0-ULP bit-exact).
     bool feed_windows(const int* tokens, int n, int logits_rows, std::string& err) {
         logits_all = false;
+        const bool can_pipe =
+            strata::ds4::s24::pipe_feed_win_enabled() &&
+            n >= 2 * kWin &&
+            pipe_ready() &&
+            pipe_live_n == 0 &&
+            sq_bound >= 0 &&
+            !kv_slot_is_spilled(sq_bound) &&
+            (max_passes == 1 || max_passes == 2) &&
+            logits_rows <= kWin;
+        if (can_pipe) {
+            const auto plan = strata::ds4::s24::plan_pipe_feed_windows(
+                pos, n, kWin, logits_rows, pipe_slots(), strata::ds4::s24::pipe_feed_win_max_wave(), 4);
+            if (plan.use_pipe) {
+                if (plan.lead_len > 0) {
+                    if (!forward(tokens, plan.lead_len, 0, err)) return false;
+                }
+                const int seq = sq_bound;
+                if (kv_pool_on) {
+                    SeqMask amask;
+                    amask.set(seq);
+                    if (!kv_ensure(seq, pos + (int64_t) (n - plan.lead_len) + kWin, amask, /*parked=*/false, err))
+                        return false;
+                }
+                const bool two_pass = (max_passes == 2);
+                for (const auto& wave : plan.waves) {
+                    const int nw = (int) wave.size();
+                    for (int wi = 0; wi < nw; ++wi) {
+                        const auto& sp = wave[(size_t) wi];
+                        if (!pipe_feed_submit(wi, seq, tokens + sp.offset, sp.len, /*want_sample=*/false,
+                                              0.0f, 1.0f, 0, 0.0f, 0ull, 0ull, err, /*pass0_only=*/two_pass)) {
+                            for (int dj = 0; dj < wi; ++dj) {
+                                std::string derr;
+                                if (two_pass) (void) pipe_feed_pass1(dj, derr);
+                                (void) pipe_feed_complete(dj, nullptr, derr);
+                            }
+                            return false;
+                        }
+                    }
+                    if (two_pass) {
+                        for (int wi = 0; wi < nw; ++wi) {
+                            if (!pipe_feed_pass1(wi, err)) {
+                                for (int dj = 0; dj < nw; ++dj) {
+                                    std::string derr;
+                                    (void) pipe_feed_complete(dj, nullptr, derr);
+                                }
+                                return false;
+                            }
+                        }
+                    }
+                    for (int wi = 0; wi < nw; ++wi) {
+                        if (!pipe_feed_complete(wi, nullptr, err)) {
+                            for (int dj = wi + 1; dj < nw; ++dj) {
+                                std::string derr;
+                                (void) pipe_feed_complete(dj, nullptr, derr);
+                            }
+                            return false;
+                        }
+                    }
+                }
+                for (int a = plan.tail_offset; a < n; a += kWin) {
+                    const int T = std::min(kWin, n - a);
+                    if (!forward(tokens + a, T, a + T == n ? logits_rows : 0, err)) return false;
+                }
+                return true;
+            }
+        }
         for (int a = 0; a < n; a += kWin) {
             const int T = std::min(kWin, n - a);
             if (!forward(tokens + a, T, a + T == n ? logits_rows : 0, err)) return false;

@@ -5733,12 +5733,12 @@ __global__ void __launch_bounds__(kThreads) hc_mix_scale_chunk_kernel(const floa
 
     for (int k = 0; k < hcdim; k += kKT) {
         if (ha != nullptr) {
-            const float4 v = *(const float4*) (ha + k + c4);
+            const float4 v = __ldg((const float4*) (ha + k + c4));
             *(float4*) (&hs[rload][c4]) = v;
             ss0 += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
         }
         if (hb != nullptr) {
-            const float4 v = *(const float4*) (hb + k + c4);
+            const float4 v = __ldg((const float4*) (hb + k + c4));
             *(float4*) (&hs[rload + 4][c4]) = v;
             ss1 += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
         }
@@ -5748,8 +5748,8 @@ __global__ void __launch_bounds__(kThreads) hc_mix_scale_chunk_kernel(const floa
             const int m = w + mi * 8;
             if (m >= n_mix) break;
             const float* wm = fn + (size_t) m * hcdim + k;
-            const float4 w0 = *(const float4*) (wm + lane * 4);
-            const float4 w1 = *(const float4*) (wm + 128 + lane * 4);
+            const float4 w0 = __ldg((const float4*) (wm + lane * 4));
+            const float4 w1 = __ldg((const float4*) (wm + 128 + lane * 4));
 #pragma unroll
             for (int mt = 0; mt < kMT; ++mt) {
                 if (t0 + mt >= T) break;
