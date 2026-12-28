@@ -995,7 +995,16 @@ inline bool range_commit(void* p, size_t bytes) {
 #if defined(_WIN32)
     return VirtualAlloc(p, bytes, MEM_COMMIT, PAGE_READWRITE) != nullptr;
 #else
-    return ::mprotect(p, bytes, PROT_READ | PROT_WRITE) == 0;
+    if (::mprotect(p, bytes, PROT_READ | PROT_WRITE) != 0) return false;
+#if defined(MADV_HUGEPAGE)
+    // Wave S23 / Maya #2144: back large ExpertStore chunks with 2 MB THP pages to cut TLB misses on multi-socket hosts.
+    static const bool hp_on = [] {
+        const char* v = std::getenv("DS4_STORE_HUGEPAGE");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    if (hp_on && bytes >= (2u << 20)) (void) ::madvise(p, bytes, MADV_HUGEPAGE);
+#endif
+    return true;
 #endif
 }
 /// A committed piece of a reserved range given back to the system (its address range stays reserved)

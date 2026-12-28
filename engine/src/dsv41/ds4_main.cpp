@@ -36,6 +36,7 @@
 #include "ds4_hold_s18.hpp"
 #include "ds4_sched_s19.hpp"
 #include "ds4_sched_s20.hpp"
+#include "ds4_vmm_promote_s23.hpp"
 #include "ds4_pipe_s17.cuh"
 #include "ds4_rest_sa.hpp"
 #include "ds4_experts_rule.hpp"
@@ -2599,6 +2600,40 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             seq_used[(size_t) a.seq] = ++use_clock;
             in.forget(a.r.rid);
         };
+        // Wave S23 Track 1: proactively park idle resident VRAM slots into the 80 GiB Host KV L2 pool
+        // whenever HBM2 pool pressure is high or active slots are spilled, freeing HBM2 for immediate auto-promotion.
+        const auto proactive_park_idle_l2 = [&]() {
+            if (!kv_host_cache.enabled() || !strata::ds4::s23::proactive_l2_park_enabled()) return;
+            const bool need_room = m.kv_has_spilled_slots() || (m.kv_min_avail_pct() < strata::ds4::s23::proactive_l2_park_pct());
+            if (!need_room) return;
+            std::vector<strata::ds4::s23::ParkCandidate> cands;
+            cands.reserve((size_t) nseq);
+            for (int s = 0; s < nseq; ++s) {
+                strata::ds4::s23::ParkCandidate c{};
+                c.slot = s;
+                c.active = (seq_rid[(size_t) s] >= 0);
+                c.closed = seq_closed[(size_t) s];
+                c.spilled = m.kv_slot_is_spilled(s);
+                c.tokens = m.seq_tokens(s).size();
+                c.last_used = seq_used[(size_t) s];
+                cands.push_back(c);
+            }
+            const auto victims = strata::ds4::s23::pick_proactive_l2_park_victims(
+                cands, kv_host_min, strata::ds4::s23::proactive_l2_park_max());
+            if (victims.empty()) return;
+            const int orig_bound = m.seq_bound();
+            for (int v : victims) {
+                bind(v);
+                if (!seq_closed[(size_t) v] && m.tokens().size() >= kv_host_min) {
+                    kv_host_put(/*cur_closed=*/false, seq_last_rid[(size_t) v]);
+                }
+                m.reset();
+                held.clear();
+                held_of[(size_t) v].clear();
+                seq_closed[(size_t) v] = false;
+            }
+            bind(orig_bound);
+        };
         const auto finish_act = [&](Act& a) {
             const double t2 = now_ms();
             std::printf("DONE %lld %lld %zu %.1f %.1f %s %lld %lld %zu 0 0\n", a.r.rid, a.produced, a.r.ids.size(),
@@ -3777,6 +3812,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 else finish_act(*a);
                 freed = true;
             }
+            if (freed && !has_yielded_prefill()) proactive_park_idle_l2();
             bool woke_deferred = false;
             if (!has_yielded_prefill()) {
                 if (interleave.quit_deferred) {

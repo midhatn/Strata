@@ -2261,30 +2261,67 @@ struct LightBuf {
     float* d = nullptr;
     size_t cap = 0;
     bool owned = true;
+    size_t failed_need = 0;
+    unsigned retries = 0;
 };
 std::mutex g_lmu;
 std::map<std::pair<int, cudaStream_t>, LightBuf> g_light;   // (device, stream): the default stream 0 is one handle on every device
 LightBuf* light_buf(cudaStream_t s, int k) {
     std::lock_guard<std::mutex> lk(g_lmu);
     int dev = 0;
-    cudaGetDevice(&dev);
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
     LightBuf& b = g_light[{dev, s}];
     const size_t need = (size_t) kLightMaxExp * kLightRows * (size_t) std::max(k, 8192);
+    const size_t dbytes = need / 32 * sizeof(float);
     if (b.cap < need) {
-        if (b.owned) {
-            if (b.q != nullptr) cudaFree(b.q);
-            if (b.d != nullptr) cudaFree(b.d);
+        // Wave S23 / Maya #2325: throttle retries & check free VRAM first so OOM never leaves sticky CUDA errors.
+        if (b.failed_need != 0) {
+            if (b.failed_need == need && ++b.retries < 64u) return nullptr;
+            b.retries = 0;
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return nullptr;
+            }
+            if (free_b < need + dbytes + (size_t) (1u << 20)) {
+                b.failed_need = need;
+                return nullptr;
+            }
         }
-        b = LightBuf{};
-        if (cudaMalloc(&b.q, need) != cudaSuccess || cudaMalloc(&b.d, need / 32 * sizeof(float)) != cudaSuccess) {
-            cudaGetLastError();
-            if (b.q != nullptr) cudaFree(b.q);
-            b = LightBuf{};
-            std::fprintf(stderr, "ds4 iq: the light sets' scratch (%zu MB) failed\n", need >> 20);
+        if (b.owned) {
+            if (b.q != nullptr && cudaFree(b.q) != cudaSuccess) (void) cudaGetLastError();
+            if (b.d != nullptr && cudaFree(b.d) != cudaSuccess) (void) cudaGetLastError();
+        }
+        b.q = nullptr;
+        b.d = nullptr;
+        b.cap = 0;
+        b.owned = true;
+        if (cudaMalloc(&b.q, need) != cudaSuccess || cudaMalloc(&b.d, dbytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (b.q != nullptr && cudaFree(b.q) != cudaSuccess) (void) cudaGetLastError();
+            if (b.d != nullptr && cudaFree(b.d) != cudaSuccess) (void) cudaGetLastError();
+            (void) cudaGetLastError();
+            b.q = nullptr;
+            b.d = nullptr;
+            b.cap = 0;
+            b.failed_need = need;
+            b.retries = 0;
+            static bool warned[64] = {};
+            const int dslot = (dev >= 0 && dev < 64) ? dev : 0;
+            if (!warned[dslot]) {
+                warned[dslot] = true;
+                std::fprintf(stderr, "ds4 iq: the light sets' scratch (%zu MB) failed on CUDA%d; the GEMM tiles take them\n",
+                             need >> 20, dev);
+            }
             return nullptr;
         }
         b.cap = need;
         b.owned = true;
+        b.failed_need = 0;
+        b.retries = 0;
     }
     return &b;
 }

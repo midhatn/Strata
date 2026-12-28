@@ -29,6 +29,7 @@
 #include "ds4_host_s16.cuh"
 #include "ds4_sync_s17.cuh"
 #include "ds4_handoff_s21.hpp"
+#include "ds4_vmm_promote_s23.hpp"
 #include "ds4_model.hpp"
 #include "ds4_lane_wave.hpp"
 #include "ds4_pctree.hpp"
@@ -1963,6 +1964,8 @@ struct Model::Impl {
     std::vector<std::vector<std::vector<KvVmmBuf>>> kv_vmm_ckv, kv_vmm_ik;
     std::vector<bool> kv_slot_spilled;
     std::vector<bool> kv_ckv_spilled;
+    std::vector<uint64_t> kv_spill_tick;
+    uint64_t kv_promote_clock = 0;
 #endif
     std::vector<int> kv_vmm_owner;   // per device: owner device index for shared TP=2 VMM pool (self when unshared)
     std::vector<int> kv_vmm_peer;    // per device: peer device index for shared TP=2 VMM pool (-1 when none/slave)
@@ -2743,7 +2746,12 @@ struct Model::Impl {
         if (cp.d2h_st == nullptr) {
             cudaSetDevice(d.id);
             cp.dev_id = d.id;
-            if (cudaStreamCreateWithFlags(&cp.d2h_st, cudaStreamNonBlocking) != cudaSuccess ||
+            int cp_least_p = 0, cp_great_p = 0;
+            const cudaError_t cp_st_e =
+                (cudaDeviceGetStreamPriorityRange(&cp_least_p, &cp_great_p) == cudaSuccess && cp_great_p != cp_least_p)
+                    ? cudaStreamCreateWithPriority(&cp.d2h_st, cudaStreamNonBlocking, cp_great_p)
+                    : cudaStreamCreateWithFlags(&cp.d2h_st, cudaStreamNonBlocking);
+            if (cp_st_e != cudaSuccess ||
                 cudaEventCreateWithFlags(&cp.ev_ready, cudaEventDisableTiming) != cudaSuccess ||
                 cudaEventCreateWithFlags(&cp.ev_d2h, cudaEventDisableTiming) != cudaSuccess) {
                 err = "DS4_PREFILL_CPU_MAX: stream/event creation failed";
@@ -5355,7 +5363,16 @@ struct Model::Impl {
             d.id = ids[i];
             CK(strata::ds4::host_s16::init_device_spin_flags(d.id));
             CK(cudaStreamCreateWithFlags(&d.st, cudaStreamNonBlocking));
-            CK(cudaStreamCreateWithFlags(&d.kv_dma_st, cudaStreamNonBlocking));
+            {
+                // Wave S23 / 1CatRT #2362: create async KV DMA stream with greatest priority so copies preempt prefill GEMMs.
+                int least_p = 0, greatest_p = 0;
+                if (cudaDeviceGetStreamPriorityRange(&least_p, &greatest_p) == cudaSuccess && greatest_p != least_p) {
+                    CK(cudaStreamCreateWithPriority(&d.kv_dma_st, cudaStreamNonBlocking, greatest_p));
+                } else {
+                    (void) cudaGetLastError();
+                    CK(cudaStreamCreateWithFlags(&d.kv_dma_st, cudaStreamNonBlocking));
+                }
+            }
             CK(cudaEventCreateWithFlags(&d.kv_dma_ev, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&d.kv_dma_peer_ev, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming));
@@ -6548,7 +6565,12 @@ struct Model::Impl {
             }
             if (fork_shared_setting() || strata::ds4::s16::side_mhc_setting()) {
                 cudaSetDevice(d.id);
-                if (cudaStreamCreateWithFlags(&d.sh_st, cudaStreamNonBlocking) == cudaSuccess &&
+                int sh_least_p = 0, sh_great_p = 0;
+                const cudaError_t sh_st_e =
+                    (cudaDeviceGetStreamPriorityRange(&sh_least_p, &sh_great_p) == cudaSuccess && sh_great_p != sh_least_p)
+                        ? cudaStreamCreateWithPriority(&d.sh_st, cudaStreamNonBlocking, sh_great_p)
+                        : cudaStreamCreateWithFlags(&d.sh_st, cudaStreamNonBlocking);
+                if (sh_st_e == cudaSuccess &&
                     cudaEventCreateWithFlags(&d.ev_sh_go, cudaEventDisableTiming) == cudaSuccess &&
                     cudaEventCreateWithFlags(&d.ev_sh_done, cudaEventDisableTiming) == cudaSuccess &&
                     (pk.gguf ? gg::prepare(d.sh_st) : x3::prepare(d.sh_st))) {
@@ -12429,6 +12451,8 @@ struct Model::Impl {
         kv_vmm_devs.clear();
         kv_slot_spilled.clear();
         kv_ckv_spilled.clear();
+        kv_spill_tick.clear();
+        kv_promote_clock = 0;
         kv_pool_on = false;
         kv_sub_arena_on = false;
 #endif
@@ -13007,6 +13031,7 @@ struct Model::Impl {
         kv_mirror_slot(s);
         kv_slot_spilled[(size_t) s] = true;
         if ((size_t) s < kv_ckv_spilled.size()) kv_ckv_spilled[(size_t) s] = true;
+        if ((size_t) s < kv_spill_tick.size()) kv_spill_tick[(size_t) s] = ++kv_promote_clock;
         if (!kv_pool_host_mode) std::fprintf(stderr, "ds4: kv_pool: conversation slot %d exceeded shared VRAM pool, spilled to zero-copy pinned RAM\n", s);
         return true;
     }
@@ -13065,6 +13090,7 @@ struct Model::Impl {
             }
         kv_mirror_slot(s);
         kv_ckv_spilled[(size_t) s] = true;
+        if ((size_t) s < kv_spill_tick.size()) kv_spill_tick[(size_t) s] = ++kv_promote_clock;
         if (!kv_pool_host_mode)
             std::fprintf(stderr, "ds4: kv_pool (HiSparse): slot %d c_KV spilled to zero-copy 2M-THP RAM (100%% 1M indexer keys kept in GPU HBM2)\n", s);
         return true;
@@ -13319,10 +13345,187 @@ struct Model::Impl {
 #endif
     }
 
+    // Wave S23 Track 1: auto-promote a spilled active conversation back to GPU HBM2 (full or HiSparse ik-only)
+    // once idle conversations release VRAM chunks (via proactive L2 parking or completion). Atomic rollback on any error.
+    bool kv_vmm_try_promote_slot(int s, int64_t need_pos, std::string& err) {
+        if (!kv_pool_on || kv_pool_host_mode || !strata::ds4::s23::vmm_promote_enabled()) return false;
+        if (s < 0 || (size_t) s >= sqs.size()) return false;
+        const bool slot_sp = kv_slot_spilled[(size_t) s];
+        const bool ckv_sp = (size_t) s < kv_ckv_spilled.size() && kv_ckv_spilled[(size_t) s];
+        if (!slot_sp && !ckv_sp) return false;
+
+        const uint64_t cur_tick = ++kv_promote_clock;
+        const uint64_t spilled_at = (size_t) s < kv_spill_tick.size() ? kv_spill_tick[(size_t) s] : 0u;
+        const uint64_t delta_ticks = cur_tick >= spilled_at ? (cur_tick - spilled_at) : 0u;
+
+        SeqState& q = sqs[(size_t) s];
+        const int64_t live_pos = std::max<int64_t>(0, seq_pos(s));
+        const int64_t target_pos = std::max<int64_t>(need_pos, live_pos + kWin);
+        const int64_t pfx_pos = q.pfx_pos;
+
+        std::vector<size_t> owner_dis;
+        std::vector<strata::ds4::s23::DevVmmBudget> budgets;
+        owner_dis.reserve(devs.size());
+        budgets.reserve(devs.size());
+        for (size_t di = 0; di < devs.size(); ++di) {
+            if (kv_vmm_slave(di)) continue;
+            const KvVmmDevPool& dp = kv_vmm_devs[di];
+            if (dp.gran == 0) continue;
+            strata::ds4::s23::DevVmmBudget b{};
+            b.avail_chunks = kv_vmm_avail_chunks(di);
+            b.ik_reserved_chunks = dp.ik_reserved_chunks;
+            b.ik_used_chunks = dp.ik_ref.size();
+            for (size_t j = 0; j < srcs.size(); ++j) {
+                const KvVmmBuf& cb = kv_vmm_ckv[(size_t) s][j][di];
+                if (cb.va != 0 && cb.host_spill != nullptr) {
+                    b.need_ckv_chunks += std::max<size_t>(1u, kv_need_chunks(cb, target_pos, dp.gran, pfx_pos));
+                }
+                const KvVmmBuf& ib = kv_vmm_ik[(size_t) s][j][di];
+                if (ib.va != 0 && ib.host_spill != nullptr) {
+                    b.need_ik_chunks += std::max<size_t>(1u, kv_need_chunks(ib, target_pos, dp.gran, pfx_pos));
+                }
+            }
+            owner_dis.push_back(di);
+            budgets.push_back(b);
+        }
+
+        const auto act = strata::ds4::s23::plan_vmm_promote(
+            slot_sp, ckv_sp, kv_hisparse_toks > 0, kv_pool_host_mode, budgets,
+            strata::ds4::s23::vmm_promote_headroom_chunks(), delta_ticks,
+            strata::ds4::s23::vmm_promote_cooldown_ticks());
+        if (act == strata::ds4::s23::PromoteAction::kNone) return false;
+
+        const bool do_ckv = (act == strata::ds4::s23::PromoteAction::kPromoteFull);
+        const strata::ds4::vmm::Api& a = strata::ds4::vmm::api();
+        if (!a.ok) return false;
+
+        const auto tp0 = std::chrono::steady_clock::now();
+        for (Dev& d : devs) {
+            cudaSetDevice(d.id);
+            (void) cudaStreamSynchronize(d.st);
+        }
+
+        struct PromotedBuf {
+            KvVmmBuf* b;
+            uint8_t** qptr;
+            uint8_t** sptr;
+            size_t di;
+            size_t n_chunks;
+        };
+        std::vector<PromotedBuf> mapped;
+        size_t total_copy_bytes = 0;
+        std::string tmp_err;
+
+        auto rollback = [&]() {
+            for (const PromotedBuf& pb : mapped) {
+                const size_t gran = kv_vmm_devs[pb.di].gran;
+                cudaSetDevice(devs[pb.di].id);
+                (void) cudaStreamSynchronize(devs[pb.di].kv_dma_st);
+                while (!pb.b->chunks.empty()) {
+                    const size_t idx = pb.b->chunks.size() - 1;
+                    const CUmemGenericAllocationHandle h = pb.b->chunks.back();
+                    (void) a.unmap(pb.b->va + (CUdeviceptr) (idx * gran), gran);
+                    pb.b->chunks.pop_back();
+                    if (pb.b->is_ik) kv_vmm_ik_dec(pb.di, h);
+                    kv_vmm_ref_dec_free(pb.di, h);
+                }
+            }
+        };
+
+        auto stage_one = [&](KvVmmBuf& b, uint8_t*& qptr, uint8_t*& sptr, size_t di) -> bool {
+            if (b.va == 0 || b.host_spill == nullptr) return true;
+            const size_t gran = kv_vmm_devs[di].gran;
+            const size_t need_ch = std::max<size_t>(1u, kv_need_chunks(b, target_pos, gran, pfx_pos));
+            mapped.push_back({&b, &qptr, &sptr, di, need_ch});
+            for (size_t ci = 0; ci < need_ch; ++ci) {
+                CUmemGenericAllocationHandle h = 0;
+                const int acq = kv_vmm_acquire_chunk(di, h, tmp_err);
+                if (acq != 1) return false;
+                const CUdeviceptr addr = b.va + (CUdeviceptr) (b.chunks.size() * gran);
+                if (!kv_vmm_map_at(di, addr, h, tmp_err)) {
+                    kv_vmm_devs[di].free_chunks.push_back(h);
+                    return false;
+                }
+                b.chunks.push_back(h);
+                kv_vmm_ref_inc(di, h);
+                if (b.is_ik) kv_vmm_ik_inc(di, h);
+            }
+            const size_t mapped_bytes = need_ch * gran;
+            const int64_t live_sfx = strata::ds4::split_kv_sfx_rows(live_pos, pfx_pos, b.ratio, b.cap);
+            const size_t copy_bytes = std::min<size_t>(mapped_bytes, std::min<size_t>(b.host_bytes, (size_t) live_sfx * b.row_bytes));
+            cudaSetDevice(devs[di].id);
+            cudaStream_t dma = devs[di].kv_dma_st != nullptr ? devs[di].kv_dma_st : devs[di].st;
+            if (copy_bytes > 0) {
+                if (cudaMemcpyAsync((void*) b.va, b.host_spill, copy_bytes, cudaMemcpyHostToDevice, dma) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return false;
+                }
+                total_copy_bytes += copy_bytes;
+            }
+            if (mapped_bytes > copy_bytes) {
+                if (cudaMemsetAsync((uint8_t*) b.va + copy_bytes, 0, mapped_bytes - copy_bytes, dma) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        bool ok = true;
+        for (size_t j = 0; j < srcs.size() && ok; ++j) {
+            for (size_t di : owner_dis) {
+                if (do_ckv && !stage_one(kv_vmm_ckv[(size_t) s][j][di], q.ckv[j][di], srcs[j].ckv[di], di)) {
+                    ok = false;
+                    break;
+                }
+                if (!stage_one(kv_vmm_ik[(size_t) s][j][di], q.ik[j][di], srcs[j].ik[di], di)) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (ok) {
+            for (size_t di : owner_dis) {
+                cudaSetDevice(devs[di].id);
+                cudaStream_t dma = devs[di].kv_dma_st != nullptr ? devs[di].kv_dma_st : devs[di].st;
+                if (cudaStreamSynchronize(dma) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (!ok) {
+            rollback();
+            (void) err;
+            return false;
+        }
+
+        // Commit: switch pointers to GPU HBM2 VMM VA & release host spill buffers
+        for (const PromotedBuf& pb : mapped) {
+            kv_host_spill_free(*pb.b);
+            pb.b->in_slab = false;
+            *pb.qptr = (uint8_t*) pb.b->va;
+            if (s == sq_bound) *pb.sptr = (uint8_t*) pb.b->va;
+        }
+        kv_slot_spilled[(size_t) s] = false;
+        if (do_ckv && (size_t) s < kv_ckv_spilled.size()) kv_ckv_spilled[(size_t) s] = false;
+        kv_mirror_slot(s);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+        std::fprintf(stderr,
+                     "ds4: kv_pool (S23 promote): slot %d promoted zero-copy RAM -> %s (%.1f MiB H2D in %.1f ms)\n",
+                     s, do_ckv ? "full GPU HBM2" : "HiSparse GPU HBM2 ik",
+                     (double) total_copy_bytes / (1024.0 * 1024.0), ms);
+        return true;
+    }
+
     bool kv_ensure(int s, int64_t need_pos, const SeqMask& active_mask, bool parked, std::string& err, bool sync_new = false) {
 #if STRATA_DS4_HAS_VMM
         if (!kv_pool_on || s < 0 || (size_t) s >= sqs.size()) return true;
         if ((size_t) s < seq_touch.size()) seq_touch[(size_t) s] = ++seq_clock;
+        if (!parked && (kv_slot_spilled[(size_t) s] || ((size_t) s < kv_ckv_spilled.size() && kv_ckv_spilled[(size_t) s]))) {
+            (void) kv_vmm_try_promote_slot(s, need_pos, err);
+        }
         if (kv_slot_spilled[(size_t) s]) return kv_vmm_grow_spill_slot(s, need_pos, err);
         if ((size_t) s < kv_ckv_spilled.size() && kv_ckv_spilled[(size_t) s]) {
             if (!kv_vmm_grow_spill_slot(s, need_pos, err)) return false;
@@ -13687,6 +13890,8 @@ struct Model::Impl {
             kv_vmm_ik.assign((size_t) n, std::vector<std::vector<KvVmmBuf>>(srcs.size(), std::vector<KvVmmBuf>(devs.size())));
             kv_slot_spilled.assign((size_t) n, false);
             kv_ckv_spilled.assign((size_t) n, false);
+            kv_spill_tick.assign((size_t) n, 0u);
+            kv_promote_clock = 0;
             size_t tot_pool_bytes = 0, tot_saved_bytes = 0, tot_chunks_all = 0;
             size_t min_dev_chunks = SIZE_MAX, max_dev_chunks = 0;
             std::vector<size_t> plan_base(devs.size(), 0u), plan_ik(devs.size(), 0u), plan_total(devs.size(), 0u), plan_eager(devs.size(), 0u);
@@ -14249,6 +14454,41 @@ struct Model::Impl {
     }
     bool seq_is_closed(int s) const {
         return s >= 0 && (size_t) s < seq_closed.size() && seq_closed[(size_t) s];
+    }
+    bool kv_has_spilled_slots() const {
+#if STRATA_DS4_HAS_VMM
+        if (!kv_pool_on || kv_pool_host_mode) return false;
+        for (size_t i = 0; i < kv_slot_spilled.size(); ++i) {
+            if (kv_slot_spilled[i] || (i < kv_ckv_spilled.size() && kv_ckv_spilled[i])) return true;
+        }
+#endif
+        return false;
+    }
+    bool kv_slot_is_spilled(int s) const {
+#if STRATA_DS4_HAS_VMM
+        if (!kv_pool_on || s < 0 || (size_t) s >= kv_slot_spilled.size()) return false;
+        return kv_slot_spilled[(size_t) s] || ((size_t) s < kv_ckv_spilled.size() && kv_ckv_spilled[(size_t) s]);
+#else
+        (void) s;
+        return false;
+#endif
+    }
+    int kv_min_avail_pct() const {
+#if STRATA_DS4_HAS_VMM
+        if (!kv_pool_on || kv_pool_host_mode) return 100;
+        int min_pct = 100;
+        for (size_t di = 0; di < kv_vmm_devs.size(); ++di) {
+            if (kv_vmm_slave(di)) continue;
+            const size_t tot = kv_vmm_devs[di].total_chunks;
+            if (tot == 0) continue;
+            const size_t av = kv_vmm_avail_chunks(di);
+            const int pct = (int) std::min<size_t>(100u, (av * 100u) / tot);
+            if (pct < min_pct) min_pct = pct;
+        }
+        return min_pct;
+#else
+        return 100;
+#endif
     }
     int64_t seq_pos(int s) const { return sqs.empty() || (s == sq_bound && !sq_parked) ? pos : sqs[(size_t) s].pos; }
     const std::vector<int32_t>& seq_tokens(int s) const {
@@ -31812,6 +32052,9 @@ int64_t Model::seq_clonable_prefix(int src_seq, int64_t limit) const { return p_
 int64_t Model::seq_copy_prefix(int src_seq, int64_t limit, std::string& err) { return p_->seq_copy_prefix(src_seq, limit, err); }
 void Model::seq_set_closed(int s, bool closed) { p_->seq_set_closed(s, closed); }
 bool Model::seq_is_closed(int s) const { return p_->seq_is_closed(s); }
+bool Model::kv_has_spilled_slots() const { return p_->kv_has_spilled_slots(); }
+bool Model::kv_slot_is_spilled(int s) const { return p_->kv_slot_is_spilled(s); }
+int Model::kv_min_avail_pct() const { return p_->kv_min_avail_pct(); }
 bool Model::pipe_ready() const { return p_->pipe_ready(); }
 int Model::pipe_slots() const { return p_->pipe_slots(); }
 int Model::pipe_max_passes() const { return p_->max_passes; }

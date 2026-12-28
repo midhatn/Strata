@@ -60,11 +60,13 @@ public:
     /// The batch goes to the workers; the caller may help() and must wait() before fn goes out of scope.  (Two pools
     /// - one a NUMA node - run at once this way: start both, help one, wait for both.)
     void start(int n, const std::function<void(int)>& fn) {
+        call_mu_.lock();
         n_ = n;
         if (n <= 0) return;
-        const uint64_t g = (gen_.load(std::memory_order_relaxed) + 1) & 0xffffffffu;
+        uint64_t g = (gen_.load(std::memory_order_relaxed) + 1) & 0xffffffffu;
+        if (g == 0) g = 1;
         ticket_.store((g << 32) | 0x7fffffffu, std::memory_order_seq_cst);
-        fn_ = &fn;
+        fn_.store(&fn, std::memory_order_release);
         total_.store(n, std::memory_order_release);
         done_.store(0, std::memory_order_relaxed);
         ticket_.store(g << 32, std::memory_order_release);
@@ -81,12 +83,15 @@ public:
         if (n_ > 0) work(gen_.load(std::memory_order_acquire));
     }
     void wait() {
-        if (n_ <= 0) return;
-        for (int sp = 0; done_.load(std::memory_order_acquire) < n_; ++sp) {
-            if (sp < 16384) cpu_relax();
-            else std::this_thread::yield();
+        if (n_ > 0) {
+            for (int sp = 0; done_.load(std::memory_order_acquire) < n_; ++sp) {
+                if (sp < 16384) cpu_relax();
+                else std::this_thread::yield();
+            }
+            fn_.store(nullptr, std::memory_order_release);
+            n_ = 0;
         }
-        n_ = 0;
+        call_mu_.unlock();
     }
 
 private:
@@ -98,7 +103,8 @@ private:
             const int n = total_.load(std::memory_order_acquire);
             if ((int) (t & 0xffffffffu) >= n) break;
             if (!ticket_.compare_exchange_weak(t, t + 1, std::memory_order_acq_rel)) continue;
-            (*fn_)((int) (t & 0xffffffffu));
+            const auto* fn = fn_.load(std::memory_order_acquire);
+            if (fn != nullptr) (*fn)((int) (t & 0xffffffffu));
             ++local_done;
         }
         if (local_done > 0) done_.fetch_add(local_done, std::memory_order_release);
@@ -131,7 +137,8 @@ private:
     std::vector<std::thread> th_;
     int spin_us_;
     int n_ = 0;   // the current batch's size (the caller's side)
-    const std::function<void(int)>* fn_ = nullptr;
+    std::atomic<const std::function<void(int)>*> fn_{nullptr};
+    std::mutex call_mu_;
     alignas(64) std::atomic<uint64_t> ticket_{0};
     alignas(64) std::atomic<uint64_t> gen_{0};
     alignas(64) std::atomic<int> total_{0};
