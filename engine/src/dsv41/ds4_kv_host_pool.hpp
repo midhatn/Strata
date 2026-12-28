@@ -822,6 +822,25 @@ public:
         free_alloc_bytes_ = 0;
     }
 
+    // Wave S30: Locate the most-recently-parked active (!closed) L2 entry not currently resident on GPU
+    // (used by DS4_KV_L2_AUTO_PREFETCH=1 to warm parked tool-executing conversations back into HBM2 at 0 ms TTFT).
+    template <class IsOnGpuFn>
+    int find_mru_active(IsOnGpuFn&& is_on_gpu, size_t max_bytes = ~size_t{0}) const {
+        int best = -1;
+        uint64_t best_clk = 0;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const Entry& e = entries_[i];
+            if (e.closed || e.last_rid < 0 || e.buf.ptr == nullptr || e.tokens.empty()) continue;
+            if ((size_t) e.used_bytes > max_bytes) continue;
+            if (is_on_gpu(e.last_rid)) continue;
+            if (best < 0 || e.clock > best_clk) {
+                best = (int) i;
+                best_clk = e.clock;
+            }
+        }
+        return best;
+    }
+
     // Wave S28: Locate most recent parked L2 entry by conversation last_rid (for non-blocking PREFETCH <rid>).
     int find_by_rid(int64_t rid) const {
         if (rid < 0) return -1;

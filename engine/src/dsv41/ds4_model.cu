@@ -14616,6 +14616,15 @@ struct Model::Impl {
 #endif
         return false;
     }
+    size_t kv_vmm_min_free_bytes() const {
+        if (kv_vmm_devs.empty()) return 0;
+        size_t mn = ~size_t{0};
+        for (size_t di = 0; di < kv_vmm_devs.size(); ++di) {
+            const size_t av = kv_vmm_avail_chunks(di) * kv_vmm_devs[di].gran;
+            if (av < mn) mn = av;
+        }
+        return mn == ~size_t{0} ? 0 : mn;
+    }
     bool kv_slot_is_spilled(int s) const {
 #if STRATA_DS4_HAS_VMM
         if (!kv_pool_on || s < 0 || (size_t) s >= kv_slot_spilled.size()) return false;
@@ -32418,6 +32427,7 @@ void Model::seq_set_closed(int s, bool closed) { p_->seq_set_closed(s, closed); 
 bool Model::seq_is_closed(int s) const { return p_->seq_is_closed(s); }
 bool Model::kv_has_spilled_slots() const { return p_->kv_has_spilled_slots(); }
 bool Model::kv_slot_is_spilled(int s) const { return p_->kv_slot_is_spilled(s); }
+size_t Model::kv_vmm_min_free_bytes() const { return p_->kv_vmm_min_free_bytes(); }
 int Model::kv_min_avail_pct() const { return p_->kv_min_avail_pct(); }
 bool Model::pipe_ready() const { return p_->pipe_ready(); }
 int Model::pipe_slots() const { return p_->pipe_slots(); }

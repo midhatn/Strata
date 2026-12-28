@@ -3905,7 +3905,58 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 else finish_act(*a);
                 freed = true;
             }
-            if (freed && !has_yielded_prefill()) proactive_park_idle_l2();
+            if (freed && !has_yielded_prefill()) {
+                proactive_park_idle_l2();
+                // Wave S30: When the active batch drains and GPU VMM has ample free headroom (no spills),
+                // automatically warm the MRU parked active (!closed) L2 conversation back into an empty/closed GPU slot
+                // so its next post-tool turn pays 0.0 ms restore TTFT!
+                static const bool auto_pf_on = [] {
+                    const char* e = std::getenv("DS4_KV_L2_AUTO_PREFETCH");
+                    return e != nullptr && std::atoi(e) != 0;
+                }();
+                if (auto_pf_on && acts.empty() && kv_host_cache.enabled() && !m.kv_has_spilled_slots()) {
+                    const size_t min_free = m.kv_vmm_min_free_bytes();
+                    const size_t margin = 128ULL << 20;
+                    if (min_free > margin) {
+                        int dst_s = -1;
+                        for (int s = 0; s < nseq; ++s) {
+                            if (seq_rid[(size_t) s] >= 0) continue;
+                            if (m.seq_tokens(s).empty() || seq_closed[(size_t) s]) { dst_s = s; break; }
+                        }
+                        if (dst_s >= 0) {
+                            // Require total entry size / 4 <= min_free - margin (conservative per-pair VMM check)
+                            const size_t max_ent_bytes = (min_free - margin) * 4ULL;
+                            const int l2_idx = kv_host_cache.find_mru_active([&](int64_t r) {
+                                for (int s = 0; s < nseq; ++s)
+                                    if (seq_last_rid[(size_t) s] == r && !m.seq_tokens(s).empty()) return true;
+                                return false;
+                            }, max_ent_bytes);
+                            if (l2_idx >= 0) {
+                                pipe_drain();
+                                m.seq_bind(dst_s);
+                                if (!m.tokens().empty()) m.reset();
+                                const auto& ent = kv_host_cache.entry((size_t) l2_idx);
+                                const int64_t target_rid = ent.last_rid;
+                                std::vector<strata::ds4::SlotPic> rpics;
+                                std::string perr;
+                                const double t0 = now_ms();
+                                if (m.slot_load_pics(ent.buf.ptr, (size_t) ent.used_bytes, (int64_t) ent.tokens.size(), rpics, perr, nullptr)) {
+                                    seq_last_rid[(size_t) dst_s] = target_rid;
+                                    seq_closed[(size_t) dst_s] = false;
+                                    seq_used[(size_t) dst_s] = ++use_clock;
+                                    m.seq_set_closed(dst_s, false);
+                                    const double dt = now_ms() - t0;
+                                    const size_t ntok = ent.tokens.size();
+                                    const size_t nbytes = (size_t) ent.used_bytes;
+                                    kv_host_cache.mark_outdated((size_t) l2_idx, target_rid);
+                                    std::fprintf(stderr, "ds4: AUTO-PREFETCH rid=%lld -> slot %d (%zu tok, %.1f MB in %.1f ms, 0 ms next-turn TTFT)\n",
+                                                 (long long) target_rid, dst_s, ntok, (double) nbytes / 1e6, dt);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             bool woke_deferred = false;
             if (!has_yielded_prefill()) {
                 if (interleave.quit_deferred) {

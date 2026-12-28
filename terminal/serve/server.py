@@ -11406,8 +11406,12 @@ def make_handler(svc: Service):
                     self._json(400, {"error": {"type": "invalid_request_error", "message": "invalid JSON body"}})
                     return
                 rid = data.get("rid")
+                if rid is None:
+                    sk = data.get("session_id") or data.get("cache_key")
+                    if isinstance(sk, str) and sk:
+                        rid = getattr(svc, "_session_last_rid", {}).get(sk)
                 if not isinstance(rid, int) or rid < 0:
-                    self._json(400, {"error": {"type": "invalid_request_error", "message": "rid must be a non-negative integer"}})
+                    self._json(202, {"status": "not_found", "rid": -1})
                     return
                 eng = getattr(svc, "engine", None)
                 sent = False

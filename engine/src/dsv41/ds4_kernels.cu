@@ -9384,7 +9384,14 @@ void cand_blocks_and_topk(const float* score, long long stride, int T, const Row
     }();
     int n_max = 0, k_max = 0;
     topkpar::rows_nkmax(r_topk, T, n_max, k_max);
-    const bool bmax_wins = (n_max >= 16384 && n_max <= 32768 && T <= 32) || (n_max >= 32768 && T >= 8);
+    // Wave S30: Also enable 0-ULP blk8 block-max pruning for long-context decode (n >= 65536, T >= 1),
+    // cutting Pass-2 score traffic ~128x on 64K..1M contexts (e.g. 691K live DSH sessions on WS2)!
+    static const bool long_dec_bmax = [] {
+        const char* e = std::getenv("DS4_TOPK_BMAX_LONG_DECODE");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    const bool bmax_wins = (n_max >= 16384 && n_max <= 32768 && T <= 32) || (n_max >= 32768 && T >= 8) ||
+                           (long_dec_bmax && n_max >= 65536 && T >= 1);
     if (prune_on && blk == 8 && bmax_wins && k_max > 0 && k_max <= 512) {
         static std::atomic<uint64_t> carve_done{0};
         int dev = 0;

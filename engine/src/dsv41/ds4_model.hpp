@@ -222,6 +222,7 @@ public:
     /// Wave S23: VMM KV pool pressure & spilled-slot introspection for proactive idle->L2 parking.
     bool kv_has_spilled_slots() const;
     bool kv_slot_is_spilled(int s) const;
+    size_t kv_vmm_min_free_bytes() const;
     int kv_min_avail_pct() const;
     /// One token into each of n conversations (distinct, n <= 16, each at its own next position) through the model
     /// together: the dense weights and the experts the rows share read once for all of them, each row's attention on
