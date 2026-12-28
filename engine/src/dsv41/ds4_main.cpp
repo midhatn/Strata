@@ -2867,8 +2867,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const bool has_pen = a->r.pen_n != 0 && (a->r.pen_repeat != 1.0f || a->r.pen_freq != 0.0f || a->r.pen_present != 0.0f);
             if (want_s || has_pen) { all_pipe_ok = false; break; }
         }
+        // Wave S27.6: Exit non-speculative pipe_q cleanly once concurrency drops below eff_spec_off_at
+        // and agents want speculative drafting (fixes sticky pipe_q lock-in with 0/0 drafts after bursts).
         const bool keep_pipe_active = (!pipe_q.empty() || !pipe_p0.empty() || !pipe_wait.empty()) &&
-                                      (!iso_mixed || all_pipe_ok);
+                                      all_pipe_ok;
         if (m.pipe_ready() && spipe_q.empty() && spipe_p0.empty() && (keep_pipe_active || (all_pipe_ok && need.size() + in_air >= (size_t) pipe_min))) {
             if (m.pipe_tick_due()) {
                 pipe_drain();
