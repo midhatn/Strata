@@ -29,6 +29,7 @@
 #include "ds4_host_s16.cuh"
 #include "ds4_sync_s17.cuh"
 #include "ds4_handoff_s21.hpp"
+#include "ds4_head_s32.hpp"
 #include "ds4_vmm_promote_s23.hpp"
 #include "ds4_pipe_feed_s24.hpp"
 #include "ds4_store_s26.hpp"
@@ -26806,13 +26807,16 @@ struct Model::Impl {
         // <= kWin = 8) walks the head once instead of twice - measured on the drafter's fixed T=5: 4.55 -> 2.83 ms, its
         // round 14.49 -> 13.46; the verify window's head 3.48 -> 2.68 ms, the same logits.  DS4_HEAD_PER overrides.)
         const char* head_per_env = std::getenv("DS4_HEAD_PER");
-        const bool q5k_head_wmma = (d.head.fmt == gg::kFmtGG && d.head.K == gg::iq::kQ5_K &&
-                                    gg::iq::q5k_wmma_enabled() && rows >= gg::iq::q5k_wmma_min_t());
         const int per = d.head.fmt != 0 ? (head_per_env != nullptr ? std::atoi(head_per_env) :
 #if defined(STRATA_METAL)
                                                                                    4   // (8 columns a pass on Metal moved the KL by +0.002: the mvn8 kernel sums in another order)
 #else
-                                                                                   (q5k_head_wmma ? kWin : strata::ds4::head_per_default(defaults_026()))
+                                                                                   strata::ds4::s32::head_single_read_per(
+                                                                                       d.head.fmt, d.head.K, rows, kWin,
+                                                                                       strata::ds4::head_per_default(defaults_026()),
+                                                                                       gg::iq::q5k_wmma_enabled(), gg::iq::q5k_wmma_min_t(),
+                                                                                       gg::iq::mma884_enabled(), gg::iq::mma884_mask(),
+                                                                                       gg::kFmtGG, gg::iq::kQ5_K, gg::kFmtQ8_0, gg::kFmtBF16)
 #endif
                                                                                    )
                                         : std::max(1, x3::mv_cols(d.head));
@@ -30893,10 +30897,13 @@ struct Model::Impl {
                             fn.w = e.d_norm;
                             fn.eps = g.eps;
                             finish(sh.draft_ao, NR, D, D, fn, es);
-                            const bool q5k_head_wmma = (e.head.fmt == gg::kFmtGG && e.head.K == gg::iq::kQ5_K &&
-                                                        gg::iq::q5k_wmma_enabled() && NR >= gg::iq::q5k_wmma_min_t());
                             const int per = e.head.fmt != 0 ? (head_per_env != nullptr ? std::max(1, std::atoi(head_per_env))
-                                                                                       : (q5k_head_wmma ? kWin : strata::ds4::head_per_default(defaults_026())))
+                                                                                       : strata::ds4::s32::head_single_read_per(
+                                                                                             e.head.fmt, e.head.K, NR, kWin,
+                                                                                             strata::ds4::head_per_default(defaults_026()),
+                                                                                             gg::iq::q5k_wmma_enabled(), gg::iq::q5k_wmma_min_t(),
+                                                                                             gg::iq::mma884_enabled(), gg::iq::mma884_mask(),
+                                                                                             gg::kFmtGG, gg::iq::kQ5_K, gg::kFmtQ8_0, gg::kFmtBF16))
                                                             : std::max(1, x3::mv_cols(e.head));
                             const size_t ld = (size_t) sh.draft_ld;
                             for (int c = 0; c < NR && cok; c += per) {
@@ -31011,10 +31018,13 @@ struct Model::Impl {
             fn.eps = g.eps;
             finish(sh.draft_ao, NR, D, D, fn, es);
             const char* head_per_env = std::getenv("DS4_HEAD_PER");
-            const bool q5k_head_wmma = (e.head.fmt == gg::kFmtGG && e.head.K == gg::iq::kQ5_K &&
-                                        gg::iq::q5k_wmma_enabled() && NR >= gg::iq::q5k_wmma_min_t());
             const int per = e.head.fmt != 0 ? (head_per_env != nullptr ? std::max(1, std::atoi(head_per_env))
-                                                                       : (q5k_head_wmma ? kWin : strata::ds4::head_per_default(defaults_026())))
+                                                                       : strata::ds4::s32::head_single_read_per(
+                                                                             e.head.fmt, e.head.K, NR, kWin,
+                                                                             strata::ds4::head_per_default(defaults_026()),
+                                                                             gg::iq::q5k_wmma_enabled(), gg::iq::q5k_wmma_min_t(),
+                                                                             gg::iq::mma884_enabled(), gg::iq::mma884_mask(),
+                                                                             gg::kFmtGG, gg::iq::kQ5_K, gg::kFmtQ8_0, gg::kFmtBF16))
                                             : std::max(1, x3::mv_cols(e.head));
             const size_t ld = (size_t) sh.draft_ld;
             for (int c = 0; c < NR; c += per) {
