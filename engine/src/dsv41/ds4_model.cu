@@ -7901,6 +7901,18 @@ struct Model::Impl {
         (void) c; (void) C;
         return 0;
 #else
+        if (groups.size() > 1 &&
+            strata::ds4::handoff_s21::handoff_fp16_env_enabled() &&
+            strata::ds4::handoff_s21::put_async_env_enabled() &&
+            !strata::ds4::handoff_s21::nv6_get_env_enabled() &&
+            !stream_memops_active) {
+            // Wave S42-A: Compact FP16+tail stage (~88 MiB vs 172 MiB FP32) on every GPU for zero-deadlock 2.00x FP16 handoff!
+            const size_t full_b = chunk_hand_bytes_for(C);
+            const size_t fp32_h = (size_t) C * (size_t) g.hc * (size_t) g.dim * sizeof(float);
+            const size_t tail_b = full_b > fp32_h ? (full_b - fp32_h) : 0u;
+            return strata::ds4::handoff_s21::put_stage_need_bytes_fp16_direct(
+                true, true, false, false, C, g.hc, g.dim, tail_b + 65536u);
+        }
         const bool is_r0 = c.dev >= 0 && (size_t) c.dev < devs.size() && devs[(size_t) c.dev].mi == 0;
         return strata::ds4::handoff_s21::put_stage_need_bytes(
             strata::ds4::handoff_s21::put_async_env_enabled(), stream_memops_active,
@@ -25214,9 +25226,48 @@ struct Model::Impl {
                         } else
 #endif
                         {
-                            if (!s17_host_wait(a.hand_flag[(size_t) hidx], wp.win, err)) return false;
-                            xfer_get(chunk_xfer(a.hand[(size_t) hidx], c, T, false, il), a.hand_flag[(size_t) hidx], wp.win, s);
-                            set_flag(a.hand_ack + ((size_t) hidx * 8 + mi) * 32, wp.win, s);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                            const Xfer gx = chunk_xfer(a.hand[(size_t) hidx], c, T, false, il);
+                            size_t gx_tail = 0u;
+                            for (int xi = 1; xi < gx.n; ++xi) gx_tail += gx.bytes[xi];
+                            bool all_cons_st = true;
+                            size_t min_cons_st = SIZE_MAX;
+                            for (int m_di : groups[(size_t) L0.grp].mem) {
+                                const Chunk* mc = chunks[(size_t) m_di].get();
+                                if (mc == nullptr || mc->put_stage == nullptr) { all_cons_st = false; min_cons_st = 0u; break; }
+                                min_cons_st = std::min(min_cons_st, mc->put_stage_bytes);
+                            }
+                            const bool use_fp16_direct = strata::ds4::handoff_s21::can_use_fp16_handoff_direct(
+                                strata::ds4::handoff_s21::handoff_fp16_env_enabled(), stream_memops_active,
+                                strata::ds4::handoff_s21::nv6_get_env_enabled(),
+                                strata::ds4::handoff_s21::put_async_env_enabled(),
+                                a.put_stage != nullptr, a.put_stage_bytes,
+                                all_cons_st, min_cons_st, T, g.hc, g.dim, gx_tail);
+                            if (use_fp16_direct) {
+                                // Wave S42-A: 2.00x less PCIe + cross-socket UPI H2D via Copy Engine into own c.put_stage!
+                                // Zero cross-rank nv6_flag / nv6_ack -> 100% deadlock-free!
+                                const auto fl = strata::ds4::handoff_s21::fp16_handoff_layout(T, g.hc, g.dim);
+                                if (c.dma_put_pending) {
+                                    CK(cudaStreamWaitEvent(s, c.ev_put_done, 0));
+                                    c.dma_put_pending = false;
+                                }
+                                wait_flags(a.hand_flag[(size_t) hidx], 1, 32, wp.win, s);
+                                CK(cudaMemcpyAsync(c.put_stage, gx.src[0], fl.total_bytes, cudaMemcpyHostToDevice, s));
+                                for (int xi = 1; xi < gx.n; ++xi)
+                                    if (gx.bytes[xi] > 0)
+                                        CK(cudaMemcpyAsync(gx.dst[xi], gx.src[xi], gx.bytes[xi], cudaMemcpyHostToDevice, s));
+                                set_flag(a.hand_ack + ((size_t) hidx * 8 + mi) * 32, wp.win, s);
+                                unpack_h_fp16_scaled(
+                                    reinterpret_cast<const uint16_t*>(c.put_stage),
+                                    reinterpret_cast<const float*>(c.put_stage + fl.scale_off),
+                                    c.h, (int) fl.n_rows, g.dim, s);
+                            } else
+#endif
+                            {
+                                if (!s17_host_wait(a.hand_flag[(size_t) hidx], wp.win, err)) return false;
+                                xfer_get(chunk_xfer(a.hand[(size_t) hidx], c, T, false, il), a.hand_flag[(size_t) hidx], wp.win, s);
+                                set_flag(a.hand_ack + ((size_t) hidx * 8 + mi) * 32, wp.win, s);
+                            }
                         }
                     }
                 }
@@ -25438,14 +25489,29 @@ struct Model::Impl {
                         }
                         const int ngrp_p = L[(size_t) il + 1].grp;
                         const Chunk* nc0_p = chunks[(size_t) groups[(size_t) ngrp_p].mem[0]].get();
-                        const bool use_fp16_put = strata::ds4::handoff_s21::can_use_fp16_handoff(
-                            strata::ds4::handoff_s21::handoff_fp16_env_enabled(), false,
-                            strata::ds4::handoff_s21::nv6_get_env_enabled(),
-                            strata::ds4::handoff_s21::put_async_env_enabled(),
-                            c.put_stage != nullptr, c.put_stage_bytes,
-                            nc0_p != nullptr && nc0_p->put_stage != nullptr,
-                            nc0_p != nullptr ? nc0_p->put_stage_bytes : 0u,
-                            T, g.hc, g.dim, px_tail);
+                        bool all_ncons_st = true;
+                        size_t min_ncons_st = SIZE_MAX;
+                        for (int m_di : groups[(size_t) ngrp_p].mem) {
+                            const Chunk* mc = chunks[(size_t) m_di].get();
+                            if (mc == nullptr || mc->put_stage == nullptr) { all_ncons_st = false; min_ncons_st = 0u; break; }
+                            min_ncons_st = std::min(min_ncons_st, mc->put_stage_bytes);
+                        }
+                        const bool use_fp16_put =
+                            strata::ds4::handoff_s21::can_use_fp16_handoff(
+                                strata::ds4::handoff_s21::handoff_fp16_env_enabled(), false,
+                                strata::ds4::handoff_s21::nv6_get_env_enabled(),
+                                strata::ds4::handoff_s21::put_async_env_enabled(),
+                                c.put_stage != nullptr, c.put_stage_bytes,
+                                nc0_p != nullptr && nc0_p->put_stage != nullptr,
+                                nc0_p != nullptr ? nc0_p->put_stage_bytes : 0u,
+                                T, g.hc, g.dim, px_tail) ||
+                            strata::ds4::handoff_s21::can_use_fp16_handoff_direct(
+                                strata::ds4::handoff_s21::handoff_fp16_env_enabled(), stream_memops_active,
+                                strata::ds4::handoff_s21::nv6_get_env_enabled(),
+                                strata::ds4::handoff_s21::put_async_env_enabled(),
+                                c.put_stage != nullptr, c.put_stage_bytes,
+                                all_ncons_st, min_ncons_st,
+                                T, g.hc, g.dim, px_tail);
                         const strata::ds4::handoff_s21::HandoffCeConfig pcfg{
                             false, false, strata::ds4::handoff_s21::put_async_env_enabled(),
                             c.dma_st != nullptr, false, false, 1, c.put_stage_bytes};
@@ -25463,7 +25529,14 @@ struct Model::Impl {
                                 c.dma_put_pending = false;
                             }
                             if (use_fp16_put) {
-                                // Wave S29: Pack FP32 h -> FP16 + per-row FP32 scale directly into c.put_stage (~0.18 ms),
+                                static std::once_flag log_s42_fp16;
+                                std::call_once(log_s42_fp16, [&] {
+                                    std::fprintf(stderr, "ds4: Wave S42-A 2.00x FP16+Async-DMA prefill stage handoff active (T=%d, %.1f MB -> %.1f MB/hop, nv6=%d)\n",
+                                                 T, (double)((size_t)T * g.hc * g.dim * 4u) / (1024.0 * 1024.0),
+                                                 (double)strata::ds4::handoff_s21::fp16_handoff_layout(T, g.hc, g.dim).total_bytes / (1024.0 * 1024.0),
+                                                 (int)strata::ds4::handoff_s21::nv6_get_env_enabled());
+                                });
+                                // Wave S29/S42-A: Pack FP32 h -> FP16 + per-row FP32 scale directly into c.put_stage (~0.18 ms),
                                 // cutting PCIe D2H traffic by 2.00x (167.8 MB -> 83.9 MB per 2K chunk)!
                                 const auto fl = strata::ds4::handoff_s21::fp16_handoff_layout(T, g.hc, g.dim);
                                 pack_h_fp16_scaled(

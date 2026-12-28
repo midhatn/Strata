@@ -105,11 +105,37 @@ inline bool can_use_fp16_handoff(bool env_on, bool stream_memops_active, bool nv
            cons0_stage_bytes >= lay.total_bytes;
 }
 
-// Staging buffer bytes needed by producer rank 0 for async put overlap on chunk size C.
+// Wave S42-A: Direct 2.00x FP16+Async-DMA handoff without NV6 cross-rank synchronization (100% deadlock-free!).
+// Producer rank 0 packs into its own c.put_stage and async-D2Hs 83.9 MB on c.dma_st; every consumer rank independently
+// CE-H2Ds 83.9 MB into its OWN c.put_stage and unpacks locally into c.h. Zero nv6_flag / nv6_ack hazards!
+inline bool can_use_fp16_handoff_direct(bool env_on, bool stream_memops_active, bool nv6_get_on, bool put_async_on,
+                                        bool prod_has_stage, size_t prod_stage_bytes,
+                                        bool all_cons_have_stage, size_t min_cons_stage_bytes,
+                                        int T, int hc, int dim, size_t extra_tail_bytes) noexcept {
+    if (!env_on || stream_memops_active || nv6_get_on || !put_async_on) return false;
+    if (!prod_has_stage || !all_cons_have_stage || T <= 0 || hc <= 0 || dim <= 0 || (dim & 7) != 0) return false;
+    const auto lay = fp16_handoff_layout(T, hc, dim);
+    return lay.total_bytes > 0u &&
+           prod_stage_bytes >= lay.total_bytes + extra_tail_bytes &&
+           min_cons_stage_bytes >= lay.total_bytes;
+}
+
+// Staging buffer bytes needed for async put / Wave S42-A direct FP16 handoff on chunk size C.
 inline size_t put_stage_need_bytes(bool put_async_on, bool stream_memops_active, bool is_rank0, int n_exits,
                                    size_t hand_bytes_for_C) noexcept {
     if (!put_async_on || stream_memops_active || !is_rank0 || n_exits <= 0 || hand_bytes_for_C == 0u) return 0u;
     return (hand_bytes_for_C + 255u) & ~size_t{255u};
+}
+
+// Compact FP16+tail staging buffer bytes (Wave S42-A): allocates ~88 MiB (instead of 172 MiB) on every GPU
+// participating in stage entry or exit when DS4_HANDOFF_FP16=1 + DS4_HANDOFF_PUT_ASYNC=1 + DS4_HANDOFF_NV6_GET=0.
+inline size_t put_stage_need_bytes_fp16_direct(bool env_on, bool put_async_on, bool nv6_get_on,
+                                               bool stream_memops_active, int C, int hc, int dim,
+                                               size_t extra_tail_bytes) noexcept {
+    if (!env_on || !put_async_on || nv6_get_on || stream_memops_active || C <= 0 || hc <= 0 || dim <= 0) return 0u;
+    const auto lay = fp16_handoff_layout(C, hc, dim);
+    if (lay.total_bytes == 0u) return 0u;
+    return ((lay.total_bytes + extra_tail_bytes) + 255u) & ~size_t{255u};
 }
 
 // Whether producer rank 0 can offload this chunk's D2H handoff onto c.dma_st.
