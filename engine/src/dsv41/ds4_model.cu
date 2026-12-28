@@ -32,6 +32,7 @@
 #include "ds4_head_s32.hpp"
 #include "ds4_l2_restore_s33.hpp"
 #include "ds4_head_p2p_s35.hpp"
+#include "ds4_sample_s36.hpp"
 #include "ds4_vmm_promote_s23.hpp"
 #include "ds4_pipe_feed_s24.hpp"
 #include "ds4_store_s26.hpp"
@@ -32080,27 +32081,48 @@ struct Model::Impl {
                                    cudaMemcpyHostToDevice, hd.st));
                 CK(cudaMemcpyAsync(d_ints + 2 * kWin, h_idx, (size_t) total_rows * 4, cudaMemcpyHostToDevice, hd.st));
             }
-            for (int i = 0; i < n; ++i) {
-                const MRun& r = mruns[(size_t) i];
-                const Model::VerifySpec& s = specs[i];
-                const float* lg = hd.logits + (size_t) r.r0 * V;
-                const int nd = r.n - 1;
-                if (s.temperature <= 0.0f) {
-                    strata::dsv41k::SamplerParams gp;
-                    gp.greedy = true;
-                    gp.temperature = 0.0f;
-                    strata::dsv41k::sample_tokens(lg, r.n, V, nullptr, 0, gp, d_ints + kWin + r.r0, hd.st);
-                } else if (nd > 0) {
-                    strata::dsv41k::SamplerParams sp;
-                    sp.greedy = false;
-                    sp.temperature = s.temperature;
-                    sp.top_p = s.top_p;
-                    sp.top_k = s.top_k;
-                    sp.min_p = s.min_p;
-                    sp.seed = s.seed;
-                    sp.counter = s.counter;
-                    strata::dsv41k::sample_verify(lg, nd, V, sp, d_specq + r.r0, d_ints + 2 * kWin + r.r0,
-                                                  d_ints + kWin + r.r0, hd.st, nullptr, 0);
+            const bool s36_single_sync = strata::ds4::s36::single_sync_sample_enabled();
+            bool all_greedy = (n > 0);
+            for (int i = 0; i < n && all_greedy; ++i)
+                if (specs[i].temperature > 0.0f) all_greedy = false;
+            if (s36_single_sync && all_greedy && total_rows > 0) {
+                // Wave S36-A: Coalesce all greedy agents in this wave into ONE single sample_tokens kernel launch!
+                strata::dsv41k::SamplerParams gp;
+                gp.greedy = true;
+                gp.temperature = 0.0f;
+                strata::dsv41k::sample_tokens(hd.logits, total_rows, V, nullptr, 0, gp, d_ints + kWin, hd.st);
+            } else {
+                for (int i = 0; i < n; ++i) {
+                    const MRun& r = mruns[(size_t) i];
+                    const Model::VerifySpec& s = specs[i];
+                    const float* lg = hd.logits + (size_t) r.r0 * V;
+                    const int nd = r.n - 1;
+                    if (s.temperature <= 0.0f) {
+                        strata::dsv41k::SamplerParams gp;
+                        gp.greedy = true;
+                        gp.temperature = 0.0f;
+                        strata::dsv41k::sample_tokens(lg, r.n, V, nullptr, 0, gp, d_ints + kWin + r.r0, hd.st);
+                    } else {
+                        strata::dsv41k::SamplerParams sp;
+                        sp.greedy = false;
+                        sp.temperature = s.temperature;
+                        sp.top_p = s.top_p;
+                        sp.top_k = s.top_k;
+                        sp.min_p = s.min_p;
+                        sp.seed = s.seed;
+                        sp.counter = s.counter;
+                        if (nd > 0) {
+                            strata::dsv41k::sample_verify(lg, nd, V, sp, d_specq + r.r0, d_ints + 2 * kWin + r.r0,
+                                                          d_ints + kWin + r.r0, hd.st, nullptr, 0);
+                        }
+                        if (s36_single_sync) {
+                            // Wave S36-A: Speculatively sample bonus/anchor row (r.r0 + nd) directly in Pass 1
+                            // with bit-identical seed & (counter + nd), eliminating the 2nd cudaStreamSynchronize!
+                            sp.counter = s.counter + (uint64_t) nd;
+                            strata::dsv41k::sample_tokens(lg + (size_t) nd * V, 1, V, nullptr, 0, sp,
+                                                          d_ints + kWin + r.r0 + nd, hd.st);
+                        }
+                    }
                 }
             }
 #if defined(STRATA_METAL)
@@ -32118,7 +32140,7 @@ struct Model::Impl {
                 int m = 0;
                 while (m < nd && h_idx[r.r0 + m] == dr[(size_t) m]) ++m;
                 accepted[i] = m;
-                if (s.temperature <= 0.0f || m < nd) {
+                if (s36_single_sync || s.temperature <= 0.0f || m < nd) {
                     next[i] = h_idx[r.r0 + m];
                 } else {
                     strata::dsv41k::SamplerParams sp;

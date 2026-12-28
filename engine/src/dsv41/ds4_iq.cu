@@ -5,6 +5,7 @@
 // plus cleanroom Q1_0 (1-bit, 18 B / 128 values) CUDA kernels.
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_iq.cuh"
+#include "ds4_sample_s36.hpp"
 #if defined(STRATA_METAL)
 #include <ds4_metal_host.h>
 #endif
@@ -9091,9 +9092,7 @@ bool gemm_q5k_wmma(const uint8_t* w, size_t ld, int k, int n, int ncol,
 
     const int nblk = k / 256;
     const int ntiles = (n + 63) / 64;
-    int sk = (ntiles < 40) ? 4 : (ntiles <= 80 ? 2 : 1);
-    if (sk > nblk) sk = nblk;
-    if (sk < 1) sk = 1;
+    const int sk = strata::ds4::s36::sm70_wmma_split_k(ntiles, nblk, 40, 80);
     if (sk > 1) {
         const size_t ytot = (size_t) ncol * (size_t) n;
         const unsigned zblk = (unsigned) std::min<size_t>((ytot + kThreads - 1) / kThreads, 4096);
@@ -9406,9 +9405,7 @@ bool gemm_q8_0_mma884(const uint8_t* w, size_t ld, int k, int n, int ncol,
             const int nblk128 = k / 128;
             const int ntiles = (n + 63) / 64;
             const int mtiles = (ncol + 63) / 64;
-            int sk = (ntiles * mtiles < 60) ? 4 : ((ntiles * mtiles < 120) ? 2 : 1);
-            if (sk > nblk128) sk = nblk128;
-            if (sk < 1) sk = 1;
+            const int sk = strata::ds4::s36::sm70_wmma_split_k(ntiles * mtiles, nblk128, 60, 119);
             if (sk > 1) {
                 const size_t ytot = (size_t) ncol * (size_t) n;
                 const unsigned zblk = (unsigned) std::min<size_t>((ytot + kThreads - 1) / kThreads, 4096);
