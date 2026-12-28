@@ -15642,12 +15642,22 @@ struct Model::Impl {
                 }
                 (void) known_host;
                 const int cp_dev = (pattr.type == cudaMemoryTypeDevice && pattr.device >= 0) ? pattr.device : ds.id;
-                cudaSetDevice(cp_dev);
+                if (cp_dev != ds.id) {
+                    // Peer-owned TP-shared VRAM: sync source stream on ds.id, then copy on owning device cp_dev (zero cross-device stream mismatch).
+                    ensure_synced((size_t) di);
+                    cudaSetDevice(cp_dev);
+                    if (cudaMemcpy(dst_h, src_p, nbytes, cudaMemcpyDefault) != cudaSuccess) {
+                        cudaSetDevice(ds.id);
+                        return false;
+                    }
+                    cudaSetDevice(ds.id);
+                    return true;
+                }
+                cudaSetDevice(ds.id);
                 ensure_d2h_ready((size_t) di);
-                const cudaStream_t dst_s = (cp_dev == ds.id) ? dma_st_of((size_t) di) : devs[(size_t) di].st;
+                const cudaStream_t dst_s = dma_st_of((size_t) di);
                 if (cudaMemcpyAsync(dst_h, src_p, nbytes, cudaMemcpyDeviceToHost, dst_s) != cudaSuccess) {
                     (void) cudaGetLastError();
-                    // Fallback to cudaMemcpyDefault for managed/peer UVA pointers
                     if (cudaMemcpyAsync(dst_h, src_p, nbytes, cudaMemcpyDefault, dst_s) != cudaSuccess) return false;
                 }
                 dev_busy[(size_t) di] = true;
