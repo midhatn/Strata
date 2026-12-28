@@ -37,6 +37,7 @@
 #include "ds4_vmm_promote_s23.hpp"
 #include "ds4_pipe_feed_s24.hpp"
 #include "ds4_store_s26.hpp"
+#include "ds4_store_s45.hpp"
 #include "ds4_model.hpp"
 #include "ds4_lane_wave.hpp"
 #include "ds4_pctree.hpp"
@@ -12019,11 +12020,15 @@ struct Model::Impl {
             for (int e = 0; e < l.n_exp; ++e) tot += p[e];
         }
         if (tot <= 0) return;   // (no profile yet: the first tokens fill it)
+        const bool skip_copied = strata::ds4::s45::preload_skip_copied_enabled();
         for (const Layer& l : L) {
             if (l.il >= g.nl) continue;
             const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
-            for (int e = 0; e < l.n_exp; ++e)
+            for (int e = 0; e < l.n_exp; ++e) {
+                const int rs = !l.ram.empty() ? l.ram[(size_t) e] : -1;
+                if (strata::ds4::s45::should_skip_preload_expert(copy_mode, rs, skip_copied)) continue;
                 if (l.slot[(size_t) e] < 0 && p[e] > 0) cand.push_back({(double) p[e] / (double) l.blob, {l.il, e}});
+            }
         }
         std::stable_sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
         std::vector<std::pair<int, int>> list;
@@ -12041,6 +12046,8 @@ struct Model::Impl {
                 if (l.il >= g.nl) continue;
                 const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
                 for (int e = 0; e < l.n_exp; ++e) {
+                    const int rs = !l.ram.empty() ? l.ram[(size_t) e] : -1;
+                    if (strata::ds4::s45::should_skip_preload_expert(copy_mode, rs, skip_copied)) continue;
                     const int tier = strata::ds4::s26::preload_tier(l.slot[(size_t) e], l.n_main, p[e]);
                     if (tier == 1) tail_vr.push_back({(double) p[e] / (double) l.blob, {l.il, e}});
                     else if (tier == 2) zero.push_back({0.0, {l.il, e}});
@@ -17790,7 +17797,23 @@ struct Model::Impl {
             if (got) blob_to_ram(l, sw_b, sw.ram);
             else sw.ram = -1;   // (back to the file's pages then)
         } else if (sw.ram >= 0 && layer_bsoa) {
-            sw.ram = -1;   // never copy BSOA VRAM bytes into AoS CPU RAM (file_experts reads AoS from file)
+            // Wave S45-A: VRAM holds BSOA bytes, so populate the spare AoS RAM slot from ExpertStore (0 ms RAM hit)
+            // or background read_mx_file() instead of permanently leaking --ram_held to slow SSD disk!
+            bool got = false;
+            if (ok && strata::ds4::s45::bsoa_swap_ram_preserve_enabled()) {
+                if (store) {
+                    const int ss = store->find(l.il, sw.out);
+                    if (ss >= 0) {
+                        blob_to_ram(l, store->blob(ss), sw.ram);
+                        got = true;
+                    }
+                }
+                if (!got && read_mx_file(l, sw.out, sw_b)) {
+                    blob_to_ram(l, sw_b, sw.ram);
+                    got = true;
+                }
+            }
+            if (!got) sw.ram = -1;
         } else if (ok && store && l.nm == 1 && l.lay.fmt == gg::kFmtMXFP4 && gg::bsoa_role_mask(l.lay) == 0 &&
                    strata::ds4::store_feature_default(env_tri("DS4_STORE_PUT"), defaults_026())) {
             // `out` goes back to the CPU lane: its blob is in VRAM, so it is copied into a store slot now - the lane would otherwise read it from
@@ -26114,9 +26137,10 @@ struct Model::Impl {
             // Wave S26 Track 1: coalesced per-step D2H backup covering straddling & asymmetric peer min(pv_n) steps!
             d.tail_bak_len = 0;
             d.tail_bak_valid_b0 = b0;
-            const auto cov = strata::ds4::s26::plan_tail_bak_coverage(
+            const auto cov = strata::ds4::s45::plan_tail_bak_coverage_s45(
                 b0, d.tail_bytes, d.tail_step, d.tail_k, d.tail_bak_cap,
-                strata::ds4::s26::tail_bak_full_step_enabled());
+                strata::ds4::s26::tail_bak_full_step_enabled(),
+                strata::ds4::s45::tail_bak_full_cover_enabled());
             const size_t bak_need = d.tail_bytes - cov.valid_b0;
             if (d.tail_bak != nullptr && d.tail_bak_cap >= bak_need && lend_len > 0 && d.tail_step > 0 && d.tail_k > 0) {
                 const size_t base_b0 = d.tail_bytes - std::min(d.tail_bytes, d.tail_bak_cap);
