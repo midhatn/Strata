@@ -58,6 +58,11 @@ inline int proactive_l2_park_max() {
     return m;
 }
 
+inline int proactive_l2_hot_protect() {
+    static const int h = std::clamp(env_int("DS4_KV_HOST_HOT_PROTECT", 2), 0, 16);
+    return h;
+}
+
 enum class PromoteAction {
     kNone = 0,
     kPromoteIkOnly = 1,
@@ -128,27 +133,48 @@ struct ParkCandidate {
     uint64_t last_used = 0;
 };
 
+// Wave S27.4: Prevent hot-conversation L2 park->restore ping-pong thrashing!
+//   - tier 0: closed idle slots (always safe to clear)
+//   - tier 1: idle spilled slots (when include_idle_spilled=true: park to L2/L3 + reset so stale spills clear)
+//   - tier 2: open idle VRAM-resident slots (ONLY when allow_vram_evict=true, skipping the `hot_protect`
+//             most-recently-used non-spilled open idle slots so active multi-turn tool loops stay in HBM2)
 inline std::vector<int> pick_proactive_l2_park_victims(
     const std::vector<ParkCandidate>& slots,
     size_t min_tokens,
-    int max_victims) {
+    int max_victims,
+    bool allow_vram_evict = true,
+    bool include_idle_spilled = false,
+    int hot_protect = 0) {
     std::vector<int> out;
     if (max_victims <= 0 || slots.empty()) return out;
 
     struct Scored {
         int slot;
-        int tier;   // 0 = closed (free immediately), 1 = open idle (park to L2 then free)
+        int tier;   // 0 = closed, 1 = idle spilled, 2 = open idle VRAM
         uint64_t last_used;
     };
     std::vector<Scored> cands;
+    std::vector<Scored> open_vram;
     cands.reserve(slots.size());
+    open_vram.reserve(slots.size());
     for (const ParkCandidate& c : slots) {
-        if (c.slot < 0 || c.active || c.spilled || c.tokens == 0) continue;
+        if (c.slot < 0 || c.active || c.tokens == 0) continue;
         if (c.closed) {
-            cands.push_back({c.slot, 0, c.last_used});
-        } else if (c.tokens >= min_tokens) {
-            cands.push_back({c.slot, 1, c.last_used});
+            if (!c.spilled || include_idle_spilled) cands.push_back({c.slot, 0, c.last_used});
+        } else if (c.spilled) {
+            if (include_idle_spilled) cands.push_back({c.slot, 1, c.last_used});
+        } else if (allow_vram_evict && c.tokens >= min_tokens) {
+            open_vram.push_back({c.slot, 2, c.last_used});
         }
+    }
+    if (!open_vram.empty()) {
+        std::sort(open_vram.begin(), open_vram.end(), [](const Scored& a, const Scored& b) {
+            if (a.last_used != b.last_used) return a.last_used < b.last_used;
+            return a.slot < b.slot;
+        });
+        const size_t keep_hot = (hot_protect > 0) ? (size_t) hot_protect : 0u;
+        const size_t evictable = open_vram.size() > keep_hot ? (open_vram.size() - keep_hot) : 0u;
+        for (size_t i = 0; i < evictable; ++i) cands.push_back(open_vram[i]);
     }
     std::sort(cands.begin(), cands.end(), [](const Scored& a, const Scored& b) {
         if (a.tier != b.tier) return a.tier < b.tier;

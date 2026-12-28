@@ -86,11 +86,35 @@ static void test_proactive_l2_victim_selection() {
     CHECK(vic[3] == 4, "second-oldest open idle slot fourth");
 }
 
+static void test_s27_4_no_hot_thrash_and_idle_spilled_cleanup() {
+    // Scenario observed live on WS2: 1 abandoned idle spilled slot (slot 1), 2 hot open VRAM slots
+    // (slot 2 = 520K tok last_used=200, slot 3 = 145K tok last_used=199), 1 cold open VRAM slot (slot 4).
+    std::vector<ParkCandidate> slots = {
+        {1, false, false, true,   50000,  10},   // idle spilled (stale from earlier burst)
+        {2, false, false, false, 520000, 200},   // hottest multi-turn conversation (just finished run_code)
+        {3, false, false, false, 145000, 199},   // second-hottest conversation
+        {4, false, false, false,  60000,  50},   // cold open VRAM conversation
+    };
+
+    // Case 1: Only idle spilled exists (allow_vram_evict=false): clean up slot 1 ONLY, never touch hot VRAM!
+    auto v1 = pick_proactive_l2_park_victims(slots, 4096, 4, /*allow_vram_evict=*/false, /*include_idle_spilled=*/true, /*hot_protect=*/2);
+    CHECK(v1.size() == 1 && v1[0] == 1, "should park idle spilled slot 1 without evicting hot VRAM slots");
+
+    // Case 2: Moderate VRAM pressure (allow_vram_evict=true, hot_protect=2): park idle spilled (1) + cold (4), keep hot (2, 3)!
+    auto v2 = pick_proactive_l2_park_victims(slots, 4096, 4, /*allow_vram_evict=*/true, /*include_idle_spilled=*/true, /*hot_protect=*/2);
+    CHECK(v2.size() == 2 && v2[0] == 1 && v2[1] == 4, "should park idle spilled (1) then cold (4), protecting hot (2, 3)");
+
+    // Case 3: Critical VRAM (<10%, hot_protect=0): allow evicting everything LRU after idle spilled
+    auto v3 = pick_proactive_l2_park_victims(slots, 4096, 4, /*allow_vram_evict=*/true, /*include_idle_spilled=*/true, /*hot_protect=*/0);
+    CHECK(v3.size() == 4 && v3[0] == 1 && v3[1] == 4 && v3[2] == 3 && v3[3] == 2, "critical VRAM (<10%) allows full LRU eviction");
+}
+
 int main() {
     test_full_and_partial_promote();
     test_hisparse_ik_reservation_guard();
     test_cooldown_hysteresis();
     test_proactive_l2_victim_selection();
+    test_s27_4_no_hot_thrash_and_idle_spilled_cleanup();
     if (g_fail == 0) {
         std::printf("ds4_s23_vmm_promote_test: ALL PASS\n");
         return 0;

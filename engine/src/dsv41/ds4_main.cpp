@@ -2677,8 +2677,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // whenever HBM2 pool pressure is high or active slots are spilled, freeing HBM2 for immediate auto-promotion.
         const auto proactive_park_idle_l2 = [&]() {
             if (!kv_host_cache.enabled() || !strata::ds4::s23::proactive_l2_park_enabled()) return;
-            const bool need_room = m.kv_has_spilled_slots() || (m.kv_min_avail_pct() < strata::ds4::s23::proactive_l2_park_pct());
-            if (!need_room) return;
+            bool has_active_spilled = false;
+            bool has_idle_spilled = false;
             std::vector<strata::ds4::s23::ParkCandidate> cands;
             cands.reserve((size_t) nseq);
             for (int s = 0; s < nseq; ++s) {
@@ -2689,10 +2689,22 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 c.spilled = m.kv_slot_is_spilled(s);
                 c.tokens = m.seq_tokens(s).size();
                 c.last_used = seq_used[(size_t) s];
+                if (c.spilled && c.tokens > 0) {
+                    if (c.active) has_active_spilled = true;
+                    else has_idle_spilled = true;
+                }
                 cands.push_back(c);
             }
+            const int avail_pct = m.kv_min_avail_pct();
+            const bool low_vram = (avail_pct < strata::ds4::s23::proactive_l2_park_pct());
+            const bool allow_vram_evict = has_active_spilled || low_vram;
+            if (!allow_vram_evict && !has_idle_spilled) return;
+            // Wave S27.4: Protect the 2 most-recently-used open VRAM conversations across tool turns
+            // unless HBM2 VRAM is critically low (<10%), eliminating 310 ms/turn L2 park->restore thrash.
+            const int hot_protect = (avail_pct < 10) ? 0 : strata::ds4::s23::proactive_l2_hot_protect();
             const auto victims = strata::ds4::s23::pick_proactive_l2_park_victims(
-                cands, kv_host_min, strata::ds4::s23::proactive_l2_park_max());
+                cands, kv_host_min, strata::ds4::s23::proactive_l2_park_max(),
+                allow_vram_evict, /*include_idle_spilled=*/true, hot_protect);
             if (victims.empty()) return;
             const int orig_bound = m.seq_bound();
             for (int v : victims) {
