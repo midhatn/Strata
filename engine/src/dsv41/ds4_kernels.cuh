@@ -272,7 +272,7 @@ struct AttnRows {
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
                  int ckv_fmt = kKvFp4, int heads_per_block = 0, const AttnScratch* scr = nullptr,
-                 const void* ckv_pfx = nullptr, int ckv_pfx_n = 0);
+                 const void* ckv_pfx = nullptr, int ckv_pfx_n = 0, bool ckv_spilled = false);
 /// Pre-allocate DS4_ATTN_SPLIT scratch on the active device for stream s before experts are placed (prevents runtime
 /// cudaMalloc deadlocks when DS4_AR_P2P=1 or CUDA Graphs are active). Returns true if disabled or allocated.
 bool init_attn_split(cudaStream_t s, int heads, size_t* bytes_out = nullptr);
@@ -284,6 +284,7 @@ struct AttnCkv {
     const void* ckv[kWin] = {};
     const void* pfx[kWin] = {};
     int pfx_n[kWin] = {};
+    uint64_t spilled_mask = 0;   // Wave S25 Track 2: bit t=1 if ckv[t] resides in zero-copy pinned host RAM
 };
 bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, const int* sel, int sel_stride,
                       const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out,

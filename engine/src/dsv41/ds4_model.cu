@@ -27453,9 +27453,10 @@ struct Model::Impl {
             ar.pos_per_row = 0;
         }
         if (NHL > 0) {
+            const bool ckv_sp_sq = (!l.mtp && kv_slot_is_spilled(sq_bound));
             sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
                         1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, 0, &d.attn_scr,
-                        l.mtp ? nullptr : A.pfx_ckv, l.mtp ? 0 : (int) A.pfx_ckv_n);
+                        l.mtp ? nullptr : A.pfx_ckv, l.mtp ? 0 : (int) A.pfx_ckv_n, ckv_sp_sq);
             dump_sub(d, "o", l.il, p0, T, o_r, (size_t) T * HQ * 4);
             Finish fo;
             fo.rd = g.rd;
@@ -27939,12 +27940,14 @@ struct Model::Impl {
                     c.ckv[t] = ck.ckv[b.r0 + t];
                     c.pfx[t] = ck.pfx[b.r0 + t];
                     c.pfx_n[t] = ck.pfx_n[b.r0 + t];
+                    if (kv_slot_is_spilled(wp.rseq[b.r0 + t])) c.spilled_mask |= (uint64_t{1} << t);
                 }
                 float* qb = d.q + (size_t) b.r0 * HQ;
                 float* ob = d.o + (size_t) b.r0 * HQ;
                 int* sel = d.topk + (size_t) b.r0 * ts;
                 if (b.cls == 0)
-                    sparse_attn(qb, d.mext, c.ckv[0], sel, ts, a, l.sink, NHL, HD, b.n, scale, ob, s, kKvFp4, 0, &d.attn_scr, c.pfx[0], c.pfx_n[0]);
+                    sparse_attn(qb, d.mext, c.ckv[0], sel, ts, a, l.sink, NHL, HD, b.n, scale, ob, s, kKvFp4, 0, &d.attn_scr,
+                                c.pfx[0], c.pfx_n[0], (c.spilled_mask & 1u) != 0u);
                 else if (!sparse_attn_rows(qb, d.mext, c, sel, ts, a, l.sink, NHL, HD, b.n, scale, ob, s, b.cls == 1, &d.mscr)) {
                     err = "DS4_MULTI_ATTN: sparse_attn_rows refused";
                     return false;

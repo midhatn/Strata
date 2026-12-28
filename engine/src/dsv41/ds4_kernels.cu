@@ -11,6 +11,7 @@
 #include "ds4_q6k.cuh"
 #include "ds4_attn_split.cuh"
 #include "ds4_mla_s20.cuh"
+#include "ds4_idx_s25.hpp"
 #include "ds4_wmma.cuh"
 #include "ds4_experts_rule.hpp"
 
@@ -6472,6 +6473,8 @@ static bool index_sm7x_ready() {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
             if (prop.major == 7) {
+                (void) cudaFuncSetAttribute(indexer_m8n8k4_regkey_kernel<4>,
+                                            cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
                 (void) cudaFuncSetAttribute(indexer_m8n8k4_regkey_kernel<16>,
                                             cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
                 (void) cudaFuncSetAttribute(indexer_m8n8k4_regkey_kernel<32>,
@@ -6498,11 +6501,15 @@ static void launch_regkey_adaptive(const float* q, const float* w, const uint8_t
                                    long long out_stride, const uint8_t* kp, int kp_n, cudaStream_t s) {
     const int bx = cdiv(n_slice, 128);
     const int sm = std::max(1, sm_count());
-    if (T_cnt > 32 && bx >= sm) {
+    const int tile = strata::ds4::s25::choose_regkey_tile(T_cnt, bx, sm, 1);
+    if (tile == 64) {
         strata_ds4_launch(indexer_m8n8k4_regkey_kernel<64>, dim3(bx, cdiv(T_cnt, 64)), 128, 0, s, q, w, kc, heads,
                           T_cnt, n_slice, pos_beg, lim, rmap, out, out_stride, kp, kp_n);
-    } else if (T_cnt > 16 && bx >= sm) {
+    } else if (tile == 32) {
         strata_ds4_launch(indexer_m8n8k4_regkey_kernel<32>, dim3(bx, cdiv(T_cnt, 32)), 128, 0, s, q, w, kc, heads,
+                          T_cnt, n_slice, pos_beg, lim, rmap, out, out_stride, kp, kp_n);
+    } else if (tile == 4) {
+        strata_ds4_launch(indexer_m8n8k4_regkey_kernel<4>, dim3(bx, cdiv(T_cnt, 4)), 128, 0, s, q, w, kc, heads,
                           T_cnt, n_slice, pos_beg, lim, rmap, out, out_stride, kp, kp_n);
     } else {
         strata_ds4_launch(indexer_m8n8k4_regkey_kernel<16>, dim3(bx, cdiv(T_cnt, 16)), 128, 0, s, q, w, kc, heads,
@@ -6541,7 +6548,7 @@ void index_score_slice(const float* q, const float* w, const void* k, int heads,
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     if (fast_index_enabled() && index_v2_enabled() && kfmt == kKvFp4p && heads >= 1 && heads <= 32 && hd == 128 &&
         index_sm7x_ready()) {
-        if (cand == nullptr && T >= 4 && n_slice >= 256) {
+        if (cand == nullptr && T >= strata::ds4::s25::idx_regkey_min_t() && n_slice >= 256) {
             const IdxRowMap rmap{};
             launch_regkey_adaptive(q, w, (const uint8_t*) k, heads, T, n_slice, pos_beg, lim, rmap, out, out_stride, kp,
                                    k_pfx_n, s);
@@ -6604,7 +6611,7 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     if (fast_index_enabled() && index_v2_enabled() && kfmt == kKvFp4p && heads >= 1 && heads <= 32 && hd == 128 &&
         n >= 64 && index_sm7x_ready()) {
-        if (cand == nullptr && T >= 4 && n >= 256) {
+        if (cand == nullptr && T >= strata::ds4::s25::idx_regkey_min_t() && n >= 256) {
             const IdxRowMap rmap{};
             launch_regkey_adaptive(q, w, (const uint8_t*) k, heads, T, n, 0, lim, rmap, out, out_stride, kp, k_pfx_n, s);
         } else {
@@ -6691,7 +6698,8 @@ bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int
     if (fast_index_enabled() && index_v2_enabled() && kfmt == kKvFp4p && heads >= 1 && heads <= 32 && hd == 128 &&
         n >= 64 && index_sm7x_ready()) {
         IdxStartRows srows{};
-        if (cand == nullptr && T >= 4) {
+        const int rk_min_t = strata::ds4::s25::idx_regkey_min_t();
+        if (cand == nullptr && T >= rk_min_t) {
             bool all_same = true;
             const void* const p0 = k_rows.p[0];
             const void* const pfx0 = k_rows.pfx[0];
@@ -6727,7 +6735,7 @@ bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int
                         if (k_rows.pfx_n[t] < min_pn) min_pn = k_rows.pfx_n[t];
                     }
                 }
-                if (cnt >= 4) {
+                if (cnt >= rk_min_t) {
                     const int n_shared = std::min(n, min_pn);
                     if (n_shared >= 256) {
                         launch_regkey_adaptive(q, w, (const uint8_t*) gp, heads, cnt, n_shared, 0, lim, rmap, out,
@@ -11239,6 +11247,45 @@ static bool attn_v8_now() {
     return v == 2;
 }
 
+// Wave S25 Track 2 (HorizonKV): coalesced 128-bit Top-K host->GPU gather for spilled FP4 c_KV rows (288 B = 18 x uint4).
+// Reads each selected host-RAM c_KV row ONCE per query instead of 4x-16x across head groups & split-KV CTAs (0-ULP, 0 B VRAM).
+struct SpillSlotMap {
+    int slot[kWin];
+};
+
+__global__ void __launch_bounds__(256) gather_spilled_fp4_ckv_kernel(
+    AttnCkv c_src, const int* __restrict__ sel_in, int sel_stride,
+    AttnRows ar, SpillSlotMap smap, int kcap,
+    uint8_t* __restrict__ dst_ckv, int* __restrict__ sel_out) {
+    const int t = (int) blockIdx.y;
+    int w0, n_win, n_sel;
+    attn_rows_at(ar, t, w0, n_win, n_sel);
+    const int sl = smap.slot[t];
+    if (sl < 0) {
+        // HBM2-resident query in mixed batch: copy sel indices through so one uniform sel_out stride works for all T.
+        const int idx0 = (int) blockIdx.x * 256 + (int) threadIdx.x;
+        if (idx0 < n_sel && idx0 < kcap) {
+            sel_out[(size_t) t * (size_t) kcap + (size_t) idx0] = sel_in[(size_t) t * (size_t) sel_stride + (size_t) idx0];
+        }
+        return;
+    }
+    // Spilled query: 16 rows per CTA, 16 threads per row -> 18 uint4s (288 B) copied in 2 coalesced 128-bit waves.
+    const int r_in_cta = (int) threadIdx.x >> 4;
+    const int lane = (int) threadIdx.x & 15;
+    const int i = (int) blockIdx.x * 16 + r_in_cta;
+    if (i >= n_sel || i >= kcap) return;
+
+    const int src_row = sel_in[(size_t) t * (size_t) sel_stride + (size_t) i];
+    const uint8_t* src = kv_row_ptr((const uint8_t*) c_src.ckv[t], (const uint8_t*) c_src.pfx[t], c_src.pfx_n[t],
+                                    src_row, strata::ds4::s25::kFp4CkvRowBytes);
+    uint8_t* dst = dst_ckv + ((size_t) sl * (size_t) kcap + (size_t) i) * strata::ds4::s25::kFp4CkvRowBytes;
+    const uint4* src4 = reinterpret_cast<const uint4*>(src);
+    uint4* dst4 = reinterpret_cast<uint4*>(dst);
+    dst4[lane] = src4[lane];
+    if (lane < 2) dst4[16 + lane] = src4[16 + lane];
+    if (lane == 0) sel_out[(size_t) t * (size_t) kcap + (size_t) i] = i;
+}
+
 static bool attn_v8_split_run(const float* q, const uint16_t* win, const AttnCkv& c, const int* sel, int sel_stride,
                               const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out,
                               cudaStream_t s, const AttnScratch* scr) {
@@ -11267,27 +11314,67 @@ static bool attn_v8_split_run(const float* q, const uint16_t* win, const AttnCkv
     float* part_ml = S > 1 ? part_o + (size_t) T * (size_t) S * (size_t) heads * (size_t) d : nullptr;
     unsigned* done_ptr = plan.fused_reduce ? scr->split_done : nullptr;
     const bool qh_only = strata::ds4::mla_s20::attn_v8_qh_only_enabled();
+
+    // Wave S25 Track 2 (HorizonKV): coalesce scattered zero-copy PCIe reads into 1 single 128-bit gather pass in HBM2!
+    AttnCkv c_eff = c;
+    const int* sel_eff = sel;
+    int sel_stride_eff = sel_stride;
+    if (c.spilled_mask != 0u && has_scr && sel != nullptr && sel_stride > 0 && (hb * S) > 1) {
+        int nsel_cap = 0;
+        if (graphed_gen) {
+            nsel_cap = std::min(sel_stride, std::max(0, a.kcap));
+        } else {
+            for (int t = 0; t < T; ++t) nsel_cap = std::max(nsel_cap, a.nsel[t]);
+            nsel_cap = std::min(sel_stride, nsel_cap);
+        }
+        const size_t scr_bytes = (size_t) scr->max_t * (size_t) scr->cap * (size_t) d * sizeof(uint16_t);
+        const size_t part_bytes =
+            S > 1 ? ((size_t) T * (size_t) S * (size_t) heads * (size_t) (d + 2) * sizeof(float)) : 0u;
+        const auto gplan = strata::ds4::s25::plan_spill_gather(
+            T, nsel_cap, c.spilled_mask, scr_bytes, part_bytes, strata::ds4::s25::spill_gather_enabled());
+        if (gplan.active) {
+            uint8_t* scr_b = reinterpret_cast<uint8_t*>(scr->rows);
+            uint8_t* dst_ckv = scr_b + gplan.ckv_offset_b;
+            int* dst_sel = reinterpret_cast<int*>(scr_b + gplan.sel_offset_b);
+            SpillSlotMap smap{};
+            for (int t = 0; t < kWin; ++t) smap.slot[t] = (t < T) ? gplan.slot_of_t[t] : -1;
+            const int gx = std::max(1, cdiv(gplan.kcap, 16));
+            strata_ds4_launch(gather_spilled_fp4_ckv_kernel, dim3(gx, T), 256, 0, s,
+                              c, sel, sel_stride, a, smap, gplan.kcap, dst_ckv, dst_sel);
+            for (int t = 0; t < T; ++t) {
+                if (gplan.slot_of_t[t] >= 0) {
+                    c_eff.ckv[t] = dst_ckv + (size_t) gplan.slot_of_t[t] * (size_t) gplan.kcap * strata::ds4::s25::kFp4CkvRowBytes;
+                    c_eff.pfx[t] = nullptr;
+                    c_eff.pfx_n[t] = 0;
+                }
+            }
+            c_eff.spilled_mask = 0u;
+            sel_eff = dst_sel;
+            sel_stride_eff = gplan.kcap;
+        }
+    }
+
     if (plan.variant == 32) {
         if (qh_only)
             strata_ds4_launch((sparse_attn_v8_h32_kernel<true, true>), dim3(hb, T, S), 512, kV8H32QhSmem, s, q, win,
-                              nullptr, nullptr, 0, c, sel, sel_stride, a, sink, heads, scale, S, out, part_o, part_ml, done_ptr);
+                              nullptr, nullptr, 0, c_eff, sel_eff, sel_stride_eff, a, sink, heads, scale, S, out, part_o, part_ml, done_ptr);
         else
             strata_ds4_launch((sparse_attn_v8_h32_kernel<true, false>), dim3(hb, T, S), 512, kV8H32Smem, s, q, win,
-                              nullptr, nullptr, 0, c, sel, sel_stride, a, sink, heads, scale, S, out, part_o, part_ml, done_ptr);
+                              nullptr, nullptr, 0, c_eff, sel_eff, sel_stride_eff, a, sink, heads, scale, S, out, part_o, part_ml, done_ptr);
     } else if (plan.variant == 16) {
         if (qh_only)
             strata_ds4_launch((sparse_attn_v8_h16_kernel<true, true>), dim3(hb, T, S), 512, kV8H16QhSmem, s, q, win,
-                              nullptr, nullptr, 0, c, sel, sel_stride, a, sink, heads, scale, S, out, part_o, part_ml, done_ptr);
+                              nullptr, nullptr, 0, c_eff, sel_eff, sel_stride_eff, a, sink, heads, scale, S, out, part_o, part_ml, done_ptr);
         else
             strata_ds4_launch((sparse_attn_v8_h16_kernel<true, false>), dim3(hb, T, S), 512, kV8H16Smem, s, q, win,
-                              nullptr, nullptr, 0, c, sel, sel_stride, a, sink, heads, scale, S, out, part_o, part_ml, done_ptr);
+                              nullptr, nullptr, 0, c_eff, sel_eff, sel_stride_eff, a, sink, heads, scale, S, out, part_o, part_ml, done_ptr);
     } else {
         if (qh_only)
             strata_ds4_launch((sparse_attn_v8_h8_kernel<true, true>), dim3(hb, T, S), 256, kV8H8QhSmem, s, q, win,
-                              nullptr, nullptr, 0, c, sel, sel_stride, a, sink, heads, scale, S, out, part_o, part_ml, done_ptr);
+                              nullptr, nullptr, 0, c_eff, sel_eff, sel_stride_eff, a, sink, heads, scale, S, out, part_o, part_ml, done_ptr);
         else
             strata_ds4_launch((sparse_attn_v8_h8_kernel<true, false>), dim3(hb, T, S), 256, kV8H8Smem, s, q, win,
-                              nullptr, nullptr, 0, c, sel, sel_stride, a, sink, heads, scale, S, out, part_o, part_ml, done_ptr);
+                              nullptr, nullptr, 0, c_eff, sel_eff, sel_stride_eff, a, sink, heads, scale, S, out, part_o, part_ml, done_ptr);
     }
     if (S > 1 && !plan.fused_reduce)
         strata_ds4_launch(reduce_v7_split_kernel, dim3(heads, T), kThreads, 0, s, part_o, part_ml, sink, heads, S, out);
@@ -11368,7 +11455,7 @@ static int attn_v7_dec_mode() {
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
                  int ckv_fmt, int heads_per_block, const AttnScratch* scr,
-                 const void* ckv_pfx, int ckv_pfx_n) {
+                 const void* ckv_pfx, int ckv_pfx_n, bool ckv_spilled) {
     if (d != 512 || (ckv_fmt != kKvFp4 && ckv_fmt != kKvBf16)) {
         std::fprintf(stderr, "ds4 sparse_attn: head dim %d (rows %d) not covered\n", d, ckv_fmt);
         return;
@@ -11392,6 +11479,7 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
             ac.ckv[t] = ckv;
             ac.pfx[t] = cp;
             ac.pfx_n[t] = ckv_pfx_n;
+            if (ckv_spilled) ac.spilled_mask |= (uint64_t{1} << t);
         }
         if (attn_v8_split_run(q, win, ac, sel, sel_stride, a, sink, heads, d, T, scale, out, s, scr)) return;
     }
@@ -11434,12 +11522,14 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
         return;
     }
     if (ckv_fmt == kKvFp4 && a.gen == 0 && (heads % 8) == 0 &&
-        ((attn_v7_dec_mode() >= 2) || (attn_v7_dec_mode() >= 1 && T >= 2) || ((heads % 16) != 0 && attn_v7_dec_mode() >= 1))) {
+        ((attn_v7_dec_mode() >= 2) || (attn_v7_dec_mode() >= 1 && T >= 2) || ((heads % 16) != 0 && attn_v7_dec_mode() >= 1) ||
+         (ckv_spilled && strata::ds4::s25::spill_gather_enabled()))) {
         AttnCkv ac{};
         for (int t = 0; t < T; ++t) {
             ac.ckv[t] = ckv;
             ac.pfx[t] = cp;
             ac.pfx_n[t] = ckv_pfx_n;
+            if (ckv_spilled) ac.spilled_mask |= (uint64_t{1} << t);
         }
         if (attn_v8_split_run(q, win, ac, sel, sel_stride, a, sink, heads, d, T, scale, out, s, scr)) return;
         if (attn_v7_now() && attn_v7_split_run(q, win, ac, sel, sel_stride, a, sink, heads, d, T, scale, out, s, scr)) return;
