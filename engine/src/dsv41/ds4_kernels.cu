@@ -2046,6 +2046,12 @@ __global__ void __launch_bounds__(128, 4) indexer_m8n8k4_regkey_kernel(
     for (int rt = 0; rt < nt; ++rt) {
         const int cur = rt & 1, nxt = cur ^ 1;
         const int t = rmap.use_map ? (int) s_rmap[t0 + rt] : (t0 + rt);
+        // Wave S27.1: true s_q[2] ping-pong — populate s_q[nxt] before HMMAs consume s_q[cur]
+        // so query rt+1 __ldg loads overlap with query rt's 64 Volta Tensor Core HMMAs (0 extra smem, 0-ULP).
+        if (rt + 1 < nt) {
+            const int nxt_t = rmap.use_map ? (int) s_rmap[t0 + rt + 1] : (t0 + rt + 1);
+            load_q(nxt_t, nxt);
+        }
         float s0 = 0.0f, s1 = 0.0f, s4 = 0.0f, s5 = 0.0f;
 #pragma unroll
         for (int hg = 0; hg < 4; ++hg) {
@@ -2073,11 +2079,7 @@ __global__ void __launch_bounds__(128, 4) indexer_m8n8k4_regkey_kernel(
         rows_at(lim, t, ln, lk);
         if (key_in_bounds)
             st_cs_f32(&out[(long long) t * out_stride + local_idx], (key_idx < ln) ? (score * my_ksc) : -INFINITY);
-        if (rt + 1 < nt) {
-            const int nxt_t = rmap.use_map ? (int) s_rmap[t0 + rt + 1] : (t0 + rt + 1);
-            load_q(nxt_t, nxt);
-            __syncthreads();
-        }
+        if (rt + 1 < nt) __syncthreads();
     }
 #else
     (void) q; (void) w; (void) kc; (void) heads; (void) T; (void) n_slice; (void) pos_beg;

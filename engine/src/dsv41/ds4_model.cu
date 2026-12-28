@@ -15619,16 +15619,58 @@ struct Model::Impl {
             const int64_t sfx_r = (int64_t) rows - pfx_r;
             const size_t cb = (size_t) rows * ckv_rb(), ib = (size_t) rows * ik_rb();
             const Dev& ds = devs[(size_t) di];
+            // Wave S27.1: Pointer-location-aware KV saver handles VRAM, TP-shared peer VRAM, HiSparse mixed
+            // host-spill c_KV + VRAM ik, and spilled SharedKvPrefix without ever failing with cudaErrorInvalidValue.
+            auto copy_kv_src_to_host = [&](uint8_t* dst_h, const uint8_t* src_p, size_t nbytes, bool known_host) -> bool {
+                if (nbytes == 0) return true;
+                if (src_p == nullptr) return false;
+#if !defined(STRATA_METAL) && !defined(STRATA_USE_HIP)
+                cudaPointerAttributes pattr{};
+                const cudaError_t perr = cudaPointerGetAttributes(&pattr, src_p);
+                if (perr != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    // Unregistered plain host allocation
+                    ensure_synced((size_t) di);
+                    std::memcpy(dst_h, src_p, nbytes);
+                    return true;
+                }
+                if (pattr.type == cudaMemoryTypeHost || pattr.type == cudaMemoryTypeUnregistered) {
+                    ensure_synced((size_t) di);
+                    const void* hsrc = (pattr.hostPointer != nullptr) ? pattr.hostPointer : (const void*) src_p;
+                    std::memcpy(dst_h, hsrc, nbytes);
+                    return true;
+                }
+                (void) known_host;
+                const int cp_dev = (pattr.type == cudaMemoryTypeDevice && pattr.device >= 0) ? pattr.device : ds.id;
+                cudaSetDevice(cp_dev);
+                ensure_d2h_ready((size_t) di);
+                const cudaStream_t dst_s = (cp_dev == ds.id) ? dma_st_of((size_t) di) : devs[(size_t) di].st;
+                if (cudaMemcpyAsync(dst_h, src_p, nbytes, cudaMemcpyDeviceToHost, dst_s) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    // Fallback to cudaMemcpyDefault for managed/peer UVA pointers
+                    if (cudaMemcpyAsync(dst_h, src_p, nbytes, cudaMemcpyDefault, dst_s) != cudaSuccess) return false;
+                }
+                dev_busy[(size_t) di] = true;
+                return true;
+#else
+                if (known_host) {
+                    ensure_synced((size_t) di);
+                    std::memcpy(dst_h, src_p, nbytes);
+                    return true;
+                }
+                cudaSetDevice(ds.id);
+                ensure_d2h_ready((size_t) di);
+                if (cudaMemcpyAsync(dst_h, src_p, nbytes, cudaMemcpyDeviceToHost, dma_st_of((size_t) di)) != cudaSuccess) return false;
+                dev_busy[(size_t) di] = true;
+                return true;
+#endif
+            };
             bool cp_ok = true;
             if (pfx_r > 0) {
                 const size_t pcb = (size_t) pfx_r * ckv_rb(), pib = (size_t) pfx_r * ik_rb();
-                cudaSetDevice(ds.id);
-                ensure_d2h_ready((size_t) di);
-                const cudaStream_t dst_s = dma_st_of((size_t) di);
-                cp_ok = pfx_ckv != nullptr && cudaMemcpyAsync(p + off, pfx_ckv, pcb, cudaMemcpyDeviceToHost, dst_s) == cudaSuccess;
+                cp_ok = copy_kv_src_to_host(p + off, pfx_ckv, pcb, false);
                 if (cp_ok && ik != nullptr)
-                    cp_ok = pfx_ik != nullptr && cudaMemcpyAsync(p + off + cb, pfx_ik, pib, cudaMemcpyDeviceToHost, dst_s) == cudaSuccess;
-                if (cp_ok) dev_busy[(size_t) di] = true;
+                    cp_ok = copy_kv_src_to_host(p + off + cb, pfx_ik, pib, false);
             }
             if (cp_ok && sfx_r > 0) {
                 const size_t pcb = (size_t) pfx_r * ckv_rb(), pib = (size_t) pfx_r * ik_rb();
@@ -15640,27 +15682,9 @@ struct Model::Impl {
                     ik_sp = kv_buf_spilled(sq_bound, j, (size_t) di, true);
                 }
 #endif
-                if (ckv_sp) {
-                    ensure_synced((size_t) di);
-                    cp_ok = ckv != nullptr;
-                    if (cp_ok) std::memcpy(p + off + pcb, ckv, scb);
-                } else {
-                    cudaSetDevice(ds.id);
-                    ensure_d2h_ready((size_t) di);
-                    cp_ok = ckv != nullptr && cudaMemcpyAsync(p + off + pcb, ckv, scb, cudaMemcpyDeviceToHost, dma_st_of((size_t) di)) == cudaSuccess;
-                    if (cp_ok) dev_busy[(size_t) di] = true;
-                }
-                if (cp_ok && ik != nullptr) {
-                    if (ik_sp) {
-                        ensure_synced((size_t) di);
-                        std::memcpy(p + off + cb + pib, ik, sib);
-                    } else {
-                        cudaSetDevice(ds.id);
-                        ensure_d2h_ready((size_t) di);
-                        cp_ok = cudaMemcpyAsync(p + off + cb + pib, ik, sib, cudaMemcpyDeviceToHost, dma_st_of((size_t) di)) == cudaSuccess;
-                        if (cp_ok) dev_busy[(size_t) di] = true;
-                    }
-                }
+                cp_ok = copy_kv_src_to_host(p + off + pcb, ckv, scb, ckv_sp);
+                if (cp_ok && ik != nullptr)
+                    cp_ok = copy_kv_src_to_host(p + off + cb + pib, ik, sib, ik_sp);
             }
             if (!cp_ok) {
                 err = "source layer " + std::to_string(s.layer) + "'s compressed KV: " + cudaGetErrorString(cudaGetLastError());
