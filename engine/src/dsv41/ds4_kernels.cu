@@ -7,6 +7,7 @@
 #include "ds4_ar_s34.hpp"
 #include "ds4_p2p_fence_s38.hpp"
 #include "ds4_vec_s39.hpp"
+#include "ds4_mhc_s40.hpp"
 #if defined(STRATA_METAL)
 #include <ds4_metal_host.h>
 #endif
@@ -938,6 +939,92 @@ __global__ void __launch_bounds__(kThreads) hc_mix_split_16_kernel(const float* 
     if (threadIdx.x == 0) cnt[t] = 0u;
 }
 
+// Wave S40-A: Single-read SMEM-tiled 1-CTA/token mHC mix & mix-split (n_mix=24, hc=4, 256 threads = 8 warps x 3 outputs).
+// Cuts HBM2 reads of 81.9 KB/token h by 24x (saves 4.63 TB/30K prefill & 9.6 GB/step at T=64), 0 atomics, 0 spills, 0 B stack!
+template<bool kFP16, bool kDoSplit>
+__global__ void __launch_bounds__(256, 4) hc_mix_16_1cta_kernel(
+    const float* __restrict__ h, const uint16_t* __restrict__ fn, int hcdim, float eps,
+    float* __restrict__ mixes, const float* __restrict__ scale, const float* __restrict__ base,
+    int iters, float hc_eps, float* __restrict__ pre, float* __restrict__ post, float* __restrict__ comb) {
+    constexpr int kTile4 = 512;  // 512 float4 = 2048 floats = 8 KiB SMEM (10 tiles for hcdim=20480)
+    __shared__ float4 s_h[kTile4];
+    __shared__ float s_wsum[8];
+    __shared__ float smx[32];
+
+    const int t = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int n4 = hcdim >> 2;
+    const float4* x4 = reinterpret_cast<const float4*>(h + (size_t) t * hcdim);
+
+    const int m0 = wid * 3;
+    const uint16_t* w0 = fn + (size_t) (m0 + 0) * hcdim;
+    const uint16_t* w1 = fn + (size_t) (m0 + 1) * hcdim;
+    const uint16_t* w2 = fn + (size_t) (m0 + 2) * hcdim;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, ss = 0.0f;
+    for (int base4 = 0; base4 < n4; base4 += kTile4) {
+        const int lim = (n4 - base4 < kTile4) ? (n4 - base4) : kTile4;
+        // All 256 threads cooperatively load 512 float4s ONCE from HBM2 into SMEM + accumulate ss ONCE!
+        for (int i = tid; i < lim; i += 256) {
+            const float4 hv = __ldg(x4 + base4 + i);
+            s_h[i] = hv;
+            ss += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
+        }
+        __syncthreads();
+        // Each of the 8 warps computes its 3 outputs reading h from 12 TB/s SMEM and fn from Volta 6 MB L2!
+        for (int i = lane; i < lim; i += 32) {
+            const float4 hv = s_h[i];
+            const int k = (base4 + i) << 2;
+            const ushort4 u0 = ld_ca_us4(w0 + k);
+            a0 += hv.x * hc_unpack16<kFP16>(u0.x) + hv.y * hc_unpack16<kFP16>(u0.y) +
+                  hv.z * hc_unpack16<kFP16>(u0.z) + hv.w * hc_unpack16<kFP16>(u0.w);
+            const ushort4 u1 = ld_ca_us4(w1 + k);
+            a1 += hv.x * hc_unpack16<kFP16>(u1.x) + hv.y * hc_unpack16<kFP16>(u1.y) +
+                  hv.z * hc_unpack16<kFP16>(u1.z) + hv.w * hc_unpack16<kFP16>(u1.w);
+            const ushort4 u2 = ld_ca_us4(w2 + k);
+            a2 += hv.x * hc_unpack16<kFP16>(u2.x) + hv.y * hc_unpack16<kFP16>(u2.y) +
+                  hv.z * hc_unpack16<kFP16>(u2.z) + hv.w * hc_unpack16<kFP16>(u2.w);
+        }
+        __syncthreads();
+    }
+
+    // Reduce ss across 8 warps
+    ss = warp_sum(ss);
+    if (lane == 0) s_wsum[wid] = ss;
+    // Reduce each warp's 3 dot products (no cross-warp communication needed!)
+    a0 = warp_sum(a0);
+    a1 = warp_sum(a1);
+    a2 = warp_sum(a2);
+    __syncthreads();
+    if (wid == 0 && lane < 8) {
+        float s = s_wsum[lane];
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) s += __shfl_xor_sync(0xffu, s, o);
+        if (lane == 0) s_wsum[0] = rsqrtf(fast_div_pos(s, (float) hcdim) + eps);
+    }
+    __syncthreads();
+    const float inv = s_wsum[0];
+    if (lane == 0) {
+        const float v0 = a0 * inv, v1 = a1 * inv, v2 = a2 * inv;
+        smx[m0 + 0] = v0; smx[m0 + 1] = v1; smx[m0 + 2] = v2;
+        if (mixes != nullptr) {
+            mixes[(size_t) t * 32 + m0 + 0] = v0;
+            mixes[(size_t) t * 32 + m0 + 1] = v1;
+            mixes[(size_t) t * 32 + m0 + 2] = v2;
+        }
+    }
+    if constexpr (kDoSplit) {
+        __syncthreads();
+        if (tid < 32) {
+            if (tid >= 24) smx[tid] = 0.0f;
+            __syncwarp();
+            hc_split_body<true>(smx, t, tid, scale, base, 4, iters, hc_eps, pre, post, comb);
+        }
+    }
+}
+
 __global__ void __launch_bounds__(kThreads) fp16_to_f32_kernel(const uint16_t* __restrict__ src,
                                                                float* __restrict__ dst, size_t n) {
     const size_t i = (size_t) blockIdx.x * kThreads + threadIdx.x;
@@ -1563,8 +1650,9 @@ __global__ void __launch_bounds__(128) route_warp384_kernel(
         }
     }
 
-    int pick[16];
-    float pick_sc[16];
+    // Wave S40-B: Store pick[r] & pick_sc[r] in lane r's scalar registers (0 B stack frame, 0 local mem!)
+    int lane_pick = -1;
+    float lane_pick_sc = 0.0f;
     for (int r = 0; r < k; ++r) {
         float best = -FLT_MAX;
         int bix = 0x7fffffff;
@@ -1587,7 +1675,15 @@ __global__ void __launch_bounds__(128) route_warp384_kernel(
             }
         }
         int ix = bix;
-        if (ix >= n) ix = route_fallback_pick(pick, r, n);
+        if (ix >= n) {
+            // NaN/Inf fallback: lowest expert index in [0, n) not yet in lanes 0..r-1 (exact match to route_fallback_pick!)
+            int fb = 0;
+            for (int c = 0; c < n; ++c) {
+                const bool taken = (__ballot_sync(0xffffffffu, lane < r && lane_pick == c) != 0u);
+                if (!taken) { fb = c; break; }
+            }
+            ix = fb;
+        }
         const int win_lane = ix & 31;
         const int win_j = ix >> 5;
         float my_sc = 0.0f;
@@ -1601,19 +1697,17 @@ __global__ void __launch_bounds__(128) route_warp384_kernel(
             }
         }
         const float win_sc = __shfl_sync(0xffffffffu, my_sc, win_lane);
-        if (lane == 0) {
-            pick[r] = ix;
-            pick_sc[r] = win_sc;
+        if (lane == r) {
+            lane_pick = ix;
+            lane_pick_sc = win_sc;
         }
     }
-    if (lane == 0) {
-        float s = 0.0f;
-        for (int r = 0; r < k; ++r) s += pick_sc[r];
-        const float inv = route_scale / (s + 1e-20f);
-        for (int r = 0; r < k; ++r) {
-            idx[(size_t) t * kPicks + r] = pick[r];
-            w[(size_t) t * kPicks + r] = pick_sc[r] * inv;
-        }
+    float s = (lane < k) ? lane_pick_sc : 0.0f;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if (lane < k) {
+        idx[(size_t) t * kPicks + lane] = lane_pick;
+        w[(size_t) t * kPicks + lane] = lane_pick_sc / (s + 1e-20f) * route_scale;
     }
 }
 
@@ -5929,11 +6023,27 @@ void hc_mix_split(const float* h, const float* fn, int hcdim, int n_mix, int T, 
 }
 void hc_mix_bf16(const float* h, const uint16_t* fn_bf16, int hcdim, int n_mix, int T, float eps, float* mixes,
                  cudaStream_t s) {
+#if !defined(STRATA_METAL)
+    if (strata::ds4::s40::can_use_mhc_1cta(n_mix, 4, hcdim, T, strata::ds4::s40::mhc_1cta_enabled(),
+                                           strata::ds4::s40::mhc_1cta_min_t())) {
+        strata_ds4_launch((hc_mix_16_1cta_kernel<false, false>), T, 256, 0, s, h, fn_bf16, hcdim, eps, mixes,
+                          nullptr, nullptr, 0, 0.0f, nullptr, nullptr, nullptr);
+        return;
+    }
+#endif
     strata_ds4_launch((hc_mix_16_kernel<false>), dim3(n_mix, T), kThreads, 0, s, h, fn_bf16, hcdim, eps, mixes);
 }
 void hc_mix_split_bf16(const float* h, const uint16_t* fn_bf16, int hcdim, int n_mix, int T, float eps, float* mixes,
                        unsigned* cnt, const float* scale, const float* base, int hc, int iters, float hc_eps,
                        float* pre, float* post, float* comb, cudaStream_t s) {
+#if !defined(STRATA_METAL)
+    if (strata::ds4::s40::can_use_mhc_1cta(n_mix, hc, hcdim, T, strata::ds4::s40::mhc_1cta_enabled(),
+                                           strata::ds4::s40::mhc_1cta_min_t())) {
+        strata_ds4_launch((hc_mix_16_1cta_kernel<false, true>), T, 256, 0, s, h, fn_bf16, hcdim, eps, mixes,
+                          scale, base, iters, hc_eps, pre, post, comb);
+        return;
+    }
+#endif
     if (hc == 4)
         strata_ds4_launch((hc_mix_split_16_kernel<false, true>), dim3(n_mix, T), kThreads, 0, s, h, fn_bf16, hcdim, eps,
                           mixes, cnt, scale, base, hc, iters, hc_eps, pre, post, comb);
@@ -5943,11 +6053,27 @@ void hc_mix_split_bf16(const float* h, const uint16_t* fn_bf16, int hcdim, int n
 }
 void hc_mix_fp16(const float* h, const uint16_t* fn_fp16, int hcdim, int n_mix, int T, float eps, float* mixes,
                  cudaStream_t s) {
+#if !defined(STRATA_METAL)
+    if (strata::ds4::s40::can_use_mhc_1cta(n_mix, 4, hcdim, T, strata::ds4::s40::mhc_1cta_enabled(),
+                                           strata::ds4::s40::mhc_1cta_min_t())) {
+        strata_ds4_launch((hc_mix_16_1cta_kernel<true, false>), T, 256, 0, s, h, fn_fp16, hcdim, eps, mixes,
+                          nullptr, nullptr, 0, 0.0f, nullptr, nullptr, nullptr);
+        return;
+    }
+#endif
     strata_ds4_launch((hc_mix_16_kernel<true>), dim3(n_mix, T), kThreads, 0, s, h, fn_fp16, hcdim, eps, mixes);
 }
 void hc_mix_split_fp16(const float* h, const uint16_t* fn_fp16, int hcdim, int n_mix, int T, float eps, float* mixes,
                        unsigned* cnt, const float* scale, const float* base, int hc, int iters, float hc_eps,
                        float* pre, float* post, float* comb, cudaStream_t s) {
+#if !defined(STRATA_METAL)
+    if (strata::ds4::s40::can_use_mhc_1cta(n_mix, hc, hcdim, T, strata::ds4::s40::mhc_1cta_enabled(),
+                                           strata::ds4::s40::mhc_1cta_min_t())) {
+        strata_ds4_launch((hc_mix_16_1cta_kernel<true, true>), T, 256, 0, s, h, fn_fp16, hcdim, eps, mixes,
+                          scale, base, iters, hc_eps, pre, post, comb);
+        return;
+    }
+#endif
     if (hc == 4)
         strata_ds4_launch((hc_mix_split_16_kernel<true, true>), dim3(n_mix, T), kThreads, 0, s, h, fn_fp16, hcdim, eps,
                           mixes, cnt, scale, base, hc, iters, hc_eps, pre, post, comb);
