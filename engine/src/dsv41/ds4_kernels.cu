@@ -5,6 +5,7 @@
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_kernels.cuh"
 #include "ds4_ar_s34.hpp"
+#include "ds4_p2p_fence_s38.hpp"
 #if defined(STRATA_METAL)
 #include <ds4_metal_host.h>
 #endif
@@ -4673,22 +4674,43 @@ __device__ __forceinline__ void xfer_copy(const Xfer& x, bool from_host) {
     }
 }
 
+// Wave S38-A (1CatRT #2327): SM70+ PTX ISA system-scope release/acquire primitives.
+__device__ __forceinline__ void st_release_sys_u32(unsigned* flag, unsigned val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(flag), "r"(val) : "memory");
+#else
+    __threadfence_system();
+    *(volatile unsigned*) flag = val;
+#endif
+}
+
+__device__ __forceinline__ unsigned ld_acquire_sys_u32(const unsigned* flag) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    unsigned v;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(flag) : "memory");
+    return v;
+#else
+    return *(volatile const unsigned*) flag;
+#endif
+}
+
 __global__ void __launch_bounds__(kThreads) xfer_put_kernel(const Xfer x, unsigned* flag, unsigned seq, unsigned* cnt) {
     xfer_copy(x, false);
     if (flag == nullptr) return;
-    __threadfence_system();
     __syncthreads();
-    if (threadIdx.x == 0 && atomicAdd(cnt, 1u) == gridDim.x - 1) {
-        *cnt = 0u;
+    if (threadIdx.x == 0) {
         __threadfence_system();
-        *(volatile unsigned*) flag = seq;
+        if (atomicAdd(cnt, 1u) == gridDim.x - 1u) {
+            *cnt = 0u;
+            st_release_sys_u32(flag, seq);
+        }
     }
 }
 
 __device__ __forceinline__ void wait_at_least(const unsigned* flag, unsigned seq) {
-    while ((int) (*(volatile const unsigned*) flag - seq) < 0) {
+    while ((int) (ld_acquire_sys_u32(flag) - seq) < 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-        __nanosleep(100);
+        __nanosleep(strata::ds4::s38::kWaitPollNanos);
 #endif
     }
 }
@@ -4711,8 +4733,7 @@ __global__ void tab_set_kernel(const unsigned long long* __restrict__ pairs, int
     if (i < n) *(unsigned long long*) pairs[2 * i] = pairs[2 * i + 1];
 }
 __global__ void set_flag_kernel(unsigned* flag, unsigned v) {
-    __threadfence_system();
-    *(volatile unsigned*) flag = v;
+    st_release_sys_u32(flag, v);
 }
 
 // three members or more: a reduce-scatter and an all-gather in one launch, a block a contiguous range of the row cut
@@ -4736,9 +4757,8 @@ __global__ void __launch_bounds__(kThreads) ar_rs_kernel(float* x, int n4, float
         float4* mine = row(mi);
         for (int q = lo + threadIdx.x; q < hi; q += blockDim.x) mine[q] = x4[q];
     }
-    __threadfence_system();
     __syncthreads();
-    if (threadIdx.x == 0) *(volatile unsigned*) rflag(mi) = seq;
+    if (threadIdx.x == 0) st_release_sys_u32(rflag(mi), seq);
     if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(rflag(threadIdx.x), seq);
     __syncthreads();
     const int c0 = min(hi, lo + mi * cs), c1 = min(hi, c0 + cs);
@@ -4757,9 +4777,8 @@ __global__ void __launch_bounds__(kThreads) ar_rs_kernel(float* x, int n4, float
         sum[q] = v;
         x4[q] = v;
     }
-    __threadfence_system();
     __syncthreads();
-    if (threadIdx.x == 0) *(volatile unsigned*) sflag(mi) = seq;
+    if (threadIdx.x == 0) st_release_sys_u32(sflag(mi), seq);
     if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(sflag(threadIdx.x), seq);
     __syncthreads();
     for (int q = lo + threadIdx.x; q < hi; q += blockDim.x)
@@ -4797,9 +4816,8 @@ __global__ void __launch_bounds__(kThreads) ar_rs16_kernel(float* x, int n4, flo
         uint2* mine = row(mi);
         for (int q = lo + threadIdx.x; q < hi; q += blockDim.x) mine[q] = to_h4(sat4(x4[q]));
     }
-    __threadfence_system();
     __syncthreads();
-    if (threadIdx.x == 0) *(volatile unsigned*) rflag(mi) = seq;
+    if (threadIdx.x == 0) st_release_sys_u32(rflag(mi), seq);
     if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(rflag(threadIdx.x), seq);
     __syncthreads();
     const int c0 = min(hi, lo + mi * cs), c1 = min(hi, c0 + cs);
@@ -4820,9 +4838,8 @@ __global__ void __launch_bounds__(kThreads) ar_rs16_kernel(float* x, int n4, flo
         sum[q] = s16;
         x4[q] = from_h4(s16);
     }
-    __threadfence_system();
     __syncthreads();
-    if (threadIdx.x == 0) *(volatile unsigned*) sflag(mi) = seq;
+    if (threadIdx.x == 0) st_release_sys_u32(sflag(mi), seq);
     if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(sflag(threadIdx.x), seq);
     __syncthreads();
     for (int q = lo + threadIdx.x; q < hi; q += blockDim.x)
@@ -4845,12 +4862,13 @@ __global__ void __launch_bounds__(kThreads) ar2_p2p_put_f32_kernel(const float* 
     unsigned* peer_flag = peer_flags_base + (size_t) slot * 32;
     for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x)
         st_cg_f4(d4 + q, ld_cs_f4_ar(x4 + q));
-    __threadfence_system();
     __syncthreads();
-    if (threadIdx.x == 0 && atomicAdd(cnt, 1u) == gridDim.x - 1u) {
-        *cnt = 0u;
-        *(volatile unsigned*) peer_flag = eff_seq;
+    if (threadIdx.x == 0) {
         __threadfence_system();
+        if (atomicAdd(cnt, 1u) == gridDim.x - 1u) {
+            *cnt = 0u;
+            st_release_sys_u32(peer_flag, eff_seq);
+        }
     }
 }
 
@@ -4900,12 +4918,13 @@ __global__ void __launch_bounds__(kThreads) ar2_p2p_put_f16_kernel(const float* 
         for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x)
             st_cg_u2(peer_dst2 + q, to_h4(sat4(ld_cs_f4_ar(x4 + q))));
     }
-    __threadfence_system();
     __syncthreads();
-    if (threadIdx.x == 0 && atomicAdd(cnt, 1u) == gridDim.x - 1u) {
-        *cnt = 0u;
-        *(volatile unsigned*) peer_flag = eff_seq;
+    if (threadIdx.x == 0) {
         __threadfence_system();
+        if (atomicAdd(cnt, 1u) == gridDim.x - 1u) {
+            *cnt = 0u;
+            st_release_sys_u32(peer_flag, eff_seq);
+        }
     }
 }
 
@@ -4968,12 +4987,13 @@ __global__ void __launch_bounds__(kThreads) logits_p2p_put_2d_kernel(
         const size_t c = idx - r * (size_t) vn4;
         st_cg_f4(dst4 + r * (size_t) V4 + c, ld_cs_f4_ar(src4 + idx));
     }
-    __threadfence_system();
     __syncthreads();
-    if (threadIdx.x == 0 && atomicAdd(cnt, 1u) == gridDim.x - 1u) {
-        *cnt = 0u;
-        *(volatile unsigned*) done_flag = seq;
+    if (threadIdx.x == 0) {
         __threadfence_system();
+        if (atomicAdd(cnt, 1u) == gridDim.x - 1u) {
+            *cnt = 0u;
+            st_release_sys_u32(done_flag, seq);
+        }
     }
 }
 
@@ -6158,10 +6178,10 @@ __global__ void __launch_bounds__(kThreads) ar2_p2p_post_kernel(
         if constexpr (F16) st_cg_u2(((uint2*) peer_buf) + q, to_h4(sat4(ld_cs_f4_ar(x4 + q))));
         else st_cg_f4(((float4*) peer_buf) + q, ld_cs_f4_ar(x4 + q));
     }
-    __threadfence_system();
+    // Wave S38-A (1CatRT #2327): __syncthreads() puts all CTA stores before thread 0's st.release.sys.global.u32!
     __syncthreads();
     if (threadIdx.x == 0) {
-        *(volatile unsigned*) (peer_flags_base + (size_t) slot * 32 + blockIdx.x) = eff_seq;
+        st_release_sys_u32(peer_flags_base + (size_t) slot * 32 + blockIdx.x, eff_seq);
         wait_at_least(local_flags_base + (size_t) slot * 32 + blockIdx.x, eff_seq);
     }
     __syncthreads();
