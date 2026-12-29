@@ -249,15 +249,31 @@ public:
                 }
                 continue;
             }
+            auto bump_seq_from_stem = [&](const std::string& name) {
+                const size_t dot = name.rfind('.');
+                const size_t dash = (dot == std::string::npos) ? name.rfind('-') : name.rfind('-', dot);
+                if (dash == std::string::npos || dot == std::string::npos || dash + 1u >= dot) return;
+                uint64_t v = 0;
+                for (size_t i = dash + 1u; i < dot; ++i) {
+                    const char ch = name[i];
+                    if (ch < '0' || ch > '9') return;
+                    v = v * 10u + (uint64_t) (ch - '0');
+                }
+                if (v > seq_) seq_ = v;
+            };
             if (fn.rfind("l3-", 0) == 0 && fn.size() > 8 && fn.compare(fn.size() - 5, 5, ".meta") == 0) {
+                bump_seq_from_stem(fn);
                 legacy_metas.push_back(de.path());
             } else if (fn.rfind("l3r-", 0) == 0 && fn.size() > 9 && fn.compare(fn.size() - 5, 5, ".meta") == 0) {
+                bump_seq_from_stem(fn);
                 radix_metas.push_back(de.path());
             } else if (fn.rfind("rcut-", 0) == 0 && fn.size() > 10 && fn.compare(fn.size() - 5, 5, ".snap") == 0) {
                 cut_files.push_back(de.path());
             } else if (fn.rfind("l3-", 0) == 0 && fn.size() > 7 && fn.compare(fn.size() - 4, 4, ".bin") == 0) {
+                bump_seq_from_stem(fn);
                 bin_files.push_back(de.path());
             } else if (fn.rfind("l3r-", 0) == 0 && fn.size() > 9 && fn.compare(fn.size() - 5, 5, ".tail") == 0) {
+                bump_seq_from_stem(fn);
                 tail_files.push_back(de.path());
             }
         }
