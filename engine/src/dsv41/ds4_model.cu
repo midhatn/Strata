@@ -60,6 +60,7 @@
 #include "ds4_s69_shortdelta.hpp"
 #include "ds4_s69_gv100.hpp"
 #include "ds4_s69_vmm_guard.hpp"
+#include "ds4_s70_prefill.hpp"
 #include "ds4_model.hpp"
 #include "ds4_lane_wave.hpp"
 #include "ds4_pctree.hpp"
@@ -1134,6 +1135,7 @@ struct Chunk {
     cudaEvent_t ev_kv_go = nullptr, ev_kv_in = nullptr;
     cudaEvent_t ev_h_free = nullptr, ev_tbo_a = nullptr, ev_tbo_b = nullptr;
     cudaEvent_t ev_put_a = nullptr, ev_put_b = nullptr, ev_put_done = nullptr;
+    cudaEvent_t ev_bounds = nullptr;   // S70-A: signaled right after bounds_pin D2H (overlaps shared expert)
     uint8_t* put_stage = nullptr;      // S21 opt-in borrowed HBM2 staging for MemOps=0 async D2H put
     size_t put_stage_bytes = 0;
     unsigned* nv6_flag = nullptr;      // host-mapped [32]: intra-pair NV6 slice flags (lead member 0)
@@ -1171,6 +1173,7 @@ struct Chunk {
         kill_ev(ev_kv_go); kill_ev(ev_kv_in);
         kill_ev(ev_h_free); kill_ev(ev_tbo_a); kill_ev(ev_tbo_b);
         kill_ev(ev_put_a); kill_ev(ev_put_b); kill_ev(ev_put_done);
+        kill_ev(ev_bounds);
         if (dma_st != nullptr) { (void) cudaStreamDestroy(dma_st); dma_st = nullptr; }
 #endif
     }
@@ -8617,6 +8620,7 @@ struct Model::Impl {
             CK(cudaEventCreateWithFlags(&c.ev_put_a, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&c.ev_put_b, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&c.ev_put_done, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&c.ev_bounds, cudaEventDisableTiming));
             if (d.mi == 0 && groups[(size_t) d.grp].mem.size() > 1) {
                 if (!hmap(c.nv6_flag, 32, err) || !hmap(c.nv6_ack, 32, err)) return false;
                 std::memset(c.nv6_flag, 0, 32 * sizeof(unsigned));
@@ -25738,6 +25742,14 @@ struct Model::Impl {
         CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));   // (this member's)
         moe_sort(c.ridx, T, l.k_exp, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, s);
         CK(cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) (n_vs + 1) * 4, cudaMemcpyDeviceToHost, s));
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        const bool bounds_ev_on = strata::ds4::s70::can_use_prefill_bounds_ev(
+            strata::ds4::s70::prefill_bounds_ev_enabled(), c.ev_bounds != nullptr,
+            dump_r != nullptr || pred_f != nullptr || xin_f != nullptr || trace_f != nullptr);
+        if (bounds_ev_on) CK(cudaEventRecord(c.ev_bounds, s));
+#else
+        const bool bounds_ev_on = false;
+#endif
         // Wave S9c (DS4_PREFILL_CPU_MAX): full-duplex async D2H of c.x, c.ridx, c.rw on dedicated cp.d2h_st
         // overlapped with shared-expert compute on s and GPU flow_layer H2D on c.cs.
         CpuPrefillStage* cp_st = nullptr;
@@ -25812,12 +25824,24 @@ struct Model::Impl {
         // ring slots free, not only once the bounds are back (Project Maya #360; DS4_FLOW_PUMP_WAIT=0: wait as before)
         static const bool pump_wait = std::getenv("DS4_FLOW_PUMP_WAIT") == nullptr ||
                                       std::atoi(std::getenv("DS4_FLOW_PUMP_WAIT")) != 0;
-        if (c.flow && pump_wait)
-            while (cudaStreamQuery(s) == cudaErrorNotReady) {
-                if (!flow_pump(c, err)) return false;
-                std::this_thread::yield();
-            }
-        CK(cudaStreamSynchronize(s));
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if (bounds_ev_on) {
+            if (c.flow && pump_wait)
+                while (cudaEventQuery(c.ev_bounds) == cudaErrorNotReady) {
+                    if (!flow_pump(c, err)) return false;
+                    std::this_thread::yield();
+                }
+            CK(cudaEventSynchronize(c.ev_bounds));
+        } else
+#endif
+        {
+            if (c.flow && pump_wait)
+                while (cudaStreamQuery(s) == cudaErrorNotReady) {
+                    if (!flow_pump(c, err)) return false;
+                    std::this_thread::yield();
+                }
+            CK(cudaStreamSynchronize(s));
+        }
         std::vector<int> b(c.bounds_pin, c.bounds_pin + n_vs + 1);
         if (dump_r != nullptr && mi == 0) {
             const size_t nk = (size_t) T * l.k_exp, np = (size_t) T * kPicks;
@@ -26933,12 +26957,19 @@ struct Model::Impl {
             if (pass_f <= 0) {
                 if (run_yields) {
                     const int back = k - ((int) groups.size() + kYieldSlack);
-                    if (back >= 0)
-                        while (!(chunk_rec[(size_t) back].load(std::memory_order_acquire) &&
-                                 cudaEventQuery(chunk_done[(size_t) back]) == cudaSuccess)) {
-                            if (past_halt(k)) break;
-                            std::this_thread::sleep_for(std::chrono::microseconds(100));
+                    if (back >= 0) {
+                        const auto w_res = strata::ds4::s70::wait_yield_backpressure_abortable(
+                            [&] {
+                                return chunk_rec[(size_t) back].load(std::memory_order_acquire) &&
+                                       cudaEventQuery(chunk_done[(size_t) back]) == cudaSuccess;
+                            },
+                            [&] { return past_halt(k); },
+                            s17_aborted, 100);
+                        if (w_res == strata::ds4::s70::YieldBackpressureOutcome::Aborted) {
+                            err = strata::ds4::vram_s19::kPeerAbortErr;
+                            return false;
                         }
+                    }
                 }
                 if (!chunk_go(k)) {
                     if (use_2p_wf) {
@@ -28886,11 +28917,9 @@ struct Model::Impl {
         int skip = std::min(n - 1, n + after - keep);   // (at least the last row through every layer)
         if (inner != nullptr && !inner->empty()) skip = std::min(skip, (int) (inner->front().first - pos) - keep);
         const int a = yl > 0 && skip >= kYocoMin ? skip : 0;
-        static const int sub2p = [] {
-            const char* e = std::getenv("DS4_2PASS_SUBCHUNK");
-            return e != nullptr ? std::atoi(e) : 1024;
-        }();
-        const int eff_chunk = (max_passes > 1 && sub2p >= 512 && sub2p < chunk && n <= 16384) ? sub2p : chunk;
+        static const strata::ds4::s70::PrefillChunkPolicy s70_pol =
+            strata::ds4::s70::prefill_chunk_policy_from_env();
+        const int eff_chunk = strata::ds4::s70::plan_single_prefill_eff_chunk(n, chunk, max_passes, s70_pol);
         const int nc = (n + eff_chunk - 1) / eff_chunk, per = (n + nc - 1) / nc;
         if (std::getenv("DS4_CHUNK_LOG") != nullptr) std::fprintf(stderr, "forward_chunks n %d nc %d per %d yoco %d keep %d skip_rows %d (after %d, first point at row %d)\n", n, nc, per, yl, keep, a,
                                                        after, inner != nullptr && !inner->empty() ? (int) (inner->front().first - pos) : -1);
