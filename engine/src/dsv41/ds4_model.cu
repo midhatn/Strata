@@ -6146,7 +6146,7 @@ struct Model::Impl {
                     l.s_frot = best_rot;
                     for (int m = 0; m < l.nm; ++m) {
                         int off_m = 0, n_m = 0;
-                        if (!strata::ds4::s17::pair0_asym_ffn_slice(g.ff, l.nm, (int) gi, m, gblk, p0_asym, off_m, n_m))
+                        if (!strata::ds4::s17::pair0_asym_ffn_slice(g.ff, l.nm, (int) gi, m, gblk, p0_asym, off_m, n_m, l.il))
                             split_blk(g.ff, l.nm, m, gblk, off_m, n_m, best_rot);
                         load[(size_t) m] += tot_b * ((double) n_m / (double) g.ff);
                     }
@@ -6249,7 +6249,11 @@ struct Model::Impl {
 #endif
         };
         for (Layer& l : L) {
-            const int bal_og0 = (bal_heads_on() && l.nm == 2 && !l.mtp && l.ogn > 0 && l.ogn < g.o_groups) ? l.ogn : -1;
+            const int p0_og0 = strata::ds4::s17::pair0_asym_og0(
+                g.o_groups, l.nm, l.grp, l.mtp, strata::ds4::s17::pair0_asym_heads_mode());
+            const int bal_og0 = (p0_og0 > 0)
+                                    ? p0_og0
+                                    : ((bal_heads_on() && l.nm == 2 && !l.mtp && l.ogn > 0 && l.ogn < g.o_groups) ? l.ogn : -1);
             l.ff0 = 0;
             l.ffn = g.ff;
             l.s_ff0 = 0;
@@ -6315,15 +6319,15 @@ struct Model::Impl {
                                         : (g.ff % 256 == 0 && g.ff / 256 >= tp_sub ? 256 : 128));
                     const int lm = (l.ep > 1) ? (m % tp_sub) : m;
                     const int lrot = (l.ep > 1) ? (frot % tp_sub) : frot;
-                    if (!strata::ds4::s17::pair0_asym_ffn_slice(g.ff, tp_sub, l.grp, lm, gblk, p0_asym, x.ff0, x.ffn))
+                    if (!strata::ds4::s17::pair0_asym_ffn_slice(g.ff, tp_sub, l.grp, lm, gblk, p0_asym, x.ff0, x.ffn, l.il))
                         split_blk(g.ff, tp_sub, lm, gblk, x.ff0, x.ffn, lrot);
                     const int sblk = (g.ff % 256 == 0 && g.ff / 256 >= l.nm) ? 256 : 128;
-                    if (!strata::ds4::s17::pair0_asym_ffn_slice(g.ff, l.nm, l.grp, m, sblk, p0_asym, x.s_ff0, x.s_ffn))
+                    if (!strata::ds4::s17::pair0_asym_ffn_slice(g.ff, l.nm, l.grp, m, sblk, p0_asym, x.s_ff0, x.s_ffn, l.il))
                         split_blk(g.ff, l.nm, m, sblk, x.s_ff0, x.s_ffn, x.s_frot);
                 } else {
-                    if (!strata::ds4::s17::pair0_asym_ffn_slice(g.ff, l.nm, l.grp, m, 128, p0_asym, x.ff0, x.ffn))
+                    if (!strata::ds4::s17::pair0_asym_ffn_slice(g.ff, l.nm, l.grp, m, 128, p0_asym, x.ff0, x.ffn, l.il))
                         split128(g.ff, l.nm, m, x.ff0, x.ffn, frot);   // (rot: the odd blocks go round the members)
-                    if (!strata::ds4::s17::pair0_asym_ffn_slice(g.ff, l.nm, l.grp, m, 128, p0_asym, x.s_ff0, x.s_ffn))
+                    if (!strata::ds4::s17::pair0_asym_ffn_slice(g.ff, l.nm, l.grp, m, 128, p0_asym, x.s_ff0, x.s_ffn, l.il))
                         split128(g.ff, l.nm, m, x.s_ff0, x.s_ffn, x.s_frot);
                 }
                 size_t off = 0;
@@ -6362,17 +6366,31 @@ struct Model::Impl {
                 }
             }
         }
-        if (strata::ds4::s17::pair0_asym_mode() > 0 && !groups.empty() && groups[0].mem.size() == 2) {
+        if ((strata::ds4::s17::pair0_asym_mode() > 0 || strata::ds4::s17::pair0_asym_heads_mode() > 0) &&
+            !groups.empty() && groups[0].mem.size() == 2) {
+            int64_t sum0 = 0, sum1 = 0, n_p0 = 0;
+            int ah0_n = 0, ah1_n = 0, og0_n = 0, og1_n = 0;
+            int dev0 = -1, dev1 = -1;
             for (const Layer& l : L) {
                 if (l.grp == 0 && l.nm == 2 && !l.mtp) {
-                    std::fprintf(stderr, "ds4: DS4_PAIR0_ASYM_RANK0=%d active on pair 0 (CUDA%d=%d cols / CUDA%d=%d cols, %.1f%%/%.1f%%, 0-ULP)\n",
-                                 strata::ds4::s17::pair0_asym_mode(),
-                                 devs[(size_t) member(l, 0).dev].id, member(l, 0).ffn,
-                                 devs[(size_t) member(l, 1).dev].id, member(l, 1).ffn,
-                                 100.0 * (double) member(l, 0).ffn / (double) g.ff,
-                                 100.0 * (double) member(l, 1).ffn / (double) g.ff);
-                    break;
+                    dev0 = devs[(size_t) member(l, 0).dev].id;
+                    dev1 = devs[(size_t) member(l, 1).dev].id;
+                    sum0 += member(l, 0).ffn;
+                    sum1 += member(l, 1).ffn;
+                    ah0_n = member(l, 0).ahn;
+                    ah1_n = member(l, 1).ahn;
+                    og0_n = member(l, 0).ogn;
+                    og1_n = member(l, 1).ogn;
+                    ++n_p0;
                 }
+            }
+            if (n_p0 > 0) {
+                std::fprintf(stderr,
+                             "ds4: Pair-0 Asymmetric TP=2 active (FFN mode=%d: CUDA%d=%.1f%% / CUDA%d=%.1f%% avg across %lld layers; "
+                             "HEADS mode=%d: %d/%d heads, %d/%d wo_a groups, 0-ULP)\n",
+                             strata::ds4::s17::pair0_asym_mode(), dev0, 100.0 * (double) sum0 / (double) (sum0 + sum1),
+                             dev1, 100.0 * (double) sum1 / (double) (sum0 + sum1), (long long) n_p0,
+                             strata::ds4::s17::pair0_asym_heads_mode(), ah0_n, ah1_n, og0_n, og1_n);
             }
         }
         if (bsoa_layers > 0)

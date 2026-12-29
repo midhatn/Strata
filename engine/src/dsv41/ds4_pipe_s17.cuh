@@ -34,20 +34,48 @@ inline int pair0_asym_mode() {
         const char* e = std::getenv("DS4_PAIR0_ASYM_RANK0");
         if (e == nullptr || !*e) return 0;
         const int v = std::atoi(e);
-        return (v >= 0 && v <= 2) ? v : 0;
+        return (v >= 0 && v <= 3) ? v : 0;
     }();
     return m;
 }
 
+// Wave S58: Asymmetric Pair-0 Attention Heads / wo_a Groups (DS4_PAIR0_ASYM_HEADS=0|1|2):
+//   0 = off (4:4 = 32/32 heads)
+//   1 = 5:3 (40/24 heads = 62.5%/37.5%, matching GPU0 1140 MHz vs GPU1 660 MHz -> 63.3%/36.7%!)
+//   2 = 6:2 (48/16 heads = 75.0%/25.0%)
+inline int pair0_asym_heads_from_env(const char* e) noexcept {
+    if (e == nullptr || !*e) return 0;
+    const int v = std::atoi(e);
+    return (v >= 0 && v <= 2) ? v : 0;
+}
+
+inline int pair0_asym_heads_mode() noexcept {
+    static const int m = pair0_asym_heads_from_env(std::getenv("DS4_PAIR0_ASYM_HEADS"));
+    return m;
+}
+
+// Returns member-0 wo_a group count on Pair 0 (or -1 if asymmetric head split is inactive/ineligible).
+inline int pair0_asym_og0(int o_groups, int nm, int grp, bool is_mtp, int mode) noexcept {
+    if (mode <= 0 || grp != 0 || nm != 2 || is_mtp || o_groups < 4 || (o_groups & 1) != 0) return -1;
+    const int half = o_groups / 2;
+    const int shift = std::min(mode, half - 1);
+    const int og0 = half + shift;
+    return (og0 > half && og0 < o_groups) ? og0 : -1;
+}
+
 // Compute exact QK_K-aligned FFN slice [off, off + n) for TP=2 member `m` in {0, 1}.
+// Mode 1: 5/9 (1280/1024 = 55.6%/44.4%); Mode 2: 6/9 (1536/768 = 66.7%/33.3%);
+// Mode 3 (Wave S58): VRAM-safe hybrid alternating 6/9 (even il) & 5/9 (odd il) -> 61.1%/38.9% avg!
 // Returns true if asymmetric split applied, false if caller should fall back to split_blk().
-inline bool pair0_asym_ffn_slice(int whole, int nm, int grp, int m, int blk, int mode, int& off, int& n) {
+inline bool pair0_asym_ffn_slice(int whole, int nm, int grp, int m, int blk, int mode, int& off, int& n,
+                                 int layer_idx = 0) {
     if (mode <= 0 || grp != 0 || nm != 2 || (m != 0 && m != 1) || blk <= 0 || whole % blk != 0) return false;
     const int nblk = whole / blk;
     if (nblk < 3) return false;
     int b0 = (nblk + 1) / 2;  // Mode 1: 5/9 for 2304/256 -> 1280 / 1024 (55.6% / 44.4%)
-    if (mode >= 2 && nblk >= 4) {
-        // Mode 2: target ~66.7% on rank 0 (6/9 = 1536 / 768 for 2304/256), leaving >= 2 blocks on rank 1
+    const bool use_heavy = (mode == 2) || (mode == 3 && (layer_idx & 1) == 0);
+    if (use_heavy && nblk >= 4) {
+        // 6/9 = 1536 / 768 for 2304/256, leaving >= 2 blocks on rank 1
         b0 = std::min(nblk - 2, std::max(b0, (2 * nblk + 1) / 3));
     }
     const int b1 = nblk - b0;
