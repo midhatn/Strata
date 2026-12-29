@@ -3927,7 +3927,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             // Wave S66-D2-B: Wall-time mixed-load yield budget for forward_chunks pieces (solo untouched).
             const bool uses_flow_piece = (flow_min > 0 && rt_plan.piece >= (size_t) flow_min);
             const double yield_budget_ms = uses_flow_piece
-                ? strata::ds4::s66::mixed_prefill_yield_budget_ms(alone, answering, n_active_decoders, a_kv_pos)
+                ? strata::ds4::s66::mixed_prefill_yield_budget_ms(alone, answering, n_active_decoders, a_rem, a_kv_pos)
                 : 0.0;
             if (!a->done) read_turn(*a, rt_plan.piece, rt_plan.yield, yield_budget_ms);
             if (a->reading && !a->done) read_line.push_back(a);

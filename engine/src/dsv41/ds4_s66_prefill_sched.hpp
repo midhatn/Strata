@@ -46,7 +46,7 @@ inline bool prefill_env_is_set(const char* name) noexcept {
 // decoders never stall behind queued prefills and pure-prefill bursts flush
 // completed prompts promptly for low TTFT.
 struct PipeFeedConcCfg {
-    size_t max_conc = 8192u;        // DS4_PIPE_FEED_MAX_CONC (0 disables concurrent extension)
+    size_t max_conc = 2048u;        // DS4_PIPE_FEED_MAX_CONC (default 2048; opt-in >2048 only)
     int conc_min_dec = 8;           // DS4_PIPE_FEED_CONC_MIN_DEC
     int ext_min_reqs = 3;           // DS4_PIPE_FEED_EXT_MIN_REQS (clamped to [2, nsl])
     size_t budget_tok = 1024u;      // DS4_PIPE_FEED_BUDGET_TOK when answering==true (0 disables)
@@ -56,7 +56,7 @@ struct PipeFeedConcCfg {
 
     static PipeFeedConcCfg from_env() noexcept {
         PipeFeedConcCfg c;
-        const int mc = prefill_env_int("DS4_PIPE_FEED_MAX_CONC", 8192);
+        const int mc = prefill_env_int("DS4_PIPE_FEED_MAX_CONC", 2048);
         c.max_conc = (mc <= 0) ? 0u : static_cast<size_t>(mc);
         c.conc_min_dec = std::max(1, prefill_env_int("DS4_PIPE_FEED_CONC_MIN_DEC", 8));
         c.ext_min_reqs = std::clamp(prefill_env_int("DS4_PIPE_FEED_EXT_MIN_REQS", 3), 2, 8);
@@ -161,13 +161,13 @@ inline bool should_stop_pipe_feed_admit(bool answering,
 // feed_windows() (zero borrow/handback, ~1s decode yield cadence) while leaving
 // solo (`alone == true`) prefills 100% untouched.
 struct ConcWinFeedCfg {
-    size_t max_rem = 4096u;     // DS4_CONC_WIN_MAX (0 disables)
+    size_t max_rem = 0u;        // DS4_CONC_WIN_MAX (0 = disabled by default; opt-in only)
     size_t piece_tok = 1024u;   // DS4_CONC_WIN_PIECE (aligned to 4*kWin, < model_flow_min)
     int min_dec = 8;            // DS4_CONC_WIN_MIN_DEC
 
     static ConcWinFeedCfg from_env() noexcept {
         ConcWinFeedCfg c;
-        const int mr = prefill_env_int("DS4_CONC_WIN_MAX", 4096);
+        const int mr = prefill_env_int("DS4_CONC_WIN_MAX", 0);
         c.max_rem = (mr <= 0) ? 0u : static_cast<size_t>(mr);
         const int pt = prefill_env_int("DS4_CONC_WIN_PIECE", 1024);
         c.piece_tok = static_cast<size_t>(std::clamp(pt, 256, 4096));
@@ -214,13 +214,13 @@ inline size_t apply_conc_win_piece_cap(size_t piece,
 // Fix D2: Adaptive Mixed-Load Prefill Phase Budget, Anti-Livelock & >256K Isolation
 // ============================================================================
 struct MixedPrefillBudgetCfg {
-    size_t high_conc_min_rem = 8192u;    // DS4_PREFILL_MIXED_MIN_REM (generalizes S62 64K -> 8K)
+    size_t high_conc_min_rem = 65536u;   // DS4_PREFILL_MIXED_MIN_REM (S62 >=64K threshold; never chop <64K)
     int high_conc_min_dec = 8;           // DS4_PREFILL_MIXED_MIN_DEC
     size_t high_conc_cap_tok = 4096u;    // DS4_PREFILL_MIXED_MAX_TOK (shared with S62)
     size_t legacy_min_rem = 65536u;      // S62 threshold when active decoders < high_conc_min_dec
     int64_t ultra_cap_ctx = 131072;      // DS4_PREFILL_MIXED_ULTRA_CTX (128K mixed chunk cap)
     size_t ultra_cap_tok = 2048u;        // DS4_PREFILL_MIXED_ULTRA_CAP_TOK (2048 at >=128K mixed)
-    double yield_ms = 700.0;             // DS4_PREFILL_MIXED_YIELD_MS (0 disables wall-time yield)
+    double yield_ms = 0.0;               // DS4_PREFILL_MIXED_YIELD_MS (0 = off for <256K; opt-in >=64K only)
     double ultra_yield_ms = 220.0;       // DS4_PREFILL_ULTRA_YIELD_MS (clamped <=220ms at >256K)
     int64_t ultra_ctx_tok = 262144;      // DS4_ULTRA_CTX_TOK (256K)
     int ultra_decode_burst = 4;          // DS4_ULTRA_DECODE_BURST (min decode rounds vs >256K prefill)
@@ -229,7 +229,7 @@ struct MixedPrefillBudgetCfg {
 
     static MixedPrefillBudgetCfg from_env() noexcept {
         MixedPrefillBudgetCfg c;
-        const int mr = prefill_env_int("DS4_PREFILL_MIXED_MIN_REM", 8192);
+        const int mr = prefill_env_int("DS4_PREFILL_MIXED_MIN_REM", 65536);
         c.high_conc_min_rem = (mr <= 0) ? 0u : static_cast<size_t>(mr);
         c.high_conc_min_dec = std::max(1, prefill_env_int("DS4_PREFILL_MIXED_MIN_DEC", 8));
         const int cap = prefill_env_int("DS4_PREFILL_MIXED_MAX_TOK", 4096);
@@ -237,7 +237,7 @@ struct MixedPrefillBudgetCfg {
         c.ultra_cap_ctx = std::max<int64_t>(0, prefill_env_i64("DS4_PREFILL_MIXED_ULTRA_CTX", 131072));
         const int ucap = prefill_env_int("DS4_PREFILL_MIXED_ULTRA_CAP_TOK", 2048);
         c.ultra_cap_tok = (ucap <= 0) ? 0u : static_cast<size_t>(std::max(512, ucap));
-        const int ym = prefill_env_int("DS4_PREFILL_MIXED_YIELD_MS", 700);
+        const int ym = prefill_env_int("DS4_PREFILL_MIXED_YIELD_MS", 0);
         c.yield_ms = (ym <= 0) ? 0.0 : static_cast<double>(ym);
         const int uym = prefill_env_int("DS4_PREFILL_ULTRA_YIELD_MS", 220);
         c.ultra_yield_ms = (uym <= 0) ? 0.0 : static_cast<double>(uym);
@@ -284,10 +284,12 @@ inline size_t apply_mixed_prefill_cap_s66(size_t piece,
 }
 
 // Compute wall-time yield budget (ms) for a mixed-load forward_chunks read_turn().
-// Returns 0.0 when solo or disabled.
+// Returns 0.0 when solo, disabled, or for <64K prefills (avoids mid-chunk lent-tail
+// chopping on medium/long prefills; ultra >=256K keeps its 220ms cap).
 inline double mixed_prefill_yield_budget_ms(bool alone,
                                             bool answering,
                                             size_t n_active_decoders,
+                                            size_t rem_toks,
                                             int64_t kv_pos,
                                             const MixedPrefillBudgetCfg& cfg = MixedPrefillBudgetCfg::get()) noexcept {
     if (alone || !answering) return 0.0;
@@ -296,6 +298,9 @@ inline double mixed_prefill_yield_budget_ms(bool alone,
         if (cfg.ultra_yield_ms <= 0.0) return 0.0;
         return (cfg.yield_ms > 0.0) ? std::min(cfg.yield_ms, cfg.ultra_yield_ms) : cfg.ultra_yield_ms;
     }
+    if (cfg.yield_ms <= 0.0) return 0.0;
+    const size_t min_yield_rem = (cfg.high_conc_min_rem > 0u) ? cfg.high_conc_min_rem : cfg.legacy_min_rem;
+    if (rem_toks < min_yield_rem) return 0.0;
     if (n_active_decoders < static_cast<size_t>(cfg.high_conc_min_dec)) return 0.0;
     return cfg.yield_ms;
 }

@@ -15516,24 +15516,35 @@ struct Model::Impl {
             int64_t reuse_pfx_pos = 0;
             if (prefix_cow_on && prefix_split_on && !kv_pool_host_mode) {
                 SeqState& Smut0 = sqs[(size_t) src_seq];
+                auto consider_cand = [&](std::shared_ptr<SharedKvPrefix> cand, int64_t cand_pos) {
+                    if (!cand || cand->released || cand_pos <= 0) {
+                        kv_release_shared_pfx(cand);
+                        return;
+                    }
+                    if (strata::ds4::s66::is_better_split_reuse_candidate(n_pos, cand_pos, reuse_pfx_pos)) {
+                        kv_release_shared_pfx(reuse_guard.sp);
+                        reuse_guard.sp = std::move(cand);
+                        reuse_pfx_pos = cand_pos;
+                    } else {
+                        kv_release_shared_pfx(cand);
+                    }
+                };
                 if (Smut0.shared_pfx && !Smut0.shared_pfx->released && Smut0.pfx_pos > 0) {
-                    reuse_guard.sp = Smut0.shared_pfx;
-                    reuse_pfx_pos = Smut0.pfx_pos;
-                } else {
+                    consider_cand(Smut0.shared_pfx, Smut0.pfx_pos);
+                }
+                {
                     auto exp = Smut0.exported_pfx.lock();
                     if (exp && !exp->released && Smut0.exported_pfx_pos > 0) {
-                        reuse_guard.sp = std::move(exp);
-                        reuse_pfx_pos = Smut0.exported_pfx_pos;
+                        consider_cand(std::move(exp), Smut0.exported_pfx_pos);
                     }
                 }
-                if (!reuse_guard.sp) {
+                if (reuse_pfx_pos != n_pos) {
                     const int64_t s_text_lim = strata::ds4::s66::first_img_in_ctoks(S.ctoks, n_pos);
                     int64_t reg_pos = 0;
                     auto reg_sp = shared_pfx_find_match(
                         S.toks.data(), s_text_lim, strata::ds4::s66::l2_keep_prefix_min_tok(), reg_pos);
                     if (reg_sp && reg_pos > 0) {
-                        reuse_guard.sp = std::move(reg_sp);
-                        reuse_pfx_pos = reg_pos;
+                        consider_cand(std::move(reg_sp), reg_pos);
                     }
                 }
             }

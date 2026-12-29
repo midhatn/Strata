@@ -18,24 +18,30 @@ static int g_fail = 0;
 
 static void test_d1a_pipe_feed_conc_and_budget() {
     using namespace strata::ds4::s66;
-    PipeFeedConcCfg cfg{};
-    // Default config check
-    CHECK(cfg.max_conc == 8192u, "default DS4_PIPE_FEED_MAX_CONC=8192");
-    CHECK(cfg.conc_min_dec == 8, "default conc_min_dec=8");
-    CHECK(cfg.ext_min_reqs == 3, "default ext_min_reqs=3");
-    CHECK(cfg.budget_tok == 1024u, "default budget_tok=1024");
-    CHECK(cfg.budget_ms == 700.0, "default budget_ms=700ms");
-    CHECK(cfg.ultra_budget_ms == 300.0, "default ultra_budget_ms=300ms");
+    PipeFeedConcCfg def_cfg{};
+    // Safe silicon-verified default: max_conc=2048 (never forces >2K into kWin=64 windows by default)
+    CHECK(def_cfg.max_conc == 2048u, "default DS4_PIPE_FEED_MAX_CONC=2048");
+    CHECK(def_cfg.conc_min_dec == 8, "default conc_min_dec=8");
+    CHECK(def_cfg.ext_min_reqs == 3, "default ext_min_reqs=3");
+    CHECK(def_cfg.budget_tok == 1024u, "default budget_tok=1024");
+    CHECK(def_cfg.budget_ms == 700.0, "default budget_ms=700ms");
+    CHECK(def_cfg.ultra_budget_ms == 300.0, "default ultra_budget_ms=300ms");
+    CHECK(effective_pipe_feed_max(2048u, 96u, 96u, 4, def_cfg) == 2048u,
+          "default config keeps >2048 prompts on fast BSOA forward_chunks");
+
+    // Opt-in extended config (DS4_PIPE_FEED_MAX_CONC=8192)
+    PipeFeedConcCfg cfg = def_cfg;
+    cfg.max_conc = 8192u;
 
     // Low concurrency stays at base_max (2048)
     CHECK(effective_pipe_feed_max(2048u, 0u, 1u, 4, cfg) == 2048u, "solo stays at base_max");
     CHECK(effective_pipe_feed_max(2048u, 4u, 2u, 4, cfg) == 2048u, "low conc 2 readers stays at base_max");
 
-    // High active decoders (>=8) OR Turn-1 burst (>=3 readers on 4-stage) extends to 8192
-    CHECK(effective_pipe_feed_max(2048u, 8u, 2u, 4, cfg) == 8192u, ">=8 decoders extends to 8192");
-    CHECK(effective_pipe_feed_max(2048u, 0u, 3u, 4, cfg) == 8192u, "3 readers on 4-stage extends to 8192");
-    CHECK(effective_pipe_feed_max(2048u, 0u, 96u, 4, cfg) == 8192u, "Turn-1 96-agent burst extends to 8192");
-    CHECK(effective_pipe_feed_max(2048u, 0u, 2u, 2, cfg) == 8192u, "2 readers on 2-stage box saturates & extends");
+    // High active decoders (>=8) OR Turn-1 burst (>=3 readers on 4-stage) extends when opted in
+    CHECK(effective_pipe_feed_max(2048u, 8u, 2u, 4, cfg) == 8192u, ">=8 decoders extends when opted in");
+    CHECK(effective_pipe_feed_max(2048u, 0u, 3u, 4, cfg) == 8192u, "3 readers on 4-stage extends when opted in");
+    CHECK(effective_pipe_feed_max(2048u, 0u, 96u, 4, cfg) == 8192u, "Turn-1 96-agent burst extends when opted in");
+    CHECK(effective_pipe_feed_max(2048u, 0u, 2u, 2, cfg) == 8192u, "2 readers on 2-stage box extends when opted in");
 
     // Disabled kill-switch
     PipeFeedConcCfg off = cfg;
@@ -77,7 +83,15 @@ static void test_d1a_pipe_feed_conc_and_budget() {
 
 static void test_d1b_conc_single_win_feed() {
     using namespace strata::ds4::s66;
-    ConcWinFeedCfg cfg{};
+    ConcWinFeedCfg def_cfg{};
+    // Safe silicon-verified default: disabled (max_rem=0) so >2K stays on BSOA forward_chunks
+    CHECK(def_cfg.max_rem == 0u, "default DS4_CONC_WIN_MAX=0 (disabled by default)");
+    CHECK(apply_conc_win_piece_cap(16384u, 2586u, false, 95u, false, true, false, 2048, 64, def_cfg) == 16384u,
+          "default config never chops >2K BSOA prefill into kWin=64 windows");
+
+    // Opt-in config (DS4_CONC_WIN_MAX=4096)
+    ConcWinFeedCfg cfg = def_cfg;
+    cfg.max_rem = 4096u;
 
     // Solo cold prefill MUST remain 100% untouched!
     CHECK(apply_conc_win_piece_cap(30720u, 30720u, true, 0u, false, true, false, 2048, 64, cfg) == 30720u,
@@ -113,24 +127,30 @@ static void test_d1b_conc_single_win_feed() {
 static void test_d2_mixed_prefill_budget_and_ultra_iso() {
     using namespace strata::ds4::s66;
     MixedPrefillBudgetCfg cfg{};
+    CHECK(cfg.high_conc_min_rem == 65536u, "default DS4_PREFILL_MIXED_MIN_REM=65536 (S62 floor)");
+    CHECK(cfg.yield_ms == 0.0, "default DS4_PREFILL_MIXED_YIELD_MS=0 (never mid-chunk chop <64K)");
 
     // Solo untouched across all lengths and contexts
     CHECK(apply_mixed_prefill_cap_s66(16384u, 30720u, 0, true, 0u, cfg) == 16384u, "solo 30K untouched");
     CHECK(apply_mixed_prefill_cap_s66(16384u, 131072u, 262144, true, 0u, cfg) == 16384u, "solo 256K untouched");
-    CHECK(mixed_prefill_yield_budget_ms(true, false, 0u, 300000, cfg) == 0.0, "solo yield budget is 0");
+    CHECK(mixed_prefill_yield_budget_ms(true, false, 0u, 131072u, 300000, cfg) == 0.0, "solo yield budget is 0");
 
-    // High-concurrency (>=8 dec) lowers mixed cap from 64K -> 8K
-    CHECK(apply_mixed_prefill_cap_s66(16384u, 12000u, 25000, false, 95u, cfg) == 4096u,
-          "95-dec mixed 12K capped to 4096");
-    CHECK(apply_mixed_prefill_cap_s66(16384u, 8192u, 25000, false, 8u, cfg) == 4096u,
-          "8-dec mixed 8192 capped to 4096");
-    CHECK(apply_mixed_prefill_cap_s66(16384u, 6000u, 25000, false, 95u, cfg) == 16384u,
-          "<8192 rem not capped by 8K rule");
-    // Low-concurrency (<8 dec) preserves S62 >=64K rule
-    CHECK(apply_mixed_prefill_cap_s66(16384u, 12000u, 25000, false, 3u, cfg) == 16384u,
-          "low-conc 12K preserves S62");
+    // Default safe S62 threshold: NEVER chop 8K-63K prefills (e.g. 17,684 tok @ 96K ctx!) into 5 lent-tail runs
+    CHECK(apply_mixed_prefill_cap_s66(16384u, 17684u, 96000, false, 32u, cfg) == 16384u,
+          "17.7K @ 96K ctx stays unchopped at 16384 under default >=64K floor");
+    CHECK(apply_mixed_prefill_cap_s66(16384u, 12000u, 25000, false, 95u, cfg) == 16384u,
+          "12K (<64K) stays unchopped under default >=64K floor");
+    CHECK(apply_mixed_prefill_cap_s66(16384u, 65536u, 25000, false, 32u, cfg) == 4096u,
+          ">=64K mixed load capped to 4096 (Wave S62)");
     CHECK(apply_mixed_prefill_cap_s66(16384u, 65536u, 25000, false, 3u, cfg) == 4096u,
           "low-conc >=64K preserves S62 cap");
+
+    // Opt-in lower min_rem (e.g. DS4_PREFILL_MIXED_MIN_REM=8192) still works when explicitly requested
+    MixedPrefillBudgetCfg opt_cfg = cfg;
+    opt_cfg.high_conc_min_rem = 8192u;
+    opt_cfg.yield_ms = 700.0;
+    CHECK(apply_mixed_prefill_cap_s66(16384u, 12000u, 25000, false, 95u, opt_cfg) == 4096u,
+          "opt-in 8K floor caps 12K at >=8 dec");
 
     // >=128K existing KV context mixed cap -> 2048
     CHECK(apply_mixed_prefill_cap_s66(16384u, 4096u, 131072, false, 1u, cfg) == 2048u,
@@ -138,12 +158,18 @@ static void test_d2_mixed_prefill_budget_and_ultra_iso() {
     CHECK(apply_mixed_prefill_cap_s66(1024u, 4096u, 131072, false, 1u, cfg) == 1024u,
           "smaller piece never inflated");
 
-    // Wall-time yield budgets
-    CHECK(mixed_prefill_yield_budget_ms(false, true, 95u, 30000, cfg) == 700.0,
-          "high-conc <=256K mixed yield budget = 700ms");
-    CHECK(mixed_prefill_yield_budget_ms(false, true, 2u, 30000, cfg) == 0.0,
+    // Wall-time yield budgets: default 0 for <256K; opt-in only fires >=64K; >=256K keeps 220ms
+    CHECK(mixed_prefill_yield_budget_ms(false, true, 95u, 17684u, 96000, cfg) == 0.0,
+          "default wall-time yield disabled for 17.7K @ 96K ctx");
+    CHECK(mixed_prefill_yield_budget_ms(false, true, 95u, 65536u, 30000, cfg) == 0.0,
+          "default wall-time yield disabled for <256K");
+    CHECK(mixed_prefill_yield_budget_ms(false, true, 95u, 17684u, 96000, opt_cfg) == 700.0,
+          "opt-in yield fires when rem >= opt min_rem");
+    CHECK(mixed_prefill_yield_budget_ms(false, true, 95u, 4096u, 96000, opt_cfg) == 0.0,
+          "opt-in yield never fires below min_rem");
+    CHECK(mixed_prefill_yield_budget_ms(false, true, 2u, 65536u, 30000, opt_cfg) == 0.0,
           "low-conc <=256K does not force wall-time yield");
-    CHECK(mixed_prefill_yield_budget_ms(false, true, 1u, 262144, cfg) == 220.0,
+    CHECK(mixed_prefill_yield_budget_ms(false, true, 1u, 4096u, 262144, cfg) == 220.0,
           ">=256K mixed clamps wall-time yield to 220ms");
 
     // >256K decode-burst boost

@@ -182,7 +182,7 @@ inline ScoresPackPlan plan_scores_pack(int batch_T, int base_rows, size_t scores
 
     if (cap_rows == 0) return legacy;
     // Never regress pass count or inflate stride beyond the static base layout.
-    if (cap_rows < (size_t) legacy.eff_rows && req_ss >= base_scores_stride) return legacy;
+    if (cap_rows < (size_t) legacy.eff_rows) return legacy;
 
     ScoresPackPlan plan{};
     plan.eff_rows = (int) std::min<size_t>((size_t) safe_T, cap_rows);

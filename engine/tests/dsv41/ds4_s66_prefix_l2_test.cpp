@@ -139,6 +139,68 @@ void test_split_prefix_reuse_plan() {
           "escape hatch delta=0, pct=100 -> PackNew");
 }
 
+void test_nested_prefix_promotion_selection() {
+    // Regression test for nested prefix promotion:
+    //   seq 0 -> seq 1 (27 tok): seq 1 holds shared_pfx = sp_27 (pfx_pos = 27)
+    //   seq 1 -> seq 2 (45371 tok): packs sp_45371, sets seq 1 exported_pfx = sp_45371 (45371)
+    //   seq 1 -> seq 3..31 (45371 tok): MUST prefer sp_45371 over sp_27 -> ExactAttach (0 B, 0 chunks)!
+    CHECK(is_better_split_reuse_candidate(45371, 27, 0), "first candidate 27 beats empty");
+    CHECK(is_better_split_reuse_candidate(45371, 45371, 27),
+          "45371 exported/registered prefix MUST beat 27-tok Smut.shared_pfx");
+    CHECK(!is_better_split_reuse_candidate(45371, 27, 45371),
+          "27-tok prefix must never displace 45371 exact cover");
+    CHECK(is_better_split_reuse_candidate(45371, 45371, 80000),
+          "tighter exact cover 45371 beats bloated 80000 cover");
+    CHECK(!is_better_split_reuse_candidate(45371, 80000, 45371),
+          "bloated 80000 cover must not displace exact 45371 cover");
+    CHECK(is_better_split_reuse_candidate(18784, 18783, 27),
+          "longer non-covering prefix 18783 beats 27 for near-match 18784");
+    CHECK(!is_better_split_reuse_candidate(18784, 27, 18783),
+          "shorter 27 must not displace 18783 for near-match 18784");
+
+    // End-to-end multi-slot clone simulation: seq 1 holds sp_27 + exported sp_45371;
+    // seq 2..31 all clone 45371 from seq 1 -> exactly 1 pack (seq 2) and 29 zero-copy ExactAttaches!
+    struct SimSlot {
+        int id = 0;
+        int64_t pfx_pos = 0;
+        int exported_id = 0;
+        int64_t exported_pos = 0;
+    };
+    SimSlot seq1{1, 27, 0, 0};
+    int next_sp_id = 2;
+    int packs_45k = 0;
+    int exact_reuses_45k = 0;
+    std::vector<int> attached_ids;
+    for (int follower = 2; follower <= 31; ++follower) {
+        int best_id = 0;
+        int64_t best_pos = 0;
+        if (seq1.id > 0 && is_better_split_reuse_candidate(45371, seq1.pfx_pos, best_pos)) {
+            best_id = seq1.id;
+            best_pos = seq1.pfx_pos;
+        }
+        if (seq1.exported_id > 0 && is_better_split_reuse_candidate(45371, seq1.exported_pos, best_pos)) {
+            best_id = seq1.exported_id;
+            best_pos = seq1.exported_pos;
+        }
+        const auto plan = plan_split_prefix_reuse(45371, best_pos, 2048, 90);
+        if (best_id > 0 && plan == SplitReusePlan::ExactAttach) {
+            ++exact_reuses_45k;
+            attached_ids.push_back(best_id);
+        } else {
+            const int new_id = next_sp_id++;
+            ++packs_45k;
+            seq1.exported_id = new_id;
+            seq1.exported_pos = 45371;
+            attached_ids.push_back(new_id);
+        }
+    }
+    CHECK(packs_45k == 1, "45371-tok SharedKvPrefix must be packed ONCE across 30 followers");
+    CHECK(exact_reuses_45k == 29, "followers 3..31 must all zero-copy ExactAttach");
+    for (int aid : attached_ids) {
+        CHECK(aid == attached_ids.front(), "all 30 followers must share identical SharedKvPrefix pointer");
+    }
+}
+
 void test_logical_row_range_and_bit_exact_clone() {
     // Verify plan_logical_row_range across all boundary intersections.
     {
@@ -496,6 +558,7 @@ void test_refcount_last_holder_and_fail_closed() {
 int main() {
     test_inflight_near_match_gate();
     test_split_prefix_reuse_plan();
+    test_nested_prefix_promotion_selection();
     test_logical_row_range_and_bit_exact_clone();
     test_l2_park_restore_bit_exact();
     test_picture_safety_and_token_matching();

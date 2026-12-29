@@ -537,6 +537,53 @@ void test_zero_ulp_partition_numerical_parity() {
 
 }  // namespace
 
+void test_needle32k_79955_geometry_and_disjoint_rows() {
+    // Exact DeepSeek-V4.1 geometry at needle32k (79,955 tok, max_context=1,048,576, T=1..16 DSpark verify):
+    //   Pair 0-2 (L2/L8/L14 R=2, L24/L28/L32 uses_cand): base_rows=8, scores_stride=524352 (16 MiB)
+    //   Pair 3 (L20 cand_src R=1, L36 uses_cand): base_rows=8, scores_stride=1048640 (32 MiB), bm_stride=131144 (4 MiB)
+    const size_t p02_stride = 524352u, p02_buf = 8u * p02_stride;
+    const size_t p3_stride = 1048640u, p3_buf = 8u * p3_stride;
+    const size_t p3_bm_stride = 131144u, p3_bm_buf = 8u * p3_bm_stride;
+
+    for (int T = 1; T <= 16; ++T) {
+        const int clen_r2 = (79955 + T) / 2;   // 39,978..39,985 -> align64 = 40,000
+        const int clen_r1 = 79955 + T;         // 79,956..79,971 -> align64 = 80,000; blks = 9,995..9,997 -> align64 = 10,048
+
+        // L2/L8/L14 (R=2, !uses_cand)
+        const auto sp_r2 = strata::ds4::s66::plan_scores_pack(T, 8, p02_buf, p02_stride, clen_r2, false, 0, 0, 8, true);
+        CHECK(sp_r2.packed);
+        CHECK(sp_r2.eff_rows == T && sp_r2.passes == 1);
+        CHECK(sp_r2.eff_scores_stride == 40000);
+        CHECK((sp_r2.eff_scores_stride & 63) == 0);
+        CHECK(sp_r2.eff_scores_stride >= clen_r2);
+        CHECK((size_t) sp_r2.eff_rows * (size_t) sp_r2.eff_scores_stride <= p02_buf);
+
+        // L20 (R=1, cand_src=true, !uses_cand)
+        const auto sp_l20 = strata::ds4::s66::plan_scores_pack(
+            T, 8, p3_buf, p3_stride, clen_r1, true, p3_bm_buf, p3_bm_stride, 8, true);
+        CHECK(sp_l20.packed);
+        CHECK(sp_l20.eff_rows == T && sp_l20.passes == 1);
+        CHECK(sp_l20.eff_scores_stride == 80000);
+        CHECK(sp_l20.eff_bm_stride == 10048);
+        CHECK((sp_l20.eff_scores_stride & 63) == 0 && (sp_l20.eff_bm_stride & 63) == 0);
+        CHECK(sp_l20.eff_scores_stride >= clen_r1);
+        CHECK(sp_l20.eff_bm_stride >= (clen_r1 + 7) / 8);
+        CHECK((size_t) sp_l20.eff_rows * (size_t) sp_l20.eff_scores_stride <= p3_buf);
+        CHECK((size_t) sp_l20.eff_rows * (size_t) sp_l20.eff_bm_stride <= p3_bm_buf);
+
+        // L24/L28/L32/L36 (R=1, uses_cand=true, restricted -> 2048 * 8 = 16,384)
+        const auto sp_uc = strata::ds4::s66::plan_scores_pack(T, 8, p02_buf, p02_stride, 16384, false, 0, 0, 8, true);
+        CHECK(sp_uc.packed);
+        CHECK(sp_uc.eff_rows == T && sp_uc.passes == 1);
+        CHECK(sp_uc.eff_scores_stride == 16384);
+        CHECK((size_t) sp_uc.eff_rows * (size_t) sp_uc.eff_scores_stride <= p02_buf);
+    }
+
+    // Defensive check: degenerate bm_buf_floats cannot regress pass count below legacy.eff_rows
+    const auto deg = strata::ds4::s66::plan_scores_pack(24, 8, p3_buf, p3_stride, 30000, true, 16000u, p3_bm_stride, 8, true);
+    CHECK(!deg.packed && deg.eff_rows == 8 && deg.eff_scores_stride == (long long) p3_stride);
+}
+
 int main() {
     test_non_uses_cand_mixed_live_distribution();
     test_uses_cand_partitions_and_boundaries();
@@ -544,10 +591,11 @@ int main() {
     test_scratch_pack_layout();
     test_seq_regkey_grouping();
     test_zero_ulp_partition_numerical_parity();
+    test_needle32k_79955_geometry_and_disjoint_rows();
     if (g_fail != 0) {
         std::fprintf(stderr, "ds4_s66_sel_partition_test: %d FAILURES\n", g_fail);
         return 1;
     }
-    std::printf("ds4_s66_sel_partition_test: ALL PASSED (6/6 test groups, 0-ULP bit-exact)\n");
+    std::printf("ds4_s66_sel_partition_test: ALL PASSED (7/7 test groups, 0-ULP bit-exact)\n");
     return 0;
 }

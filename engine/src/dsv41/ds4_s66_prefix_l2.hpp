@@ -168,6 +168,23 @@ inline SplitReusePlan plan_split_prefix_reuse(int64_t n_pos, int64_t existing_pf
     return SplitReusePlan::PackNew;
 }
 
+// Compare two live SharedKvPrefix candidates (from Smut.shared_pfx, Smut.exported_pfx, or
+// shared_pfx_registry) when cloning target length `n_pos`:
+// 1. Any exact cover (`pos >= n_pos`, enabling 0 B ExactAttach) strictly beats any shorter prefix (`pos < n_pos`),
+//    preventing a shorter nested prefix (e.g. 27 tok on Smut.shared_pfx) from shadowing a longer exported or
+//    registered prefix (e.g. 45,371 tok on Smut.exported_pfx / shared_pfx_registry).
+// 2. Between two covers (`>= n_pos`), prefer the tighter (smaller) length closest to `n_pos`.
+// 3. Between two shorter prefixes (`< n_pos`), prefer the longer length closest to `n_pos`.
+inline bool is_better_split_reuse_candidate(int64_t n_pos, int64_t cand_pos, int64_t best_pos) noexcept {
+    if (n_pos <= 0 || cand_pos <= 0) return false;
+    if (best_pos <= 0) return true;
+    const bool cand_covers = (cand_pos >= n_pos);
+    const bool best_covers = (best_pos >= n_pos);
+    if (cand_covers != best_covers) return cand_covers;
+    if (cand_covers) return cand_pos < best_pos;
+    return cand_pos > best_pos;
+}
+
 // ---- Exact KV logical row-range split & L2 suffix slice math (0-ULP bit-exact) ----
 
 // Splits a logical row range `[row_start, row_start + row_count)` from a source slot whose
