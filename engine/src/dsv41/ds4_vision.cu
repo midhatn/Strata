@@ -12,6 +12,7 @@
 //   xn = norm(x); the 3 x 3 unfold; GELU(w1 + b1); w2 + b2 -> BF16 rows (the aligner's weights stream in pieces too)
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_vision.cuh"
+#include "ds4_s61_vision_cache.hpp"
 
 #include <cublas_v2.h>
 #include "ds4_numerics.cuh"
@@ -1203,7 +1204,17 @@ bool VisionTower::encode_cpu(const uint8_t* rgb, int width, int height, std::vec
 
 bool VisionTower::encode(const uint8_t* rgb, int width, int height, std::vector<uint16_t>& rows, int& n_h, int& n_w,
                          std::string& err) {
-    if (cpu_mode_) return encode_cpu(rgb, width, height, rows, n_h, n_w, err);
+    const bool vc_on = strata::ds4::s61::vision_cache_enabled() && rgb != nullptr && width > 0 && height > 0;
+    strata::ds4::s61::VisionKey vkey{};
+    if (vc_on) {
+        vkey = strata::ds4::s61::make_vision_key(rgb, width, height);
+        if (strata::ds4::s61::global_vision_cache().lookup(vkey, rows, n_h, n_w)) return true;
+    }
+    if (cpu_mode_) {
+        if (!encode_cpu(rgb, width, height, rows, n_h, n_w, err)) return false;
+        if (vc_on) strata::ds4::s61::global_vision_cache().insert(vkey, rows, n_h, n_w);
+        return true;
+    }
     if (dev_ < 0) {
         err = "vision: not loaded";
         return false;
@@ -1424,6 +1435,7 @@ bool VisionTower::encode(const uint8_t* rgb, int width, int height, std::vector<
     VK(cudaMemcpyAsync(rows.data(), outb_, rows.size() * 2, cudaMemcpyDeviceToHost, s));
     VK(cudaStreamSynchronize(s));
     VK(cudaGetLastError());
+    if (vc_on) strata::ds4::s61::global_vision_cache().insert(vkey, rows, n_h, n_w);
     return true;
 }
 
