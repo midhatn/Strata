@@ -5607,6 +5607,8 @@ struct Model::Impl {
                     nk += strata::ds4::s69::set_max_shared_carveout(pred_proj_k);
                     nk += strata::ds4::s69::set_max_shared_carveout(tp_p2p_kv_wait_k);
                     nk += strata::ds4::s69::set_max_shared_carveout(tp_p2p_kv_push_k);
+                    nk += strata::ds4::s69::set_max_shared_carveout(strata::ds4::s69::splitv_stage1_kernel);
+                    nk += strata::ds4::s69::set_max_shared_carveout(strata::ds4::s69::splitv_stage2_kernel);
                     (void) cudaGetLastError();
                     carve_kernels_per_gpu = nk;
                     ++carve_gpus;
