@@ -235,6 +235,31 @@ bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int
 bool index_score_rows_slice(const float* q, const float* w, const KeyRows& k_rows, int heads, int hd, int T,
                             int pos_beg, int pos_end, const int* cand, int cand_stride, int blk, const Rows& lim,
                             float* out, long long out_stride, cudaStream_t s, int kfmt = kKvFp4p);
+/// (DS4_SEL_MULTI_PART) Row-index gather/scatter map for non-contiguous mixed uses_cand indexer partitions.
+struct IdxPackMap {
+    uint64_t w[8] = {};
+#if defined(__CUDACC__) || defined(__HIPCC__)
+    __host__ __device__
+#endif
+    inline void set(int i, uint8_t v) {
+        const int shift = (i & 7) * 8;
+        w[i >> 3] = (w[i >> 3] & ~(0xffull << shift)) | ((uint64_t) v << shift);
+    }
+#if defined(__CUDACC__) || defined(__HIPCC__)
+    __host__ __device__
+#endif
+    inline uint8_t get(int i) const {
+        const uint64_t word =
+            (i < 32) ? ((i < 16) ? ((i < 8) ? w[0] : w[1]) : ((i < 24) ? w[2] : w[3]))
+                     : ((i < 48) ? ((i < 40) ? w[4] : w[5]) : ((i < 56) ? w[6] : w[7]));
+        return (uint8_t) ((word >> ((i & 7) * 8)) & 0xffull);
+    }
+};
+void idx_pack_rows(const float* iq_src, const float* iw_src, const int* cand_src, int heads, int hd,
+                   int cand_stride, const IdxPackMap& map, int n_rows, float* iq_dst, float* iw_dst,
+                   int* cand_dst, cudaStream_t s);
+void idx_unpack_topk(const int* topk_src, int topk_stride, const IdxPackMap& map, int n_rows, int* topk_dst,
+                     cudaStream_t s);
 /// The top r.k[t] of vals[t][0, r.n[t]) (row t at vals + t * stride): their positions (unordered; with candidates
 /// cand[t][i / blk] * blk + i % blk) into out[t][0, k).  r.k[t] >= r.n[t] takes them all.
 void topk(const float* vals, long long stride, int T, const Rows& r, const int* cand, int cand_stride, int blk,

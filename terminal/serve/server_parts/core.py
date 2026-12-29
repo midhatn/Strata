@@ -223,16 +223,24 @@ def _line_start(s: str, i: int) -> bool:
     return not head or head.endswith("\n")
 
 
+def _in_inline_code(s: str, i: int) -> bool:
+    """True when index `i` sits inside an inline backtick span on its line (e.g. ``Write `<tool_call>` to ...``)."""
+    line_start = s.rfind("\n", 0, i) + 1
+    return s[line_start:i].count("`") % 2 != 0
+
+
 def dead_markup_tail(text: str) -> tuple[int, str] | None:
     """The tool-call markup a reply's text ends in: (where the run of blocks at the end starts, "cut_off" | "unreadable"),
     or None when the text does not end in one.  A block opens with `<tool_call>` (or a bare `<function=`) at a line
-    start, outside a ``` fence; "cut_off": the last block has no closer (`</tool_call>`, or `</function>` for a bare one),
-    "unreadable": it closed (the parser read it as no call).  Text after a block's closer means the reply went on: None."""
+    start, outside a ``` fence and inline backticks; "cut_off": the last block has no closer (`</tool_call>`, or
+    `</function>` for a bare one), "unreadable": it closed (the parser read it as no call).  Text after a block's
+    closer means the reply went on: None."""
     s = text.rstrip()
     start, reason, end = None, None, len(s)
     while True:
         part = s[:end]
-        iw = max((m.start() for m in re.finditer(re.escape(CALL_START), part) if _line_start(part, m.start())), default=-1)
+        iw = max((m.start() for m in re.finditer(re.escape(CALL_START), part)
+                  if _line_start(part, m.start()) and not _in_inline_code(s, m.start())), default=-1)
         ib = max((m.start() for m in re.finditer(re.escape(FUNC_START), part) if _line_start(part, m.start())), default=-1)
         bare = ib > iw and (iw < 0 or CALL_END in part[iw:ib])
         i = ib if bare else iw
@@ -315,7 +323,9 @@ class ToolMarkupHold:
     def _opener(self, text: str) -> int:
         for m in _MARKUP_OPENER.finditer(text):
             seen = self.prev + text[:m.start()]
-            if _line_start(seen, len(seen)) and (self.fences + text[:m.start()].count("```")) % 2 == 0:
+            if (_line_start(seen, len(seen))
+                    and (self.fences + text[:m.start()].count("```")) % 2 == 0
+                    and not _in_inline_code(seen, len(seen))):
                 return m.start()
         return -1
 

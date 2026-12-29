@@ -17,6 +17,7 @@
 #include "ds4_attn_split.cuh"
 #include "ds4_mla_s20.cuh"
 #include "ds4_idx_s25.hpp"
+#include "ds4_s66_sel_partition.hpp"
 #include "ds4_wmma.cuh"
 #include "ds4_experts_rule.hpp"
 
@@ -4081,7 +4082,13 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_wmma_kernel(const float*
     __syncthreads();
     auto stage = [&](int t0, int n) {   // the tile's n rows into ks (BF16 rows -> FP16)
         const int sr = tid >> 4, part = tid & 15;
-        if (sr >= n) return;
+        if (sr >= n) {
+            // Zero-fill tail rows so unused V slots stay finite in WMMA P*V (matches sm70 path).
+            uint16_t* dst = ks + sr * kFaLd + part * 32;
+#pragma unroll
+            for (int i = 0; i < 32; ++i) dst[i] = 0;
+            return;
+        }
         const uint8_t* row = rows[sr];
         uint16_t tmp[32];
         if (t0 + sr < n_win) {
@@ -7691,6 +7698,27 @@ bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int
                     }
                 }
             }
+            if (strata::ds4::s66::idx_seq_group_enabled()) {
+                int lim_n_arr[kWin] = {};
+                for (int t = 0; t < T; ++t)
+                    lim_n_arr[t] = lim.gen != 0 ? (int) ((lim.p0 + t + 1) / std::max(1, lim.R)) : lim.n[t];
+                const auto splan = strata::ds4::s66::plan_seq_regkey_groups(
+                    k_rows.p, k_rows.pfx, k_rows.pfx_n, lim_n_arr, srows.start, T, 0, n, rk_min_t);
+                for (int gi = 0; gi < splan.n_groups; ++gi) {
+                    const auto& grp = splan.groups[gi];
+                    const int eff_end = std::min(n, grp.max_ln);
+                    const int n_rem = eff_end - grp.start;
+                    if (n_rem < 256) continue;
+                    IdxRowMap rmap{};
+                    rmap.use_map = 1;
+                    for (int j = 0; j < grp.count; ++j) rmap.set(j, grp.rows[j]);
+                    launch_regkey_adaptive(q, w, (const uint8_t*) grp.p, heads, grp.count, n_rem, grp.start, lim,
+                                           rmap, out + grp.start, out_stride, (const uint8_t*) grp.pfx,
+                                           grp.pfx_n, s);
+                    for (int j = 0; j < grp.count; ++j) srows.start[grp.rows[j]] = n;
+                    any_grp = true;
+                }
+            }
             if (any_grp) {
                 srows.use_start = 1;
                 max_rem = 0;
@@ -7805,7 +7833,8 @@ bool index_score_rows_slice(const float* q, const float* w, const KeyRows& k_row
     if (fast_index_enabled() && index_v2_enabled() && kfmt == kKvFp4p && heads >= 1 && heads <= 32 && hd == 128 &&
         index_sm7x_ready()) {
         IdxStartRows srows{};
-        if (cand == nullptr && T >= 4 && n_slice >= 256) {
+        const int rk_min_t = strata::ds4::s25::idx_regkey_min_t();
+        if (cand == nullptr && T >= rk_min_t && n_slice >= 256) {
             bool all_same = true;
             const void* const p0 = k_rows.p[0];
             const void* const pfx0 = k_rows.pfx[0];
@@ -7840,7 +7869,7 @@ bool index_score_rows_slice(const float* q, const float* w, const KeyRows& k_row
                         if (k_rows.pfx_n[t] < min_pn) min_pn = k_rows.pfx_n[t];
                     }
                 }
-                if (cnt >= 4) {
+                if (cnt >= rk_min_t) {
                     const int n_shared = std::min(n_slice, min_pn - pos_beg);
                     if (n_shared >= 256) {
                         launch_regkey_adaptive(q, w, (const uint8_t*) gp, heads, cnt, n_shared, pos_beg, lim, rmap, out,
@@ -7852,6 +7881,27 @@ bool index_score_rows_slice(const float* q, const float* w, const KeyRows& k_row
                         }
                         any_grp = true;
                     }
+                }
+            }
+            if (strata::ds4::s66::idx_seq_group_enabled()) {
+                int lim_n_arr[kWin] = {};
+                for (int t = 0; t < T; ++t)
+                    lim_n_arr[t] = lim.gen != 0 ? (int) ((lim.p0 + t + 1) / std::max(1, lim.R)) : lim.n[t];
+                const auto splan = strata::ds4::s66::plan_seq_regkey_groups(
+                    k_rows.p, k_rows.pfx, k_rows.pfx_n, lim_n_arr, srows.start, T, pos_beg, n_slice, rk_min_t);
+                for (int gi = 0; gi < splan.n_groups; ++gi) {
+                    const auto& grp = splan.groups[gi];
+                    const int eff_end = std::min(pos_beg + n_slice, grp.max_ln);
+                    const int n_rem = eff_end - (pos_beg + grp.start);
+                    if (n_rem < 256) continue;
+                    IdxRowMap rmap{};
+                    rmap.use_map = 1;
+                    for (int j = 0; j < grp.count; ++j) rmap.set(j, grp.rows[j]);
+                    launch_regkey_adaptive(q, w, (const uint8_t*) grp.p, heads, grp.count, n_rem,
+                                           pos_beg + grp.start, lim, rmap, out + grp.start, out_stride,
+                                           (const uint8_t*) grp.pfx, grp.pfx_n, s);
+                    for (int j = 0; j < grp.count; ++j) srows.start[grp.rows[j]] = n_slice;
+                    any_grp = true;
                 }
             }
             if (any_grp) {
@@ -13102,6 +13152,102 @@ void pack_h_fp16_scaled(const float* src_f32, uint16_t* dst_f16, float* dst_scal
 void unpack_h_fp16_scaled(const uint16_t* src_f16, const float* src_scales, float* dst_f32, int n_rows, int dim, cudaStream_t s) {
     if (n_rows <= 0 || dim <= 0) return;
     strata_ds4_launch(unpack_h_fp16_scaled_kernel, n_rows, 512, 0, s, src_f16, src_scales, dst_f32, dim);
+}
+
+// Wave S66-C: 1-launch 0-spill gather/scatter helpers for non-contiguous mixed uses_cand indexer partitions.
+#if !defined(STRATA_METAL)
+__global__ void __launch_bounds__(256) idx_pack_rows_kernel(
+    const float* __restrict__ iq_src, const float* __restrict__ iw_src, const int* __restrict__ cand_src,
+    int iq_stride, int cand_stride, IdxPackMap map, float* __restrict__ iq_dst, float* __restrict__ iw_dst,
+    int* __restrict__ cand_dst) {
+    const int dst_r = (int) blockIdx.x;
+    const int src_r = (int) map.get(dst_r);
+    const int tid = (int) threadIdx.x;
+    const float* qin = iq_src + (size_t) src_r * (size_t) iq_stride;
+    float* qout = iq_dst + (size_t) dst_r * (size_t) iq_stride;
+    if ((iq_stride & 3) == 0) {
+        const float4* qin4 = reinterpret_cast<const float4*>(qin);
+        float4* qout4 = reinterpret_cast<float4*>(qout);
+        const int n4 = iq_stride >> 2;
+        for (int i = tid; i < n4; i += 256) qout4[i] = qin4[i];
+    } else {
+        for (int i = tid; i < iq_stride; i += 256) qout[i] = qin[i];
+    }
+    if (tid < 16) {
+        const float4* win4 = reinterpret_cast<const float4*>(iw_src + (size_t) src_r * 64u);
+        float4* wout4 = reinterpret_cast<float4*>(iw_dst + (size_t) dst_r * 64u);
+        wout4[tid] = win4[tid];
+    }
+    if (cand_src != nullptr && cand_dst != nullptr && cand_stride > 0) {
+        const int* cin = cand_src + (size_t) src_r * (size_t) cand_stride;
+        int* cout = cand_dst + (size_t) dst_r * (size_t) cand_stride;
+        if ((cand_stride & 3) == 0) {
+            const int4* cin4 = reinterpret_cast<const int4*>(cin);
+            int4* cout4 = reinterpret_cast<int4*>(cout);
+            const int c4 = cand_stride >> 2;
+            for (int i = tid; i < c4; i += 256) cout4[i] = cin4[i];
+        } else {
+            for (int i = tid; i < cand_stride; i += 256) cout[i] = cin[i];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) idx_unpack_topk_kernel(
+    const int* __restrict__ topk_src, int topk_stride, IdxPackMap map, int* __restrict__ topk_dst) {
+    const int src_r = (int) blockIdx.x;
+    const int dst_r = (int) map.get(src_r);
+    const int tid = (int) threadIdx.x;
+    const int* tin = topk_src + (size_t) src_r * (size_t) topk_stride;
+    int* tout = topk_dst + (size_t) dst_r * (size_t) topk_stride;
+    if ((topk_stride & 3) == 0) {
+        const int4* tin4 = reinterpret_cast<const int4*>(tin);
+        int4* tout4 = reinterpret_cast<int4*>(tout);
+        const int t4 = topk_stride >> 2;
+        for (int i = tid; i < t4; i += 256) tout4[i] = tin4[i];
+    } else {
+        for (int i = tid; i < topk_stride; i += 256) tout[i] = tin[i];
+    }
+}
+#endif
+
+void idx_pack_rows(const float* iq_src, const float* iw_src, const int* cand_src, int heads, int hd,
+                   int cand_stride, const IdxPackMap& map, int n_rows, float* iq_dst, float* iw_dst,
+                   int* cand_dst, cudaStream_t s) {
+    if (n_rows <= 0 || heads <= 0 || hd <= 0) return;
+    const int iq_stride = heads * hd;
+#if defined(STRATA_METAL)
+    for (int i = 0; i < n_rows; ++i) {
+        const int src_r = (int) map.get(i);
+        (void) cudaMemcpyAsync(iq_dst + (size_t) i * (size_t) iq_stride,
+                               iq_src + (size_t) src_r * (size_t) iq_stride,
+                               (size_t) iq_stride * sizeof(float), cudaMemcpyDeviceToDevice, s);
+        (void) cudaMemcpyAsync(iw_dst + (size_t) i * 64u, iw_src + (size_t) src_r * 64u,
+                               64u * sizeof(float), cudaMemcpyDeviceToDevice, s);
+        if (cand_src != nullptr && cand_dst != nullptr && cand_stride > 0) {
+            (void) cudaMemcpyAsync(cand_dst + (size_t) i * (size_t) cand_stride,
+                                   cand_src + (size_t) src_r * (size_t) cand_stride,
+                                   (size_t) cand_stride * sizeof(int), cudaMemcpyDeviceToDevice, s);
+        }
+    }
+#else
+    strata_ds4_launch(idx_pack_rows_kernel, n_rows, 256, 0, s, iq_src, iw_src, cand_src, iq_stride, cand_stride,
+                      map, iq_dst, iw_dst, cand_dst);
+#endif
+}
+
+void idx_unpack_topk(const int* topk_src, int topk_stride, const IdxPackMap& map, int n_rows, int* topk_dst,
+                     cudaStream_t s) {
+    if (n_rows <= 0 || topk_stride <= 0) return;
+#if defined(STRATA_METAL)
+    for (int i = 0; i < n_rows; ++i) {
+        const int dst_r = (int) map.get(i);
+        (void) cudaMemcpyAsync(topk_dst + (size_t) dst_r * (size_t) topk_stride,
+                               topk_src + (size_t) i * (size_t) topk_stride,
+                               (size_t) topk_stride * sizeof(int), cudaMemcpyDeviceToDevice, s);
+    }
+#else
+    strata_ds4_launch(idx_unpack_topk_kernel, n_rows, 256, 0, s, topk_src, topk_stride, map, topk_dst);
+#endif
 }
 
 }  // namespace strata::ds4

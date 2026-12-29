@@ -31,6 +31,7 @@
 #include "ds4_handoff_s21.hpp"
 #include "ds4_head_s32.hpp"
 #include "ds4_l2_restore_s33.hpp"
+#include "ds4_s66_prefix_l2.hpp"
 #include "ds4_head_p2p_s35.hpp"
 #include "ds4_sample_s36.hpp"
 #include "ds4_decode_handoff_s37.hpp"
@@ -50,6 +51,8 @@
 #include "ds4_s59_l39_slice.hpp"
 #include "ds4_s62_local_kv_and_mixed.hpp"
 #include "ds4_s65_engram_huge1g_budget.hpp"
+#include "ds4_s66_hisparse_ik.hpp"
+#include "ds4_s66_sel_partition.hpp"
 #include "ds4_model.hpp"
 #include "ds4_lane_wave.hpp"
 #include "ds4_pctree.hpp"
@@ -1872,7 +1875,11 @@ struct Model::Impl {
         size_t total_chunks = 0;
         size_t total_bytes = 0;
         bool released = false;
+        std::vector<int32_t> tokens;                  // exact prefix token IDs [0, pfx_pos) for L2 re-attachment
+        bool has_pics = false;                        // true if any token in [0, pfx_pos) carried vision embeddings
+        Check pfx_ck;                                 // optional checkpoint at pfx_pos (survives leader L2 park)
     };
+    std::vector<std::weak_ptr<SharedKvPrefix>> shared_pfx_registry;
 #endif
     struct SeqState {
         int64_t pos = 0;
@@ -12871,6 +12878,65 @@ struct Model::Impl {
         }
         sp.reset();
     }
+
+    // RAII guard guaranteeing any temporary SharedKvPrefix reference releases VMM chunks via
+    // kv_release_shared_pfx() on scope exit if not transferred to a SeqState.
+    struct SharedPfxGuard {
+        Impl& impl;
+        std::shared_ptr<SharedKvPrefix> sp;
+        ~SharedPfxGuard() {
+            if (sp) impl.kv_release_shared_pfx(sp);
+        }
+    };
+
+    void shared_pfx_register(const std::shared_ptr<SharedKvPrefix>& sp) {
+        if (!sp || sp->released || sp->has_pics || sp->tokens.empty()) return;
+        bool seen = false;
+        std::vector<std::weak_ptr<SharedKvPrefix>> live;
+        live.reserve(shared_pfx_registry.size() + 1u);
+        for (const auto& wp : shared_pfx_registry) {
+            auto cur = wp.lock();
+            if (!cur || cur->released) continue;
+            if (cur.get() == sp.get()) seen = true;
+            live.push_back(wp);
+        }
+        if (!seen) live.emplace_back(sp);
+        shared_pfx_registry.swap(live);
+    }
+
+    // Find best live text-only SharedKvPrefix matching toks_p[0..text_limit).
+    // Caller MUST immediately transfer the returned shared_ptr to a SeqState or SharedPfxGuard.
+    std::shared_ptr<SharedKvPrefix> shared_pfx_find_match(const int32_t* toks_p, int64_t text_limit,
+                                                          int64_t min_partial_tok, int64_t& out_attach_pos) {
+        out_attach_pos = 0;
+        if (toks_p == nullptr || text_limit < 16 || shared_pfx_registry.empty()) return nullptr;
+        std::shared_ptr<SharedKvPrefix> best_sp;
+        int64_t best_len = 0;
+        bool best_exact = false;
+        long best_uses = -1;
+        std::vector<std::weak_ptr<SharedKvPrefix>> live;
+        live.reserve(shared_pfx_registry.size());
+        for (const auto& wp : shared_pfx_registry) {
+            auto cur = wp.lock();
+            if (!cur || cur->released) continue;
+            live.push_back(wp);
+            if (cur->has_pics || cur->tokens.empty()) continue;
+            bool is_exact = false;
+            const int64_t mlen = strata::ds4::s66::match_shared_pfx_tokens(
+                toks_p, text_limit, cur->tokens, min_partial_tok, is_exact);
+            if (mlen <= 0) continue;
+            const long uses = cur.use_count() - 1;
+            if (strata::ds4::s66::is_better_shared_pfx_match(mlen, is_exact, uses, best_len, best_exact, best_uses)) {
+                best_sp = std::move(cur);
+                best_len = mlen;
+                best_exact = is_exact;
+                best_uses = uses;
+            }
+        }
+        shared_pfx_registry.swap(live);
+        if (best_sp && best_len > 0) out_attach_pos = best_len;
+        return best_sp;
+    }
 #endif
 
     void kv_pool_free() {
@@ -12883,6 +12949,7 @@ struct Model::Impl {
             kv_release_shared_pfx(q.shared_pfx);
             q.pfx_pos = 0;
         }
+        shared_pfx_registry.clear();
         auto free_grid = [&](std::vector<std::vector<std::vector<KvVmmBuf>>>& grid) {
             for (auto& by_src : grid)
                 for (auto& by_dev : by_src)
@@ -13156,11 +13223,29 @@ struct Model::Impl {
         }
         return total_rel;
     }
-    bool kv_vmm_ckv_allowed(size_t di, bool is_ik) const {
+    size_t kv_vmm_open_slot_count() const {
+        size_t cnt = 0u;
+        for (size_t i = 0; i < sqs.size(); ++i) {
+            const bool cl = (i < seq_closed.size()) && seq_closed[i];
+            if (!cl && seq_pos((int) i) > 0) ++cnt;
+        }
+        return cnt;
+    }
+    size_t kv_vmm_ik_dynamic_floor(size_t di, size_t open_slots_hint = SIZE_MAX) const {
+        if (kv_hisparse_toks <= 0 || di >= kv_vmm_devs.size()) return 0u;
+        const KvVmmDevPool& dp = kv_vmm_devs[di];
+        const size_t open_n = (open_slots_hint == SIZE_MAX) ? kv_vmm_open_slot_count() : open_slots_hint;
+        return strata::ds4::s66::compute_dynamic_ik_floor_chunks(
+            dp.total_chunks, dp.gran, open_n,
+            strata::ds4::s66::hisparse_ik_floor_pct(),
+            strata::ds4::s66::hisparse_ik_floor_kib_per_slot());
+    }
+    bool kv_vmm_ckv_allowed(size_t di, bool is_ik, size_t open_slots_hint = SIZE_MAX) const {
         if (is_ik || kv_hisparse_toks <= 0 || di >= kv_vmm_devs.size()) return true;
         const KvVmmDevPool& dp = kv_vmm_devs[di];
         return strata::ds4::vram_s16::hisparse_ckv_can_take_chunk(
-            kv_vmm_avail_chunks(di), dp.ik_reserved_chunks, dp.ik_ref.size());
+            kv_vmm_avail_chunks(di), dp.ik_reserved_chunks, dp.ik_ref.size(),
+            kv_vmm_ik_dynamic_floor(di, open_slots_hint));
     }
     bool kv_buf_spilled(int s, size_t j, size_t di, bool is_ik) const {
         if (!kv_pool_on || s < 0 || (size_t) s >= kv_slot_spilled.size()) return false;
@@ -13548,6 +13633,7 @@ struct Model::Impl {
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
             (void) cudaStreamSynchronize(d.st);
+            if (d.kv_dma_st != nullptr) (void) cudaStreamSynchronize(d.kv_dma_st);
         }
         SeqState& q = sqs[(size_t) s];
         const int64_t pfx_pos = q.pfx_pos;
@@ -13607,12 +13693,13 @@ struct Model::Impl {
     }
 
     // HiSparse asymmetric spill: spill ONLY c_KV to zero-copy 2M-THP pinned RAM while keeping 100% of 1M indexer keys (ik) in GPU HBM2.
-    bool kv_vmm_spill_ckv_only(int s, int64_t need_pos, std::string& err) {
+    bool kv_vmm_spill_ckv_only(int s, int64_t need_pos, std::string& err, const char* reason = nullptr) {
         if (s < 0 || (size_t) s >= sqs.size() || kv_slot_spilled[(size_t) s] || kv_ckv_spilled[(size_t) s]) return true;
         const strata::ds4::vmm::Api& a = strata::ds4::vmm::api();
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
             (void) cudaStreamSynchronize(d.st);
+            if (d.kv_dma_st != nullptr) (void) cudaStreamSynchronize(d.kv_dma_st);
         }
         SeqState& q = sqs[(size_t) s];
         const int64_t pfx_pos = q.pfx_pos;
@@ -13661,8 +13748,12 @@ struct Model::Impl {
         kv_mirror_slot(s);
         kv_ckv_spilled[(size_t) s] = true;
         if ((size_t) s < kv_spill_tick.size()) kv_spill_tick[(size_t) s] = ++kv_promote_clock;
-        if (!kv_pool_host_mode)
-            std::fprintf(stderr, "ds4: kv_pool (HiSparse): slot %d c_KV spilled to zero-copy 2M-THP RAM (100%% 1M indexer keys kept in GPU HBM2)\n", s);
+        if (!kv_pool_host_mode) {
+            if (reason != nullptr)
+                std::fprintf(stderr, "ds4: kv_pool (HiSparse %s): slot %d c_KV spilled to zero-copy 2M-THP RAM (100%% indexer keys kept in GPU HBM2)\n", reason, s);
+            else
+                std::fprintf(stderr, "ds4: kv_pool (HiSparse): slot %d c_KV spilled to zero-copy 2M-THP RAM (100%% 1M indexer keys kept in GPU HBM2)\n", s);
+        }
         return true;
     }
 
@@ -13746,45 +13837,119 @@ struct Model::Impl {
         return best;
     }
 
-    // Copy logical rows [0, rows) from conversation `src_seq` (seamlessly spanning shared_pfx + private suffix) into `dst`.
-    bool copy_seq_kv_rows(int src_seq, size_t j, size_t di, bool is_ik, uint8_t* dst, bool dst_host,
-                          int64_t rows, cudaStream_t st, std::string& err) {
-        if (rows <= 0 || dst == nullptr) return true;
+    // Wave S66-B1: True ik-first multi-tier eviction picker (inactive c_KV -> active c_KV -> self c_KV -> inactive full).
+    strata::ds4::s66::EvictDecision kv_pick_hisparse_victim(
+        size_t dev_i, const SeqMask& active_mask, int self_s, bool requester_is_ik,
+        int want_sub_cls = -1, const strata::ds4::vram_s17::HiSparseEvictGuard* guard = nullptr) const {
+        if (dev_i >= kv_vmm_devs.size()) return {};
+        const KvVmmDevPool& dp = kv_vmm_devs[dev_i];
+        std::vector<strata::ds4::s66::EvictSlotInfo> infos;
+        infos.reserve(sqs.size());
+        for (int o2 = 0; o2 < (int) sqs.size(); ++o2) {
+            strata::ds4::s66::EvictSlotInfo info{};
+            info.slot = o2;
+            info.active = active_mask.test(o2);
+            info.closed = (size_t) o2 < seq_closed.size() && seq_closed[(size_t) o2];
+            info.held = sqs[(size_t) o2].slot_held;
+            info.slot_spilled = kv_slot_spilled[(size_t) o2];
+            info.ckv_spilled = (size_t) o2 < kv_ckv_spilled.size() && kv_ckv_spilled[(size_t) o2];
+            info.last_touch = (size_t) o2 < seq_touch.size() ? seq_touch[(size_t) o2] : 0u;
+            if (!info.slot_spilled) {
+                for (size_t sj = 0; sj < srcs.size(); ++sj) {
+                    if (!info.ckv_spilled) {
+                        const KvVmmBuf& cb = kv_vmm_ckv[(size_t) o2][sj][dev_i];
+                        for (CUmemGenericAllocationHandle h : cb.chunks) {
+                            info.ckv_has_any = true;
+                            ++info.ckv_total_chunks;
+                            if (kv_vmm_ref_count(dev_i, h) <= 1u) {
+                                info.ckv_has_excl = true;
+                                ++info.ckv_excl_chunks;
+                            }
+                        }
+                        if (cb.sub_page >= 0) {
+                            info.ckv_has_any = true;
+                            ++info.ckv_total_chunks;
+                            // Separate c_KV vs ik sub-arenas: a c_KV sub-slot only directly satisfies a c_KV requester
+                            // unless its 2 MiB page is exclusive (draining it returns a full VMM chunk for ik too).
+                            if (dp.sub_arena.page_is_exclusive(cb.sub_page) ||
+                                (!requester_is_ik && want_sub_cls >= 0 && cb.sub_cls == want_sub_cls)) {
+                                info.ckv_has_excl = true;
+                                ++info.ckv_excl_chunks;
+                            }
+                        }
+                    }
+                    const KvVmmBuf& ib = kv_vmm_ik[(size_t) o2][sj][dev_i];
+                    for (CUmemGenericAllocationHandle h : ib.chunks) {
+                        info.ik_has_any = true;
+                        if (kv_vmm_ref_count(dev_i, h) <= 1u) info.ik_has_excl = true;
+                    }
+                    if (ib.sub_page >= 0) {
+                        info.ik_has_any = true;
+                        if (dp.ik_sub_arena.page_is_exclusive(ib.sub_page) ||
+                            (requester_is_ik && want_sub_cls >= 0 && ib.sub_cls == want_sub_cls)) {
+                            info.ik_has_excl = true;
+                        }
+                    }
+                }
+            }
+            infos.push_back(info);
+        }
+        return strata::ds4::s66::pick_hisparse_evict_victim(
+            infos, self_s, requester_is_ik, kv_hisparse_toks > 0,
+            strata::ds4::s66::hisparse_active_ckv_evict_enabled(),
+            guard != nullptr ? guard->tried_ckv : nullptr,
+            guard != nullptr ? guard->tried_full : nullptr);
+    }
+
+
+    // Copy logical rows [row_start, row_start + row_count) from conversation `src_seq`
+    // (seamlessly spanning shared_pfx + private suffix) into `dst`.
+    bool copy_seq_kv_row_range(int src_seq, size_t j, size_t di, bool is_ik, uint8_t* dst, bool dst_host,
+                               int64_t row_start, int64_t row_count, cudaStream_t st, std::string& err) {
+        if (row_count <= 0 || dst == nullptr) return true;
         const Src& sr = srcs[j];
         const size_t rb = is_ik ? ik_rb() : ckv_rb();
-        const int64_t pfx_r = std::min<int64_t>(rows, seq_pfx_rows(src_seq, sr.ratio));
+        const int64_t src_pfx_r = seq_pfx_rows(src_seq, sr.ratio);
+        const auto plan = strata::ds4::s66::plan_logical_row_range(row_start, row_count, src_pfx_r);
         const uint8_t* pfx_ptr = is_ik ? seq_pfx_ik(src_seq, (int) j, di) : seq_pfx_ckv(src_seq, (int) j, di);
         const SeqState& S = sqs[(size_t) src_seq];
         const uint8_t* sfx_ptr = is_ik ? S.ik[j][di] : S.ckv[j][di];
-        if (pfx_r > 0) {
+        if (plan.pfx_count > 0) {
             if (pfx_ptr == nullptr) {
-                err = "copy_seq_kv_rows: missing shared prefix buffer";
+                err = "copy_seq_kv_row_range: missing shared prefix buffer";
                 return false;
             }
             const cudaMemcpyKind k_pfx = dst_host ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice;
-            if (cudaMemcpyAsync(dst, pfx_ptr, (size_t) pfx_r * rb, k_pfx, st) != cudaSuccess) {
+            if (cudaMemcpyAsync(dst, pfx_ptr + (size_t) plan.pfx_start * rb,
+                                (size_t) plan.pfx_count * rb, k_pfx, st) != cudaSuccess) {
                 (void) cudaGetLastError();
-                err = "copy_seq_kv_rows: prefix copy failed";
+                err = "copy_seq_kv_row_range: prefix copy failed";
                 return false;
             }
         }
-        const int64_t sfx_r = rows - pfx_r;
-        if (sfx_r > 0) {
+        if (plan.sfx_count > 0) {
             if (sfx_ptr == nullptr) {
-                err = "copy_seq_kv_rows: missing suffix buffer";
+                err = "copy_seq_kv_row_range: missing suffix buffer";
                 return false;
             }
             const bool src_host = kv_buf_spilled(src_seq, j, di, is_ik);
             const cudaMemcpyKind k_sfx = src_host
                                              ? (dst_host ? cudaMemcpyHostToHost : cudaMemcpyHostToDevice)
                                              : (dst_host ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice);
-            if (cudaMemcpyAsync(dst + (size_t) pfx_r * rb, sfx_ptr, (size_t) sfx_r * rb, k_sfx, st) != cudaSuccess) {
+            if (cudaMemcpyAsync(dst + (size_t) plan.pfx_count * rb, sfx_ptr + (size_t) plan.sfx_start * rb,
+                                (size_t) plan.sfx_count * rb, k_sfx, st) != cudaSuccess) {
                 (void) cudaGetLastError();
-                err = "copy_seq_kv_rows: suffix copy failed";
+                err = "copy_seq_kv_row_range: suffix copy failed";
                 return false;
             }
         }
         return true;
+    }
+
+    // Copy logical rows [0, rows) from conversation `src_seq` (seamlessly spanning shared_pfx + private suffix) into `dst`.
+    bool copy_seq_kv_rows(int src_seq, size_t j, size_t di, bool is_ik, uint8_t* dst, bool dst_host,
+                          int64_t rows, cudaStream_t st, std::string& err) {
+        return copy_seq_kv_row_range(src_seq, j, di, is_ik, dst, dst_host, 0, rows, st, err);
     }
 
     // Materialize a slot's shared_pfx [0, keep_pos) back into its private buffer (used if restore() rewinds < pfx_pos).
@@ -13933,6 +14098,18 @@ struct Model::Impl {
         const int64_t target_pos = std::max<int64_t>(need_pos, live_pos + kWin);
         const int64_t pfx_pos = q.pfx_pos;
 
+        const size_t open_slots = kv_vmm_open_slot_count();
+        bool any_other_ik_sp = false;
+        if (kv_hisparse_toks > 0) {
+            for (int o2 = 0; o2 < (int) sqs.size(); ++o2) {
+                if (o2 == s || !kv_slot_spilled[(size_t) o2]) continue;
+                const bool cl = (size_t) o2 < seq_closed.size() && seq_closed[(size_t) o2];
+                if (!cl && seq_pos(o2) > 0) {
+                    any_other_ik_sp = true;
+                    break;
+                }
+            }
+        }
         std::vector<size_t> owner_dis;
         std::vector<strata::ds4::s23::DevVmmBudget> budgets;
         owner_dis.reserve(devs.size());
@@ -13945,6 +14122,7 @@ struct Model::Impl {
             b.avail_chunks = kv_vmm_avail_chunks(di);
             b.ik_reserved_chunks = dp.ik_reserved_chunks;
             b.ik_used_chunks = dp.ik_ref.size();
+            b.ik_dynamic_floor_chunks = kv_vmm_ik_dynamic_floor(di, open_slots);
             for (size_t j = 0; j < srcs.size(); ++j) {
                 const KvVmmBuf& cb = kv_vmm_ckv[(size_t) s][j][di];
                 if (cb.va != 0 && cb.host_spill != nullptr) {
@@ -13962,7 +14140,7 @@ struct Model::Impl {
         const auto act = strata::ds4::s23::plan_vmm_promote(
             slot_sp, ckv_sp, kv_hisparse_toks > 0, kv_pool_host_mode, budgets,
             strata::ds4::s23::vmm_promote_headroom_chunks(), delta_ticks,
-            strata::ds4::s23::vmm_promote_cooldown_ticks());
+            strata::ds4::s23::vmm_promote_cooldown_ticks(), any_other_ik_sp);
         if (act == strata::ds4::s23::PromoteAction::kNone) return false;
 
         const bool do_ckv = (act == strata::ds4::s23::PromoteAction::kPromoteFull);
@@ -14144,11 +14322,31 @@ struct Model::Impl {
         std::vector<bool> touched(devs.size(), false);
         std::vector<bool> promo_synced(devs.size(), false);
         bool promoted_any = false;
+        const size_t open_slots = kv_vmm_open_slot_count();
         auto ensure_synced = [&](size_t di) {
             if (!promo_synced[di]) {
                 kv_sync_dev(di);
                 promo_synced[di] = true;
             }
+        };
+        auto evict_one_for_buf = [&](size_t di, bool is_ik, int want_sub_cls,
+                                     strata::ds4::vram_s17::HiSparseEvictGuard& evict_g, bool& out_ok) -> bool {
+            out_ok = true;
+            const auto dec = kv_pick_hisparse_victim(di, active_mask, s, is_ik, want_sub_cls, &evict_g);
+            if (dec.victim < 0 || !evict_g.allow(dec.victim, dec.ckv_only)) return false;
+            int64_t vp = 0;
+            if (dec.tier == strata::ds4::s66::EvictTier::kSelfCkvOnly) {
+                vp = need_pos;
+            } else {
+                vp = parked ? sqs[(size_t) dec.victim].pos : seq_pos(dec.victim);
+                if (dec.tier == strata::ds4::s66::EvictTier::kActiveCkvOnly) vp += kWin;
+            }
+            const char* why = nullptr;
+            if (dec.tier == strata::ds4::s66::EvictTier::kActiveCkvOnly) why = "active ik-first";
+            else if (dec.tier == strata::ds4::s66::EvictTier::kSelfCkvOnly) why = "self ik-first";
+            out_ok = dec.ckv_only ? kv_vmm_spill_ckv_only(dec.victim, vp, err, why)
+                                  : kv_vmm_spill_slot(dec.victim, vp, err);
+            return out_ok;
         };
         auto cow_unshare_buf = [&](size_t di, KvVmmBuf& b) -> bool {
             if (!buf_has_shared_writable(di, b)) return true;
@@ -14164,16 +14362,17 @@ struct Model::Impl {
                 const CUmemGenericAllocationHandle h_old = b.chunks[idx];
                 if (kv_vmm_ref_count(di, h_old) <= 1u) continue;
                 const bool hs_ckv = !b.is_ik && kv_hisparse_toks > 0;
-                if (kv_vmm_avail_chunks(di) == 0u || !kv_vmm_ckv_allowed(di, b.is_ik)) trim_others();
+                if (kv_vmm_avail_chunks(di) == 0u || !kv_vmm_ckv_allowed(di, b.is_ik, open_slots)) trim_others();
                 strata::ds4::vram_s17::HiSparseEvictGuard evict_g(sqs.size());
-                while (kv_vmm_avail_chunks(di) == 0u || !kv_vmm_ckv_allowed(di, b.is_ik)) {
-                    const int vic = kv_pick_spill_victim(di, active_mask, s, -1, hs_ckv);
-                    if (!evict_g.allow(vic, hs_ckv)) break;
-                    const int64_t vp = parked ? sqs[(size_t) vic].pos : seq_pos(vic);
-                    if (!(hs_ckv ? kv_vmm_spill_ckv_only(vic, vp, err) : kv_vmm_spill_slot(vic, vp, err))) return false;
+                while (kv_vmm_avail_chunks(di) == 0u || !kv_vmm_ckv_allowed(di, b.is_ik, open_slots)) {
+                    bool eok = true;
+                    if (!evict_one_for_buf(di, b.is_ik, -1, evict_g, eok)) {
+                        if (!eok) return false;
+                        break;
+                    }
                 }
                 CUmemGenericAllocationHandle h_new = 0;
-                const int acq = (kv_vmm_avail_chunks(di) > 0u && kv_vmm_ckv_allowed(di, b.is_ik))
+                const int acq = (kv_vmm_avail_chunks(di) > 0u && kv_vmm_ckv_allowed(di, b.is_ik, open_slots))
                                     ? kv_vmm_acquire_chunk(di, h_new, err) : 0;
                 if (acq < 0) return false;
                 if (acq == 0) {
@@ -14252,18 +14451,19 @@ struct Model::Impl {
                     int np = -1, ns = -1;
                     uint8_t* nptr = nullptr;
                     const bool hs_ckv = !b.is_ik && kv_hisparse_toks > 0;
-                    int rc = kv_vmm_sub_try_alloc(di, want_cls, b.is_ik, np, ns, nptr, err, kv_vmm_ckv_allowed(di, b.is_ik));
+                    int rc = kv_vmm_sub_try_alloc(di, want_cls, b.is_ik, np, ns, nptr, err, kv_vmm_ckv_allowed(di, b.is_ik, open_slots));
                     if (rc == 0) {
                         trim_others();
-                        rc = kv_vmm_sub_try_alloc(di, want_cls, b.is_ik, np, ns, nptr, err, kv_vmm_ckv_allowed(di, b.is_ik));
+                        rc = kv_vmm_sub_try_alloc(di, want_cls, b.is_ik, np, ns, nptr, err, kv_vmm_ckv_allowed(di, b.is_ik, open_slots));
                     }
                     strata::ds4::vram_s17::HiSparseEvictGuard evict_g(sqs.size());
                     while (rc == 0) {
-                        const int vic = kv_pick_spill_victim(di, active_mask, s, want_cls, hs_ckv);
-                        if (!evict_g.allow(vic, hs_ckv)) break;
-                        const int64_t vp = parked ? sqs[(size_t) vic].pos : seq_pos(vic);
-                        if (!(hs_ckv ? kv_vmm_spill_ckv_only(vic, vp, err) : kv_vmm_spill_slot(vic, vp, err))) return false;
-                        rc = kv_vmm_sub_try_alloc(di, want_cls, b.is_ik, np, ns, nptr, err, kv_vmm_ckv_allowed(di, b.is_ik));
+                        bool eok = true;
+                        if (!evict_one_for_buf(di, b.is_ik, want_cls, evict_g, eok)) {
+                            if (!eok) return false;
+                            break;
+                        }
+                        rc = kv_vmm_sub_try_alloc(di, want_cls, b.is_ik, np, ns, nptr, err, kv_vmm_ckv_allowed(di, b.is_ik, open_slots));
                     }
                     if (rc < 0) return false;
                     if (rc == 0) {
@@ -14351,7 +14551,7 @@ struct Model::Impl {
                     batch.clear();
                 };
                 while (b.chunks.size() + batch.size() < want) {
-                    if (kv_vmm_avail_chunks(di) == 0u || !kv_vmm_ckv_allowed(di, b.is_ik)) {
+                    if (kv_vmm_avail_chunks(di) == 0u || !kv_vmm_ckv_allowed(di, b.is_ik, open_slots)) {
                         if (!batch.empty()) {
                             if (!kv_vmm_map_chunks_batch(di, b, batch, err)) { return_batch(); return false; }
                             batch.clear();
@@ -14360,19 +14560,20 @@ struct Model::Impl {
                         trim_others();
                     }
                     strata::ds4::vram_s17::HiSparseEvictGuard evict_g(sqs.size());
-                    while (kv_vmm_avail_chunks(di) == 0u || !kv_vmm_ckv_allowed(di, b.is_ik)) {
+                    while (kv_vmm_avail_chunks(di) == 0u || !kv_vmm_ckv_allowed(di, b.is_ik, open_slots)) {
                         if (!batch.empty()) {
                             if (!kv_vmm_map_chunks_batch(di, b, batch, err)) { return_batch(); return false; }
                             batch.clear();
                             touched[di] = true;
                         }
-                        const int vic = kv_pick_spill_victim(di, active_mask, s, -1, hs_ckv);
-                        if (!evict_g.allow(vic, hs_ckv)) break;
-                        const int64_t vp = parked ? sqs[(size_t) vic].pos : seq_pos(vic);
-                        if (!(hs_ckv ? kv_vmm_spill_ckv_only(vic, vp, err) : kv_vmm_spill_slot(vic, vp, err))) return false;
+                        bool eok = true;
+                        if (!evict_one_for_buf(di, b.is_ik, -1, evict_g, eok)) {
+                            if (!eok) { return_batch(); return false; }
+                            break;
+                        }
                     }
                     CUmemGenericAllocationHandle h = 0;
-                    const int acq = (kv_vmm_avail_chunks(di) > 0u && kv_vmm_ckv_allowed(di, b.is_ik))
+                    const int acq = (kv_vmm_avail_chunks(di) > 0u && kv_vmm_ckv_allowed(di, b.is_ik, open_slots))
                                         ? kv_vmm_acquire_chunk(di, h, err) : 0;
                     if (acq < 0) { return_batch(); return false; }
                     if (acq == 0) {
@@ -14422,13 +14623,27 @@ struct Model::Impl {
             }
             return true;
         };
-        for (size_t j = 0; j < srcs.size(); ++j)
-            for (size_t di = 0; di < devs.size(); ++di) {
-                if (!grow_buf(di, kv_vmm_ckv[(size_t) s][j][di], qs.ckv[j][di], srcs[j].ckv[di])) return false;
-                if (kv_slot_spilled[(size_t) s]) { kv_mirror_slot(s); return true; }
-                if (!grow_buf(di, kv_vmm_ik[(size_t) s][j][di], qs.ik[j][di], srcs[j].ik[di])) return false;
-                if (kv_slot_spilled[(size_t) s]) { kv_mirror_slot(s); return true; }
-            }
+        if (kv_hisparse_toks > 0) {
+            // Wave S66-B1: Under HiSparse, grow all ik buffers BEFORE c_KV so a slot's own c_KV never starves its ik.
+            for (size_t j = 0; j < srcs.size(); ++j)
+                for (size_t di = 0; di < devs.size(); ++di) {
+                    if (!grow_buf(di, kv_vmm_ik[(size_t) s][j][di], qs.ik[j][di], srcs[j].ik[di])) return false;
+                    if (kv_slot_spilled[(size_t) s]) { kv_mirror_slot(s); return true; }
+                }
+            for (size_t j = 0; j < srcs.size() && !kv_ckv_spilled[(size_t) s]; ++j)
+                for (size_t di = 0; di < devs.size() && !kv_ckv_spilled[(size_t) s]; ++di) {
+                    if (!grow_buf(di, kv_vmm_ckv[(size_t) s][j][di], qs.ckv[j][di], srcs[j].ckv[di])) return false;
+                    if (kv_slot_spilled[(size_t) s]) { kv_mirror_slot(s); return true; }
+                }
+        } else {
+            for (size_t j = 0; j < srcs.size(); ++j)
+                for (size_t di = 0; di < devs.size(); ++di) {
+                    if (!grow_buf(di, kv_vmm_ckv[(size_t) s][j][di], qs.ckv[j][di], srcs[j].ckv[di])) return false;
+                    if (kv_slot_spilled[(size_t) s]) { kv_mirror_slot(s); return true; }
+                    if (!grow_buf(di, kv_vmm_ik[(size_t) s][j][di], qs.ik[j][di], srcs[j].ik[di])) return false;
+                    if (kv_slot_spilled[(size_t) s]) { kv_mirror_slot(s); return true; }
+                }
+        }
         kv_mirror_slot(s);
         for (size_t di = 0; di < devs.size(); ++di)
             if (touched[di] && (sync_new || promoted_any || (di < kv_vmm_peer.size() && kv_vmm_peer[di] >= 0))) {
@@ -15077,6 +15292,15 @@ struct Model::Impl {
         return false;
 #endif
     }
+    bool kv_ik_is_spilled(int s) const {
+#if STRATA_DS4_HAS_VMM
+        if (!kv_pool_on || s < 0 || (size_t) s >= kv_slot_spilled.size()) return false;
+        return kv_slot_spilled[(size_t) s];
+#else
+        (void) s;
+        return false;
+#endif
+    }
     int kv_min_avail_pct() const {
 #if STRATA_DS4_HAS_VMM
         if (!kv_pool_on || kv_pool_host_mode) return 100;
@@ -15097,6 +15321,9 @@ struct Model::Impl {
     int64_t seq_pos(int s) const { return sqs.empty() || (s == sq_bound && !sq_parked) ? pos : sqs[(size_t) s].pos; }
     const std::vector<int32_t>& seq_tokens(int s) const {
         return sqs.empty() || (s == sq_bound && !sq_parked) ? toks : sqs[(size_t) s].toks;
+    }
+    const std::vector<int32_t>& seq_ctoks(int s) const {
+        return sqs.empty() || (s == sq_bound && !sq_parked) ? ctoks : sqs[(size_t) s].ctoks;
     }
 
     int64_t seq_clonable_prefix(int src_seq, int64_t limit) const {
@@ -15123,6 +15350,13 @@ struct Model::Impl {
         const std::vector<Check>& mks = is_b ? mk : sqs[(size_t) src_seq].mk;
         for (int i = 0; i < 3; ++i) try_ck(cks[i]);
         for (const Check& c : mks) try_ck(c);
+#if STRATA_DS4_HAS_VMM
+        if (kv_pool_on) {
+            const auto& sp = sqs[(size_t) src_seq].shared_pfx;
+            const int64_t s_pfx = sqs[(size_t) src_seq].pfx_pos;
+            if (sp && !sp->released && sp->pfx_ck.pos > 0 && sp->pfx_ck.pos == s_pfx) try_ck(sp->pfx_ck);
+        }
+#endif
         return best;
     }
 
@@ -15148,6 +15382,12 @@ struct Model::Impl {
         };
         for (int i = 0; i < 3; ++i) try_ck(S.ck[i]);
         for (const Check& c : S.mk) try_ck(c);
+#if STRATA_DS4_HAS_VMM
+        if (kv_pool_on && S.shared_pfx && !S.shared_pfx->released &&
+            S.shared_pfx->pfx_ck.pos > 0 && S.shared_pfx->pfx_ck.pos == S.pfx_pos) {
+            try_ck(S.shared_pfx->pfx_ck);
+        }
+#endif
         const bool use_ck = best_ck != nullptr && best_ck->pos >= live_pos;
         const int64_t n_pos = use_ck ? best_ck->pos : live_pos;
         if (n_pos <= 0) return 0;
@@ -15262,11 +15502,42 @@ struct Model::Impl {
         bool did_cow = false;
         bool did_split = false;
         bool split_reused = false;
+        bool split_reused_sfx = false;
         bool split_migrated_leader = false;
         size_t split_chunks_alloc = 0;
         size_t split_bytes_packed = 0;
+        size_t split_sfx_copied_bytes = 0;
+        int64_t split_attached_pfx_pos = 0;
 #if STRATA_DS4_HAS_VMM
         if (kv_pool_on) {
+            // Resolve any reusable SharedKvPrefix BEFORE kv_trim(sq_bound, 0) so even if sq_bound
+            // happened to be the last holder of a matching registered prefix, it stays alive!
+            SharedPfxGuard reuse_guard{*this, nullptr};
+            int64_t reuse_pfx_pos = 0;
+            if (prefix_cow_on && prefix_split_on && !kv_pool_host_mode) {
+                SeqState& Smut0 = sqs[(size_t) src_seq];
+                if (Smut0.shared_pfx && !Smut0.shared_pfx->released && Smut0.pfx_pos > 0) {
+                    reuse_guard.sp = Smut0.shared_pfx;
+                    reuse_pfx_pos = Smut0.pfx_pos;
+                } else {
+                    auto exp = Smut0.exported_pfx.lock();
+                    if (exp && !exp->released && Smut0.exported_pfx_pos > 0) {
+                        reuse_guard.sp = std::move(exp);
+                        reuse_pfx_pos = Smut0.exported_pfx_pos;
+                    }
+                }
+                if (!reuse_guard.sp) {
+                    const int64_t s_text_lim = strata::ds4::s66::first_img_in_ctoks(S.ctoks, n_pos);
+                    int64_t reg_pos = 0;
+                    auto reg_sp = shared_pfx_find_match(
+                        S.toks.data(), s_text_lim, strata::ds4::s66::l2_keep_prefix_min_tok(), reg_pos);
+                    if (reg_sp && reg_pos > 0) {
+                        reuse_guard.sp = std::move(reg_sp);
+                        reuse_pfx_pos = reg_pos;
+                    }
+                }
+            }
+
             kv_trim(sq_bound, 0, /*allow_zero_s0=*/true);
             SeqState& Q = sqs[(size_t) sq_bound];
             SeqState& Smut = sqs[(size_t) src_seq];
@@ -15280,24 +15551,78 @@ struct Model::Impl {
             amask.set(sq_bound);
             amask.set(src_seq);
 
-            // Fast-path: Row-exact immutable SharedKvPrefix (DS4_PREFIX_SPLIT=1).
-            // Eliminates per-slot 2 MiB VMM partial-tail copies; clones 2..N copy 0 B and allocate 0 chunks!
-            if (prefix_cow_on && prefix_split_on && !kv_pool_host_mode) {
-                std::shared_ptr<SharedKvPrefix> sp;
-                if (Smut.shared_pfx && !Smut.shared_pfx->released && n_pos <= Smut.pfx_pos) {
-                    sp = Smut.shared_pfx;
-                    split_reused = true;
-                } else {
-                    auto exp = Smut.exported_pfx.lock();
-                    if (exp && !exp->released && n_pos <= Smut.exported_pfx_pos) {
-                        sp = exp;
-                        split_reused = true;
+            auto attach_reuse_with_suffix = [&](std::shared_ptr<SharedKvPrefix>& sp_in, int64_t sp_pos) -> bool {
+                if (!sp_in || sp_in->released || sp_pos <= 0 || sp_pos >= n_pos) return false;
+                Q.shared_pfx = std::move(sp_in);
+                Q.pfx_pos = sp_pos;
+                bool any_sfx = false;
+                for (size_t j = 0; j < srcs.size(); ++j) {
+                    const int R = std::max(1, srcs[j].ratio);
+                    if ((n_pos / R) > strata::ds4::split_kv_pfx_rows(sp_pos, R)) {
+                        any_sfx = true;
+                        break;
                     }
                 }
-                if (sp) {
-                    Q.shared_pfx = sp;
+                size_t copied_sfx_b = 0;
+                if (any_sfx) {
+                    if (!kv_ensure(sq_bound, n_pos + kWin, amask, /*parked=*/false, err, /*sync_new=*/true)) {
+                        return false;
+                    }
+                    for (size_t j = 0; j < srcs.size(); ++j) {
+                        const Src& sr = srcs[j];
+                        const int R = std::max(1, sr.ratio);
+                        const int64_t pfx_r = strata::ds4::split_kv_pfx_rows(sp_pos, R);
+                        const int64_t tot_r = n_pos / R;
+                        const int64_t sfx_r = tot_r - pfx_r;
+                        if (sfx_r <= 0) continue;
+                        for (size_t di = 0; di < devs.size(); ++di) {
+                            if (kv_vmm_slave(di)) continue;
+                            if (sr.ckv[di] == nullptr && sr.ik[di] == nullptr) continue;
+                            Dev& d = devs[di];
+                            cudaSetDevice(d.id);
+                            const bool dh_c = kv_buf_spilled(sq_bound, j, di, false);
+                            const bool dh_i = kv_buf_spilled(sq_bound, j, di, true);
+                            if (sr.ckv[di] != nullptr) {
+                                if (!copy_seq_kv_row_range(src_seq, j, di, false, sr.ckv[di], dh_c, pfx_r, sfx_r, d.st, err))
+                                    return false;
+                                copied_sfx_b += (size_t) sfx_r * ckv_rb();
+                            }
+                            if (sr.ik[di] != nullptr) {
+                                if (!copy_seq_kv_row_range(src_seq, j, di, true, sr.ik[di], dh_i, pfx_r, sfx_r, d.st, err))
+                                    return false;
+                                copied_sfx_b += (size_t) sfx_r * ik_rb();
+                            }
+                        }
+                    }
+                }
+                did_split = true;
+                split_reused = true;
+                split_reused_sfx = true;
+                split_sfx_copied_bytes = copied_sfx_b;
+                split_attached_pfx_pos = sp_pos;
+                return true;
+            };
+
+            // Fast-path: Row-exact immutable SharedKvPrefix (DS4_PREFIX_SPLIT=1).
+            // Eliminates per-slot 2 MiB VMM partial-tail copies; clones 2..N copy 0 B and allocate 0 chunks!
+            // Wave S66: When n_pos exceeds an existing SharedKvPrefix by a small delta (<= DS4_PREFIX_SPLIT_REUSE_DELTA
+            // or >= DS4_PREFIX_SPLIT_REUSE_PCT%), attach zero-copy at sp_pos and copy only the tiny suffix [sp_pos, n_pos)
+            // so we avoid duplicating 44+ MiB and keep identical k_rows.pfx pointers for candunion/regkey!
+            if (prefix_cow_on && prefix_split_on && !kv_pool_host_mode) {
+                const auto reuse_plan = reuse_guard.sp
+                    ? strata::ds4::s66::plan_split_prefix_reuse(
+                          n_pos, reuse_pfx_pos,
+                          strata::ds4::s66::prefix_split_reuse_delta(),
+                          strata::ds4::s66::prefix_split_reuse_min_pct())
+                    : strata::ds4::s66::SplitReusePlan::PackNew;
+                if (reuse_guard.sp && reuse_plan == strata::ds4::s66::SplitReusePlan::ExactAttach) {
+                    Q.shared_pfx = std::move(reuse_guard.sp);
                     Q.pfx_pos = n_pos;
                     did_split = true;
+                    split_reused = true;
+                    split_attached_pfx_pos = n_pos;
+                } else if (reuse_guard.sp && reuse_plan == strata::ds4::s66::SplitReusePlan::ReuseWithSuffix) {
+                    if (!attach_reuse_with_suffix(reuse_guard.sp, reuse_pfx_pos)) return fail_clean();
                 } else {
                     // Pack [0, n_pos / ratio) across all sources per device tightly at 256B alignment.
                     auto cand_sp = std::make_shared<SharedKvPrefix>();
@@ -15332,7 +15657,8 @@ struct Model::Impl {
                             if (kv_hisparse_toks > 0) {
                                 return strata::ds4::vram_s17::hisparse_can_take_mixed(
                                     kv_vmm_avail_chunks(di), need_chunks, need_ik_chunks,
-                                    dp.ik_reserved_chunks, dp.ik_ref.size());
+                                    dp.ik_reserved_chunks, dp.ik_ref.size(),
+                                    kv_vmm_ik_dynamic_floor(di));
                             }
                             return kv_vmm_avail_chunks(di) >= need_chunks;
                         };
@@ -15426,11 +15752,20 @@ struct Model::Impl {
                                 cand_sp->ckv[j][di] = cand_sp->ckv[j][own];
                                 if (!tp_idx0_grp(devs[di].grp)) cand_sp->ik[j][di] = cand_sp->ik[j][own];
                             }
+                        cand_sp->has_pics = (strata::ds4::s66::first_img_in_ctoks(S.ctoks, n_pos) < n_pos);
+                        if (!cand_sp->has_pics && (int64_t) S.toks.size() >= n_pos) {
+                            cand_sp->tokens.assign(S.toks.begin(), S.toks.begin() + (size_t) n_pos);
+                        }
+                        if (use_ck && best_ck != nullptr && best_ck->pos == n_pos && best_ck->win.size() == L.size()) {
+                            cand_sp->pfx_ck = *best_ck;
+                        }
+                        shared_pfx_register(cand_sp);
                         Q.shared_pfx = cand_sp;
                         Q.pfx_pos = n_pos;
                         Smut.exported_pfx = cand_sp;
                         Smut.exported_pfx_pos = n_pos;
                         did_split = true;
+                        split_attached_pfx_pos = n_pos;
                         split_chunks_alloc = cand_sp->total_chunks;
                         split_bytes_packed = cand_sp->total_bytes;
 
@@ -15566,6 +15901,11 @@ struct Model::Impl {
                     } else {
                         err.clear();
                         kv_release_shared_pfx(cand_sp);
+                        // VRAM too tight to pack a brand-new SharedKvPrefix of length n_pos:
+                        // fall back to reusing the shorter live SharedKvPrefix + private suffix if available!
+                        if (reuse_guard.sp && reuse_pfx_pos > 0 && reuse_pfx_pos < n_pos) {
+                            if (!attach_reuse_with_suffix(reuse_guard.sp, reuse_pfx_pos)) return fail_clean();
+                        }
                     }
                 }
             }
@@ -15573,7 +15913,7 @@ struct Model::Impl {
             if (did_split) {
                 // Zero-copy split prefix attached; release any pre-mapped suffix chunks (e.g. non-lazy --parallel <=4)
                 // so suffix allocates lazily on first write via the sub-chunk arena.
-                kv_trim(sq_bound, n_pos);
+                if (!split_reused_sfx) kv_trim(sq_bound, n_pos);
             } else if (prefix_cow_on && !kv_slot_spilled[(size_t) src_seq] && !kv_ckv_spilled[(size_t) src_seq] && !kv_pool_host_mode && Smut.pfx_pos == 0) {
                 did_cow = true;
                 std::vector<uint8_t> synced(devs.size(), 1);   // streams already synced above
@@ -15736,7 +16076,12 @@ struct Model::Impl {
             static int split_logs = 0;
             if (split_logs < 16) {
                 ++split_logs;
-                if (split_reused) {
+                if (split_reused && split_reused_sfx) {
+                    std::fprintf(stderr,
+                                 "ds4: prefix split (DS4_PREFIX_SPLIT=1): seq %d -> seq %d (%lld tok): zero-copy shared prefix %lld tok + %.2f KiB suffix (0 chunks)\n",
+                                 src_seq, sq_bound, (long long) n_pos, (long long) split_attached_pfx_pos,
+                                 (double) split_sfx_copied_bytes / 1024.0);
+                } else if (split_reused) {
                     std::fprintf(stderr,
                                  "ds4: prefix split (DS4_PREFIX_SPLIT=1): seq %d -> seq %d (%lld tok): zero-copy shared prefix attached (0 B copied, 0 chunks)\n",
                                  src_seq, sq_bound, (long long) n_pos);
@@ -16543,7 +16888,217 @@ struct Model::Impl {
         wrote = true;
         const bool bypass_pre_sync = strata::ds4::s33::can_bypass_pre_restore_sync(
             use_dma, sq_bound, active_seqs, strata::ds4::s33::l2_restore_async_enabled());
+        int64_t l2_attach_pfx_pos = 0;
+        bool l2_promoted_pfx = false;
+        size_t l2_promoted_chunks = 0;
+        size_t l2_promoted_bytes = 0;
+        size_t l2_pfx_skipped_bytes = 0;
+#if STRATA_DS4_HAS_VMM
+        static const bool l2_prefix_split_on = [] {
+            const char* v = std::getenv("DS4_PREFIX_SPLIT");
+            if (v == nullptr) v = std::getenv("STRATA_DS4_PREFIX_SPLIT");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        const bool l2_keep_pfx = kv_pool_on && !kv_pool_host_mode && !sqs.empty() &&
+                                 l2_prefix_split_on && strata::ds4::s66::l2_keep_prefix_enabled();
+        // Path A: Lock any matching live SharedKvPrefix BEFORE kv_trim(sq_bound, 0) so even if
+        // sq_bound was its last holder, it survives trimming and re-attaches zero-copy!
+        SharedPfxGuard l2_pfx_guard{*this, nullptr};
+        const int64_t l2_text_lim = strata::ds4::s66::first_pic_start(got_pics, n_pos);
+        if (l2_keep_pfx && l2_text_lim >= 16) {
+            l2_pfx_guard.sp = shared_pfx_find_match(
+                toks_in.data(), l2_text_lim, strata::ds4::s66::l2_keep_prefix_min_tok(), l2_attach_pfx_pos);
+        }
+#endif
         if (kv_pool_on) kv_trim(sq_bound, 0, /*allow_zero_s0=*/true);
+#if STRATA_DS4_HAS_VMM
+        // Path B (cold L2/L3 restore when no live SharedKvPrefix exists yet): if another resident
+        // slot shares a long text-only prefix >= DS4_L2_SPLIT_MIN_TOK, pack that prefix directly
+        // from the restoring L2/L3 host buffer into a new SharedKvPrefix so slots 2..N re-attach
+        // zero-copy with identical k_rows.pfx pointers (enabling candunion/regkey after restarts!).
+        if (l2_keep_pfx && !l2_pfx_guard.sp) {
+            const int64_t split_min = strata::ds4::s66::l2_split_promote_min_tok();
+            if (split_min > 0 && l2_text_lim >= split_min) {
+                int64_t best_peer_lcp = 0;
+                for (int o = 0; o < (int) sqs.size(); ++o) {
+                    if (o == sq_bound) continue;
+                    const auto& ot = seq_tokens(o);
+                    if ((int64_t) ot.size() < split_min) continue;
+                    const auto& oct = seq_ctoks(o);
+                    const int64_t lcp = strata::ds4::s66::token_lcp_text_only(
+                        toks_in.data(), toks_in.size(),
+                        ot.data(), ot.size(),
+                        oct.empty() ? nullptr : oct.data(), oct.size(),
+                        l2_text_lim);
+                    if (lcp > best_peer_lcp) best_peer_lcp = lcp;
+                }
+                if (best_peer_lcp >= split_min) {
+                    SharedPfxGuard cand_guard{*this, std::make_shared<SharedKvPrefix>()};
+                    auto& cand_sp = cand_guard.sp;
+                    cand_sp->pfx_pos = best_peer_lcp;
+                    cand_sp->ckv.assign(srcs.size(), std::vector<uint8_t*>(devs.size(), nullptr));
+                    cand_sp->ik.assign(srcs.size(), std::vector<uint8_t*>(devs.size(), nullptr));
+                    cand_sp->dev_va.assign(devs.size(), 0);
+                    cand_sp->dev_va_bytes.assign(devs.size(), 0);
+                    cand_sp->dev_chunks.assign(devs.size(), {});
+                    cand_sp->dev_ik_chunks.assign(devs.size(), {});
+                    const strata::ds4::vmm::Api& a = strata::ds4::vmm::api();
+                    auto trim_idle_others = [&]() {
+                        for (int o2 = 0; o2 < (int) sqs.size(); ++o2) {
+                            if (o2 == sq_bound || keep_mask.test(o2)) continue;
+                            kv_trim(o2, seq_pos(o2));
+                        }
+                    };
+                    bool pack_ok = true;
+                    std::string pack_err;
+                    std::vector<bool> pack_dev_busy(devs.size(), false);
+                    for (size_t di = 0; di < devs.size() && pack_ok; ++di) {
+                        if (kv_vmm_slave(di)) continue;
+                        KvVmmDevPool& dp = kv_vmm_devs[di];
+                        const size_t gran = dp.gran;
+                        std::vector<size_t> req_bytes(srcs.size() * 2, 0u);
+                        for (size_t j = 0; j < srcs.size(); ++j) {
+                            const int64_t pfx_r = best_peer_lcp / std::max(1, srcs[j].ratio);
+                            if (pfx_r <= 0) continue;
+                            if (kv_vmm_ckv[(size_t) sq_bound][j][di].va != 0) req_bytes[2 * j] = (size_t) pfx_r * ckv_rb();
+                            if (kv_vmm_ik[(size_t) sq_bound][j][di].va != 0) req_bytes[2 * j + 1] = (size_t) pfx_r * ik_rb();
+                        }
+                        std::vector<size_t> offs;
+                        size_t need_chunks = 0;
+                        const size_t va_b = strata::ds4::pack_prefix_layout(req_bytes, gran, offs, need_chunks);
+                        if (need_chunks == 0) continue;
+                        std::vector<uint8_t> chunk_is_ik;
+                        const size_t need_ik_chunks = strata::ds4::vram_s17::hisparse_shared_pfx_ik_chunks(
+                            req_bytes, offs, need_chunks, gran, chunk_is_ik);
+                        auto can_take_pfx = [&]() -> bool {
+                            if (kv_hisparse_toks > 0) {
+                                return strata::ds4::vram_s17::hisparse_can_take_mixed(
+                                    kv_vmm_avail_chunks(di), need_chunks, need_ik_chunks,
+                                    dp.ik_reserved_chunks, dp.ik_ref.size(),
+                                    kv_vmm_ik_dynamic_floor(di));
+                            }
+                            return kv_vmm_avail_chunks(di) >= need_chunks;
+                        };
+                        if (!can_take_pfx()) trim_idle_others();
+                        strata::ds4::vram_s17::HiSparseEvictGuard evict_g(sqs.size());
+                        while (!can_take_pfx()) {
+                            const bool try_ckv = (kv_hisparse_toks > 0);
+                            int vic = kv_pick_spill_victim(di, keep_mask, sq_bound, -1, try_ckv);
+                            bool use_ckv = try_ckv;
+                            if (vic < 0 && try_ckv && need_ik_chunks > 0u && kv_vmm_avail_chunks(di) < need_chunks) {
+                                vic = kv_pick_spill_victim(di, keep_mask, sq_bound, -1, false);
+                                use_ckv = false;
+                            }
+                            if (!evict_g.allow(vic, use_ckv)) break;
+                            if (!(use_ckv ? kv_vmm_spill_ckv_only(vic, seq_pos(vic), pack_err)
+                                          : kv_vmm_spill_slot(vic, seq_pos(vic), pack_err))) {
+                                pack_ok = false;
+                                break;
+                            }
+                        }
+                        if (!pack_ok || !can_take_pfx()) {
+                            pack_ok = false;
+                            break;
+                        }
+                        cudaSetDevice(devs[di].id);
+                        CUdeviceptr pva = 0;
+                        if (a.reserve(&pva, va_b, gran, 0, 0) != CUDA_SUCCESS) {
+                            pack_ok = false;
+                            break;
+                        }
+                        cand_sp->dev_va[di] = pva;
+                        cand_sp->dev_va_bytes[di] = va_b;
+                        size_t mapped_ci = 0;
+                        for (size_t ci = 0; ci < need_chunks; ++ci) {
+                            CUmemGenericAllocationHandle h = 0;
+                            if (kv_vmm_acquire_chunk(di, h, pack_err) != 1) {
+                                pack_ok = false;
+                                break;
+                            }
+                            if (a.map(pva + (CUdeviceptr) (ci * gran), gran, 0, h, 0) != CUDA_SUCCESS) {
+                                dp.free_chunks.push_back(h);
+                                pack_ok = false;
+                                break;
+                            }
+                            ++mapped_ci;
+                            cand_sp->dev_chunks[di].push_back(h);
+                            kv_vmm_ref_inc(di, h);
+                            if (chunk_is_ik[ci] != 0u) {
+                                cand_sp->dev_ik_chunks[di].push_back(h);
+                                kv_vmm_ik_inc(di, h);
+                            }
+                        }
+                        if (pack_ok && mapped_ci > 0 && !kv_vmm_set_access_range(di, pva, mapped_ci * gran, pack_err)) {
+                            pack_ok = false;
+                        }
+                        if (!pack_ok) break;
+                        cand_sp->total_chunks += need_chunks;
+                        const cudaStream_t pfx_s = dma_st_of(di);
+                        for (size_t j = 0; j < srcs.size() && pack_ok; ++j) {
+                            const int64_t pfx_r = best_peer_lcp / std::max(1, srcs[j].ratio);
+                            if (pfx_r <= 0) continue;
+                            const size_t full_cb = (size_t) src_r[j] * ckv_rb();
+                            const size_t soff_j = src_off[j];
+                            if (req_bytes[2 * j] > 0) {
+                                uint8_t* dst_p = (uint8_t*) pva + offs[2 * j];
+                                cand_sp->ckv[j][di] = dst_p;
+                                cand_sp->total_bytes += req_bytes[2 * j];
+                                if (cudaMemcpyAsync(dst_p, data + soff_j, req_bytes[2 * j], cudaMemcpyHostToDevice, pfx_s) != cudaSuccess) {
+                                    (void) cudaGetLastError();
+                                    pack_ok = false;
+                                } else {
+                                    pack_dev_busy[di] = true;
+                                }
+                            }
+                            if (pack_ok && req_bytes[2 * j + 1] > 0) {
+                                uint8_t* dst_p = (uint8_t*) pva + offs[2 * j + 1];
+                                cand_sp->ik[j][di] = dst_p;
+                                cand_sp->total_bytes += req_bytes[2 * j + 1];
+                                if (cudaMemcpyAsync(dst_p, data + soff_j + full_cb, req_bytes[2 * j + 1], cudaMemcpyHostToDevice, pfx_s) != cudaSuccess) {
+                                    (void) cudaGetLastError();
+                                    pack_ok = false;
+                                } else {
+                                    pack_dev_busy[di] = true;
+                                }
+                            }
+                        }
+                    }
+                    // Always drain every device with queued Path-B H2D on dma_st_of(di) BEFORE
+                    // cand_guard leaves scope (kv_sync_dev inside kv_release_shared_pfx only syncs d.st,
+                    // not d.kv_dma_st), preventing cuMemUnmap UAF on partial multi-device failure.
+                    for (size_t di = 0; di < devs.size(); ++di) {
+                        if (!pack_dev_busy[di]) continue;
+                        cudaSetDevice(devs[di].id);
+                        if (cudaStreamSynchronize(dma_st_of(di)) != cudaSuccess) {
+                            (void) cudaGetLastError();
+                            pack_ok = false;
+                        }
+                    }
+                    if (pack_ok) {
+                        for (size_t j = 0; j < srcs.size(); ++j)
+                            for (size_t di = 0; di < devs.size(); ++di) {
+                                if (!kv_vmm_slave(di)) continue;
+                                const size_t own = (size_t) kv_vmm_owner[di];
+                                cand_sp->ckv[j][di] = cand_sp->ckv[j][own];
+                                if (!tp_idx0_grp(devs[di].grp)) cand_sp->ik[j][di] = cand_sp->ik[j][own];
+                            }
+                        cand_sp->has_pics = false;
+                        cand_sp->tokens.assign(toks_in.begin(), toks_in.begin() + (size_t) best_peer_lcp);
+                        l2_promoted_pfx = true;
+                        l2_promoted_chunks = cand_sp->total_chunks;
+                        l2_promoted_bytes = cand_sp->total_bytes;
+                        l2_attach_pfx_pos = best_peer_lcp;
+                        l2_pfx_guard.sp = std::move(cand_sp);
+                    }
+                }
+            }
+        }
+        if (l2_pfx_guard.sp && l2_attach_pfx_pos > 0) {
+            SeqState& Q = sqs[(size_t) sq_bound];
+            Q.shared_pfx = std::move(l2_pfx_guard.sp);
+            Q.pfx_pos = l2_attach_pfx_pos;
+        }
+#endif
         if (n_pos > 0 && !kv_ensure(sq_bound, n_pos + kWin, keep_mask, false, err, /*sync_new=*/!bypass_pre_sync))
             return false;
         std::vector<bool> dev_busy(devs.size(), false);
@@ -16613,10 +17168,20 @@ struct Model::Impl {
 #endif
         for (size_t j = 0; j < srcs.size(); ++j) {
             const Src& s = srcs[j];
-            const uint64_t rows = src_r[j];
-            if (rows == 0) continue;
-            const size_t cb = (size_t) rows * ckv_rb(), ib = (size_t) rows * ik_rb();
+            if (src_r[j] == 0) continue;
+            const auto sl = strata::ds4::s66::plan_l2_restore_slice(n_pos, seq_pfx_pos(sq_bound), s.ratio, ckv_rb(), ik_rb());
+            if (sl.pfx_rows > 0) {
+                for (size_t di = 0; di < devs.size(); ++di) {
+                    if (kv_vmm_slave(di)) continue;
+                    if (s.ckv[di] != nullptr) l2_pfx_skipped_bytes += (size_t) sl.pfx_rows * ckv_rb();
+                    if (s.ik[di] != nullptr) l2_pfx_skipped_bytes += (size_t) sl.pfx_rows * ik_rb();
+                }
+            }
+            if (sl.sfx_rows <= 0) continue;
+            const size_t cb = sl.ckv_copy_bytes, ib = sl.ik_copy_bytes;
             const size_t soff = src_off[j];
+            const uint8_t* ckv_src_ptr = data + soff + sl.ckv_src_byte_off;
+            const uint8_t* ik_src_ptr = data + soff + sl.ik_src_byte_off;
             std::vector<bool> h2d_ready(devs.size(), false);
             for (size_t di = 0; di < devs.size(); ++di) {
                 if (kv_vmm_slave(di)) continue;
@@ -16630,8 +17195,8 @@ struct Model::Impl {
 #endif
                 if (ckv_sp && ik_sp) {
                     ensure_synced(di);
-                    if (s.ckv[di] != nullptr && cb > 0) spill_copy_jobs.push_back({s.ckv[di], data + soff, cb});
-                    if (s.ik[di] != nullptr && ib > 0) spill_copy_jobs.push_back({s.ik[di], data + soff + cb, ib});
+                    if (s.ckv[di] != nullptr && cb > 0) spill_copy_jobs.push_back({s.ckv[di], ckv_src_ptr, cb});
+                    if (s.ik[di] != nullptr && ib > 0) spill_copy_jobs.push_back({s.ik[di], ik_src_ptr, ib});
                     continue;
                 }
                 if (ckv_sp || ik_sp) {
@@ -16641,16 +17206,16 @@ struct Model::Impl {
                     const cudaStream_t dst_s = dma_st_of(di);
                     if (s.ckv[di] != nullptr) {
                         if (ckv_sp) {
-                            if (cb > 0) spill_copy_jobs.push_back({s.ckv[di], data + soff, cb});
-                        } else if (cudaMemcpyAsync(s.ckv[di], data + soff, cb, cudaMemcpyHostToDevice, dst_s) != cudaSuccess) {
+                            if (cb > 0) spill_copy_jobs.push_back({s.ckv[di], ckv_src_ptr, cb});
+                        } else if (cudaMemcpyAsync(s.ckv[di], ckv_src_ptr, cb, cudaMemcpyHostToDevice, dst_s) != cudaSuccess) {
                             err = "source layer " + std::to_string(s.layer) + "'s compressed KV: " + cudaGetErrorString(cudaGetLastError());
                             return false;
                         }
                     }
                     if (s.ik[di] != nullptr) {
                         if (ik_sp) {
-                            if (ib > 0) spill_copy_jobs.push_back({s.ik[di], data + soff + cb, ib});
-                        } else if (cudaMemcpyAsync(s.ik[di], data + soff + cb, ib, cudaMemcpyHostToDevice, dst_s) != cudaSuccess) {
+                            if (ib > 0) spill_copy_jobs.push_back({s.ik[di], ik_src_ptr, ib});
+                        } else if (cudaMemcpyAsync(s.ik[di], ik_src_ptr, ib, cudaMemcpyHostToDevice, dst_s) != cudaSuccess) {
                             err = "source layer " + std::to_string(s.layer) + "'s index keys: " + cudaGetErrorString(cudaGetLastError());
                             return false;
                         }
@@ -16695,12 +17260,12 @@ struct Model::Impl {
                     ensure_h2d_ordered(di);
                     const cudaStream_t dst_s = dma_st_of(di);
                     if (s.ckv[di] != nullptr &&
-                        cudaMemcpyAsync(s.ckv[di], data + soff, cb, cudaMemcpyHostToDevice, dst_s) != cudaSuccess) {
+                        cudaMemcpyAsync(s.ckv[di], ckv_src_ptr, cb, cudaMemcpyHostToDevice, dst_s) != cudaSuccess) {
                         err = "source layer " + std::to_string(s.layer) + "'s compressed KV: " + cudaGetErrorString(cudaGetLastError());
                         return false;
                     }
                     if (s.ik[di] != nullptr &&
-                        cudaMemcpyAsync(s.ik[di], data + soff + cb, ib, cudaMemcpyHostToDevice, dst_s) != cudaSuccess) {
+                        cudaMemcpyAsync(s.ik[di], ik_src_ptr, ib, cudaMemcpyHostToDevice, dst_s) != cudaSuccess) {
                         err = "source layer " + std::to_string(s.layer) + "'s index keys: " + cudaGetErrorString(cudaGetLastError());
                         return false;
                     }
@@ -16798,6 +17363,45 @@ struct Model::Impl {
         }
         pics_out = std::move(got_pics);
         slot_held = false;
+#if STRATA_DS4_HAS_VMM
+        if (l2_promoted_pfx && !sqs.empty() && sqs[(size_t) sq_bound].shared_pfx) {
+            auto& sp_ref = sqs[(size_t) sq_bound].shared_pfx;
+            if (sp_ref->pfx_ck.pos <= 0) {
+                for (int k = 0; k < 3; ++k) {
+                    if (ck[k].pos == sp_ref->pfx_pos && ck[k].win.size() == L.size()) {
+                        sp_ref->pfx_ck = ck[k];
+                        break;
+                    }
+                }
+                if (sp_ref->pfx_ck.pos <= 0) {
+                    for (const Check& cm : mk) {
+                        if (cm.pos == sp_ref->pfx_pos && cm.win.size() == L.size()) {
+                            sp_ref->pfx_ck = cm;
+                            break;
+                        }
+                    }
+                }
+            }
+            shared_pfx_register(sp_ref);
+        }
+#endif
+        if (l2_attach_pfx_pos > 0) {
+            static int l2_pfx_logs = 0;
+            if (l2_pfx_logs < 16) {
+                ++l2_pfx_logs;
+                if (l2_promoted_pfx) {
+                    std::fprintf(stderr,
+                                 "ds4: L2 prefix keep (DS4_L2_KEEP_PREFIX=1): slot %d restored %lld tok; promoted %lld-tok shared prefix (%.2f MiB into %zu chunks)\n",
+                                 sq_bound, (long long) n_pos, (long long) l2_attach_pfx_pos,
+                                 (double) l2_promoted_bytes / 1048576.0, l2_promoted_chunks);
+                } else {
+                    std::fprintf(stderr,
+                                 "ds4: L2 prefix keep (DS4_L2_KEEP_PREFIX=1): slot %d restored %lld tok reusing %lld-tok shared prefix (0 B prefix DMA, skipped %.2f MiB H2D)\n",
+                                 sq_bound, (long long) n_pos, (long long) l2_attach_pfx_pos,
+                                 (double) l2_pfx_skipped_bytes / 1048576.0);
+                }
+            }
+        }
         ok = true;
         return true;
     }
@@ -26569,13 +27173,16 @@ struct Model::Impl {
     // Overlaps 2..4 kWin=64 windows across all 4 TP=2 pairs (0 B extra VRAM, 0 borrowing, 0-ULP bit-exact).
     bool feed_windows(const int* tokens, int n, int logits_rows, std::string& err) {
         logits_all = false;
+        const bool sq_ik_sp = (sq_bound >= 0) && kv_ik_is_spilled(sq_bound);
+        const bool sq_ckv_only_sp = (sq_bound >= 0) && kv_slot_is_spilled(sq_bound) && !sq_ik_sp;
         const bool can_pipe =
             strata::ds4::s24::pipe_feed_win_enabled() &&
             n >= 2 * kWin &&
             pipe_ready() &&
             pipe_live_n == 0 &&
             sq_bound >= 0 &&
-            !kv_slot_is_spilled(sq_bound) &&
+            strata::ds4::s66::feed_windows_pipe_allowed(
+                sq_ik_sp, sq_ckv_only_sp, strata::ds4::s66::hisparse_pipe_feed_win_enabled()) &&
             (max_passes == 1 || max_passes == 2) &&
             logits_rows <= kWin;
         if (can_pipe) {
@@ -27314,7 +27921,7 @@ struct Model::Impl {
                 yielding.store(!stopping, std::memory_order_release);
                 halting = true;
                 std::lock_guard<std::mutex> lk(halt_mu);
-                if (halt_k == INT_MAX) halt_k = halt_seen + 1;
+                if (halt_k == INT_MAX) halt_k = stopping ? (halt_seen + 1) : std::max(1, halt_seen + 1);
                 halt.store(true, std::memory_order_release);
             }
             if (progress && lm) {   // (layer-major: the share of the layers every chunk went through)
@@ -27864,6 +28471,9 @@ struct Model::Impl {
         if (kv_pool_on && !reuse_win) {
             if (wp.nrow > 0) {
                 SeqMask amask;
+                for (int k = 0; k < kPipeSlots; ++k)
+                    if (pslot[k].live)
+                        for (int sq : pslot[k].sv) amask.set(sq);
                 int64_t mpos[256] = {};
                 for (int r = 0; r < wp.nrow; ++r) {
                     const int rs = wp.rseq[r];
@@ -27873,7 +28483,7 @@ struct Model::Impl {
                     }
                 }
                 for (int rs = 0; rs < (int) sqs.size() && rs < 256; ++rs)
-                    if (amask.test(rs) && !kv_ensure(rs, mpos[rs], amask, /*parked=*/true, err)) return false;
+                    if (mpos[rs] > 0 && !kv_ensure(rs, mpos[rs], amask, /*parked=*/true, err)) return false;
             } else if (!kv_ensure(sq_bound, p0 + T + kWin, SeqMask::one(sq_bound), /*parked=*/false, err)) {
                 return false;
             }
@@ -28557,12 +29167,32 @@ struct Model::Impl {
                     // (iw rows are 64 apart)
                     gemv_f16_rows(l.i_wproj, x, (size_t) D, g.ix_heads, D, T,
                                   1.0f / std::sqrt((float) g.ix_hd) / std::sqrt((float) g.ix_heads), d.iw, 64, s);
-                    const long long ss = (long long) d.scores_stride;
-                    int srows = std::max(1, d.scores_rows);
+                    int base_srows = std::max(1, d.scores_rows);
+                    size_t sc_floats = (size_t) d.scores_rows * d.scores_stride;
+                    size_t bm_floats = (size_t) d.scores_rows * bm_stride();
                     if (wp.par && tp_idx_split_grp(l.grp)) {
                         const Group& G = groups[(size_t) l.grp];
-                        srows = std::max(1, std::min(devs[(size_t) G.mem[0]].scores_rows, devs[(size_t) G.mem[1]].scores_rows));
+                        const Dev& d0 = devs[(size_t) G.mem[0]];
+                        const Dev& d1 = devs[(size_t) G.mem[1]];
+                        base_srows = std::max(1, std::min(d0.scores_rows, d1.scores_rows));
+                        sc_floats = std::min((size_t) d0.scores_rows * d0.scores_stride,
+                                             (size_t) d1.scores_rows * d1.scores_stride);
+                        bm_floats = std::min((size_t) d0.scores_rows * bm_stride(),
+                                             (size_t) d1.scores_rows * bm_stride());
                     }
+                    int pack_max_cols = clen_max;
+                    if (l.uses_cand && restrict_) {
+                        pack_max_cols = 0;
+                        for (int t = 0; t < T; ++t)
+                            pack_max_cols = std::max(pack_max_cols, wp.cand[l.il][r0 + t] * g.cand_blk);
+                    }
+                    const auto sp = strata::ds4::s66::plan_scores_pack(
+                        T, base_srows, sc_floats, d.scores_stride, pack_max_cols,
+                        l.cand_src && !(l.uses_cand && restrict_), bm_floats, bm_stride(), g.cand_blk,
+                        strata::ds4::s66::scores_pack_enabled());
+                    const long long ss = sp.eff_scores_stride;
+                    const long long bm_ss = sp.eff_bm_stride;
+                    const int srows = sp.eff_rows;
                     for (int t0 = 0; t0 < T; t0 += srows) {
                         const int nt = std::min(srows, T - t0);
                         const float* iq_s = d.iq + (size_t) t0 * (size_t) g.ix_heads * (size_t) g.ix_hd;
@@ -28595,7 +29225,7 @@ struct Model::Impl {
                             if (wp.par && tp_idx_split_can_run(l.grp, clen_s, l.cand_src, s)) {
                                 if (!run_tp_idx_split_core(l, mi, iq_s, iw_s, (*A.ik)[(size_t) l.dev], A.pfx_ik,
                                                            (int) A.pfx_ik_n, nullptr, nt, lim_s, d.scores, ss, d.bm,
-                                                           (long long) bm_stride(), cand_s, topk_s, s, err))
+                                                           bm_ss, cand_s, topk_s, s, err))
                                     return false;
                             } else {
                                 index_score(iq_s, iw_s, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, nt, clen_s,
@@ -28607,7 +29237,7 @@ struct Model::Impl {
                                         cr.k[t] = g.cand_topk;
                                     }
                                     cand_blocks_and_topk(d.scores, ss, nt, cr, lim_s, g.cand_blk, d.bm,
-                                                         (long long) bm_stride(), cand_s, (int) cand_stride(), topk_s,
+                                                         bm_ss, cand_s, (int) cand_stride(), topk_s,
                                                          (int) topk_stride(), s);
                                 } else {
                                     topk(d.scores, ss, nt, lim_s, nullptr, 0, 1, topk_s, (int) topk_stride(), s);
@@ -28675,7 +29305,8 @@ struct Model::Impl {
             ar.pos_per_row = 0;
         }
         if (NHL > 0) {
-            const bool ckv_sp_sq = (!l.mtp && kv_slot_is_spilled(sq_bound));
+            const int sp_seq = (wp.nrow > 0) ? wp.rseq[r0] : sq_bound;
+            const bool ckv_sp_sq = (!l.mtp && kv_slot_is_spilled(sp_seq));
             sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
                         1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, 0, &d.attn_scr,
                         l.mtp ? nullptr : A.pfx_ckv, l.mtp ? 0 : (int) A.pfx_ckv_n, ckv_sp_sq);
@@ -28801,12 +29432,32 @@ struct Model::Impl {
                     finish(d.iq, T * g.ix_heads, g.ix_hd, g.ix_hd, fi, s);
                     gemv_f16_rows(l.i_wproj, x, (size_t) D, g.ix_heads, D, T,
                                   1.0f / std::sqrt((float) g.ix_hd) / std::sqrt((float) g.ix_heads), d.iw, 64, s);
-                    const long long ss = (long long) d.scores_stride;
-                    int srows = std::max(1, d.scores_rows);
+                    int base_srows = std::max(1, d.scores_rows);
+                    size_t sc_floats = (size_t) d.scores_rows * d.scores_stride;
+                    size_t bm_floats = (size_t) d.scores_rows * bm_stride();
                     if (wp.par && tp_idx_split_grp(l.grp)) {
                         const Group& G = groups[(size_t) l.grp];
-                        srows = std::max(1, std::min(devs[(size_t) G.mem[0]].scores_rows, devs[(size_t) G.mem[1]].scores_rows));
+                        const Dev& d0 = devs[(size_t) G.mem[0]];
+                        const Dev& d1 = devs[(size_t) G.mem[1]];
+                        base_srows = std::max(1, std::min(d0.scores_rows, d1.scores_rows));
+                        sc_floats = std::min((size_t) d0.scores_rows * d0.scores_stride,
+                                             (size_t) d1.scores_rows * d1.scores_stride);
+                        bm_floats = std::min((size_t) d0.scores_rows * bm_stride(),
+                                             (size_t) d1.scores_rows * bm_stride());
                     }
+                    int pack_max_cols = clen_max;
+                    if (l.uses_cand && restrict_) {
+                        pack_max_cols = 0;
+                        for (int t = 0; t < T; ++t)
+                            pack_max_cols = std::max(pack_max_cols, wp.cand[l.il][r0 + t] * g.cand_blk);
+                    }
+                    const auto sp = strata::ds4::s66::plan_scores_pack(
+                        T, base_srows, sc_floats, d.scores_stride, pack_max_cols,
+                        l.cand_src && !(l.uses_cand && restrict_), bm_floats, bm_stride(), g.cand_blk,
+                        strata::ds4::s66::scores_pack_enabled());
+                    const long long ss = sp.eff_scores_stride;
+                    const long long bm_ss = sp.eff_bm_stride;
+                    const int srows = sp.eff_rows;
                     for (int b0 = 0; b0 < T; b0 += srows) {
                         const int nb = std::min(srows, T - b0);
                         const float* iq_b = d.iq + (size_t) b0 * (size_t) g.ix_heads * g.ix_hd;
@@ -28839,7 +29490,7 @@ struct Model::Impl {
                             if (wp.par && tp_idx_split_can_run(l.grp, clen_b, l.cand_src, s)) {
                                 if (!run_tp_idx_split_core(l, mi, iq_b, iw_b, (*A.ik)[(size_t) l.dev], A.pfx_ik,
                                                            (int) A.pfx_ik_n, nullptr, nb, lim_b, d.scores, ss, d.bm,
-                                                           (long long) bm_stride(), cand_b, topk_b, s, err))
+                                                           bm_ss, cand_b, topk_b, s, err))
                                     return false;
                             } else {
                                 index_score(iq_b, iw_b, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, nb, clen_b,
@@ -28851,7 +29502,7 @@ struct Model::Impl {
                                         cr.k[t] = g.cand_topk;
                                     }
                                     cand_blocks_and_topk(d.scores, ss, nb, cr, lim_b, g.cand_blk, d.bm,
-                                                         (long long) bm_stride(), cand_b, (int) cand_stride(), topk_b,
+                                                         bm_ss, cand_b, (int) cand_stride(), topk_b,
                                                          (int) topk_stride(), s);
                                 } else {
                                     topk(d.scores, ss, nb, lim_b, nullptr, 0, 1, topk_b, (int) topk_stride(), s);
@@ -28887,18 +29538,13 @@ struct Model::Impl {
         return true;
     }
 
-    // (DS4_MULTI_ATTN) Batched i_wq_b + finish_rows + i_wproj + index_score_rows + topk across all active rows.
+    // (DS4_MULTI_ATTN + Wave S66-C) Batched i_wq_b + finish_rows + i_wproj + partitioned index_score_rows + topk.
     bool attn_indexer_multi(Layer& l, int mi, Dev& d, const Layer& L0, const MaPlan& mp, const WinPlan& wp,
-                            std::string& err, bool* p2p_synced = nullptr) {
+                            std::string& err, bool* p2p_synced = nullptr,
+                            const strata::ds4::s66::SelPartitionPlan* sel_plan_in = nullptr) {
         cudaStream_t s = d.st;
         const int D = g.dim, T = mp.T;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
-        const long long ss = (long long) d.scores_stride;
-        int srows = std::max(1, d.scores_rows);
-        if (wp.par && tp_idx_split_grp(l.grp)) {
-            const Group& G = groups[(size_t) l.grp];
-            srows = std::max(1, std::min(devs[(size_t) G.mem[0]].scores_rows, devs[(size_t) G.mem[1]].scores_rows));
-        }
         Rows lim{};
         int clen_max = 0;
         for (int t = 0; t < T; ++t) {
@@ -28907,14 +29553,16 @@ struct Model::Impl {
             clen_max = std::max(clen_max, lim.n[t]);
         }
         if (clen_max <= 0) return true;
+        const strata::ds4::s66::SelPartitionPlan plan =
+            sel_plan_in != nullptr
+                ? *sel_plan_in
+                : strata::ds4::s66::plan_sel_partition(lim.n, T, l.uses_cand, g.cand_blk, g.cand_topk,
+                                                       strata::ds4::s66::sel_multi_part_enabled());
         static const bool ix_bypass = [] {
             const char* v = std::getenv("DS4_INDEXER_BYPASS");
             return v == nullptr || std::atoi(v) != 0;
         }();
-        bool restrict_ = false;
-        for (int t = 0; t < T; ++t)
-            restrict_ = restrict_ || (lim.n[t] + g.cand_blk - 1) / g.cand_blk > g.cand_topk;
-        if (ix_bypass && clen_max <= g.ix_topk && (!l.cand_src || !restrict_)) {
+        if (ix_bypass && clen_max <= g.ix_topk && (!l.cand_src || !plan.any_restrict_thresh)) {
             iota_rows(d.topk, T, clen_max, (int) topk_stride(), s);
             return true;
         }
@@ -28946,67 +29594,142 @@ struct Model::Impl {
         }
         gemv_f16_rows(l.i_wproj, d.x, (size_t) D, g.ix_heads, D, T,
                       1.0f / std::sqrt((float) g.ix_hd) / std::sqrt((float) g.ix_heads), d.iw, 64, s);
-        for (int b0 = 0; b0 < T; b0 += srows) {
-            const int nb = std::min(srows, T - b0);
-            const float* iq_b = d.iq + (size_t) b0 * (size_t) g.ix_heads * g.ix_hd;
-            const float* iw_b = d.iw + (size_t) b0 * 64;
-            int* cand_b = d.cand + (size_t) b0 * cand_stride();
-            int* topk_b = d.topk + (size_t) b0 * topk_stride();
-            KeyRows krows{};
-            Rows lim_b{};
-            int clen_b = 0;
-            for (int t = 0; t < nb; ++t) {
-                const AttnSeq A = attn_seq(L0, mi, mp.run[mp.row_run[b0 + t]].seq);
-                krows.p[t] = (*A.ik)[(size_t) l.dev];
-                krows.pfx[t] = A.pfx_ik;
-                krows.pfx_n[t] = (int) A.pfx_ik_n;
-                lim_b.n[t] = lim.n[b0 + t];
-                lim_b.k[t] = lim.k[b0 + t];
-                clen_b = std::max(clen_b, lim_b.n[t]);
+        int base_srows = std::max(1, d.scores_rows);
+        size_t sc_floats = (size_t) d.scores_rows * d.scores_stride;
+        size_t bm_floats = (size_t) d.scores_rows * bm_stride();
+        if (wp.par && tp_idx_split_grp(l.grp)) {
+            const Group& G = groups[(size_t) l.grp];
+            const Dev& d0 = devs[(size_t) G.mem[0]];
+            const Dev& d1 = devs[(size_t) G.mem[1]];
+            base_srows = std::max(1, std::min(d0.scores_rows, d1.scores_rows));
+            sc_floats = std::min((size_t) d0.scores_rows * d0.scores_stride,
+                                 (size_t) d1.scores_rows * d1.scores_stride);
+            bm_floats = std::min((size_t) d0.scores_rows * bm_stride(),
+                                 (size_t) d1.scores_rows * bm_stride());
+        }
+        const size_t ix_q_row = (size_t) g.ix_heads * (size_t) g.ix_hd;
+        auto run_contig_batch = [&](bool is_res, int batch_n, const float* iq_base, const float* iw_base,
+                                    int* cand_base, int* topk_base, const uint8_t* orig_rows) -> bool {
+            int batch_max_cols = 0;
+            for (int j = 0; j < batch_n; ++j) {
+                const int orig = (int) orig_rows[j];
+                const int cols = is_res ? (wp.cand[l.il][orig] * g.cand_blk) : lim.n[orig];
+                if (cols > batch_max_cols) batch_max_cols = cols;
             }
-            if (l.uses_cand && restrict_) {
-                Rows cl{}, tr{};
-                int nmax = 0;
+            if (batch_max_cols <= 0) return true;
+            const auto sp = strata::ds4::s66::plan_scores_pack(
+                batch_n, base_srows, sc_floats, d.scores_stride, batch_max_cols,
+                l.cand_src && !is_res, bm_floats, bm_stride(), g.cand_blk,
+                strata::ds4::s66::scores_pack_enabled());
+            const long long ss = sp.eff_scores_stride;
+            const long long bm_ss = sp.eff_bm_stride;
+            const int srows = sp.eff_rows;
+            for (int b0 = 0; b0 < batch_n; b0 += srows) {
+                const int nb = std::min(srows, batch_n - b0);
+                const float* iq_b = iq_base + (size_t) b0 * ix_q_row;
+                const float* iw_b = iw_base + (size_t) b0 * 64u;
+                int* cand_b = cand_base != nullptr ? cand_base + (size_t) b0 * cand_stride() : nullptr;
+                int* topk_b = topk_base + (size_t) b0 * topk_stride();
+                KeyRows krows{};
+                Rows lim_b{};
+                int clen_b = 0;
                 for (int t = 0; t < nb; ++t) {
-                    cl.n[t] = lim_b.n[t];
-                    cl.k[t] = wp.cand[l.il][b0 + t];
-                    tr.n[t] = wp.cand[l.il][b0 + t] * g.cand_blk;
-                    tr.k[t] = lim_b.k[t];
-                    nmax = std::max(nmax, wp.cand[l.il][b0 + t] * g.cand_blk);
+                    const int orig = (int) orig_rows[b0 + t];
+                    const AttnSeq A = attn_seq(L0, mi, mp.run[mp.row_run[orig]].seq);
+                    krows.p[t] = (*A.ik)[(size_t) l.dev];
+                    krows.pfx[t] = A.pfx_ik;
+                    krows.pfx_n[t] = (int) A.pfx_ik_n;
+                    lim_b.n[t] = lim.n[orig];
+                    lim_b.k[t] = lim.k[orig];
+                    clen_b = std::max(clen_b, lim_b.n[t]);
                 }
-                if (nmax <= 0) continue;
-                if (!index_score_rows(iq_b, iw_b, krows, g.ix_heads, g.ix_hd, nb, nmax, cand_b, (int) cand_stride(),
-                                      g.cand_blk, cl, d.scores, ss, s)) {
-                    err = "DS4_MULTI_ATTN: index_score_rows refused";
-                    return false;
-                }
-                topk(d.scores, ss, nb, tr, cand_b, (int) cand_stride(), g.cand_blk, topk_b, (int) topk_stride(), s);
-            } else {
-                if (clen_b <= 0) continue;
-                if (wp.par && tp_idx_split_can_run(l.grp, clen_b, l.cand_src, s)) {
-                    if (!run_tp_idx_split_core(l, mi, iq_b, iw_b, nullptr, nullptr, 0, &krows, nb, lim_b, d.scores, ss,
-                                               d.bm, (long long) bm_stride(), cand_b, topk_b, s, err))
-                        return false;
-                } else {
-                    if (!index_score_rows(iq_b, iw_b, krows, g.ix_heads, g.ix_hd, nb, clen_b, nullptr, 0, 1, lim_b,
-                                          d.scores, ss, s)) {
+                if (is_res) {
+                    Rows cl{}, tr{};
+                    int nmax = 0;
+                    for (int t = 0; t < nb; ++t) {
+                        const int orig = (int) orig_rows[b0 + t];
+                        cl.n[t] = lim_b.n[t];
+                        cl.k[t] = wp.cand[l.il][orig];
+                        tr.n[t] = wp.cand[l.il][orig] * g.cand_blk;
+                        tr.k[t] = lim_b.k[t];
+                        nmax = std::max(nmax, wp.cand[l.il][orig] * g.cand_blk);
+                    }
+                    if (nmax <= 0) continue;
+                    if (!index_score_rows(iq_b, iw_b, krows, g.ix_heads, g.ix_hd, nb, nmax, cand_b,
+                                          (int) cand_stride(), g.cand_blk, cl, d.scores, ss, s)) {
                         err = "DS4_MULTI_ATTN: index_score_rows refused";
                         return false;
                     }
-                    if (l.cand_src) {
-                        Rows cr{};
-                        for (int t = 0; t < nb; ++t) {
-                            cr.n[t] = lim_b.n[t];
-                            cr.k[t] = g.cand_topk;
-                        }
-                        cand_blocks_and_topk(d.scores, ss, nb, cr, lim_b, g.cand_blk, d.bm, (long long) bm_stride(),
-                                             cand_b, (int) cand_stride(), topk_b, (int) topk_stride(), s);
+                    topk(d.scores, ss, nb, tr, cand_b, (int) cand_stride(), g.cand_blk, topk_b, (int) topk_stride(), s);
+                } else {
+                    if (clen_b <= 0) continue;
+                    if (wp.par && tp_idx_split_can_run(l.grp, clen_b, l.cand_src, s)) {
+                        if (!run_tp_idx_split_core(l, mi, iq_b, iw_b, nullptr, nullptr, 0, &krows, nb, lim_b,
+                                                   d.scores, ss, d.bm, bm_ss, cand_b, topk_b, s, err))
+                            return false;
                     } else {
-                        topk(d.scores, ss, nb, lim_b, nullptr, 0, 1, topk_b, (int) topk_stride(), s);
+                        if (!index_score_rows(iq_b, iw_b, krows, g.ix_heads, g.ix_hd, nb, clen_b, nullptr, 0, 1,
+                                              lim_b, d.scores, ss, s)) {
+                            err = "DS4_MULTI_ATTN: index_score_rows refused";
+                            return false;
+                        }
+                        if (l.cand_src) {
+                            Rows cr{};
+                            for (int t = 0; t < nb; ++t) {
+                                cr.n[t] = lim_b.n[t];
+                                cr.k[t] = g.cand_topk;
+                            }
+                            cand_blocks_and_topk(d.scores, ss, nb, cr, lim_b, g.cand_blk, d.bm, bm_ss,
+                                                 cand_b, (int) cand_stride(), topk_b, (int) topk_stride(), s);
+                        } else {
+                            topk(d.scores, ss, nb, lim_b, nullptr, 0, 1, topk_b, (int) topk_stride(), s);
+                        }
                     }
                 }
             }
-        }
+            return true;
+        };
+        auto run_partition = [&](bool is_res, const uint8_t* rows, int n_rows, bool is_contig, int r0) -> bool {
+            if (n_rows <= 0) return true;
+            if (is_contig) {
+                return run_contig_batch(is_res, n_rows, d.iq + (size_t) r0 * ix_q_row, d.iw + (size_t) r0 * 64u,
+                                        (is_res || l.cand_src) ? (d.cand + (size_t) r0 * cand_stride()) : nullptr,
+                                        d.topk + (size_t) r0 * topk_stride(), rows);
+            }
+            // Non-contiguous mixed uses_cand rows: pack into dead d.ed scratch (0 B extra VRAM, 1 launch).
+            const size_t ed_bytes = (size_t) kWin * (size_t) kPicks * (size_t) D * sizeof(float);
+            const auto lay = strata::ds4::s66::plan_idx_pack_layout(
+                ed_bytes, n_rows, g.ix_heads, g.ix_hd, cand_stride(), topk_stride(), is_res);
+            if (lay.fits && d.ed != nullptr) {
+                IdxPackMap pmap{};
+                for (int i = 0; i < n_rows; ++i) pmap.set(i, rows[i]);
+                uint8_t* scratch = reinterpret_cast<uint8_t*>(d.ed);
+                float* iq_p = reinterpret_cast<float*>(scratch + lay.iq_off);
+                float* iw_p = reinterpret_cast<float*>(scratch + lay.iw_off);
+                int* cand_p = is_res ? reinterpret_cast<int*>(scratch + lay.cand_off) : nullptr;
+                int* topk_p = reinterpret_cast<int*>(scratch + lay.topk_off);
+                idx_pack_rows(d.iq, d.iw, is_res ? d.cand : nullptr, g.ix_heads, g.ix_hd, (int) cand_stride(),
+                              pmap, n_rows, iq_p, iw_p, cand_p, s);
+                if (!run_contig_batch(is_res, n_rows, iq_p, iw_p, cand_p, topk_p, rows)) return false;
+                idx_unpack_topk(topk_p, (int) topk_stride(), pmap, n_rows, d.topk, s);
+                return true;
+            }
+            // Defensive fallback if scratch ever cannot hold the packed slice: dispatch maximal contiguous runs.
+            for (int pos = 0; pos < n_rows;) {
+                int end = pos + 1;
+                while (end < n_rows && (int) rows[end] == (int) rows[end - 1] + 1) ++end;
+                const int sr0 = (int) rows[pos];
+                const int sn = end - pos;
+                if (!run_contig_batch(is_res, sn, d.iq + (size_t) sr0 * ix_q_row, d.iw + (size_t) sr0 * 64u,
+                                      is_res ? (d.cand + (size_t) sr0 * cand_stride()) : nullptr,
+                                      d.topk + (size_t) sr0 * topk_stride(), rows + pos))
+                    return false;
+                pos = end;
+            }
+            return true;
+        };
+        if (!run_partition(false, plan.unres_rows, plan.unres_n, plan.unres_contiguous, plan.unres_r0)) return false;
+        if (!run_partition(true, plan.res_rows, plan.res_n, plan.res_contiguous, plan.res_r0)) return false;
         if (idx0_m && mi == 0) {
             tp_p2p_kv_sync(d, mi, d.topk, (size_t) T * topk_stride(), s);
             if (p2p_synced) *p2p_synced = true;
@@ -29091,18 +29814,13 @@ struct Model::Impl {
             ar.nsel[t] = l.mtp ? mp.run[mp.row_run[t]].n : 0;
         }
         bool sel_multi = l.ix_src && l.ratio > 0 && !l.mtp;
+        strata::ds4::s66::SelPartitionPlan sel_plan{};
         if (sel_multi) {
-            bool r_any = false, r_all = true;
-            for (int k = 0; k < mp.nrun; ++k) {
-                const MaRun& u = mp.run[k];
-                for (int i = 0; i < u.n; ++i) {
-                    const int nn = (int) ((u.p0 + i + 1) / l.ratio);
-                    const bool r = (nn + g.cand_blk - 1) / g.cand_blk > g.cand_topk;
-                    r_any = r_any || r;
-                    r_all = r_all && r;
-                }
-            }
-            sel_multi = (r_any == r_all);
+            int lim_n[kWin] = {};
+            for (int t = 0; t < T; ++t) lim_n[t] = (int) ((mp.pos[t] + 1) / l.ratio);
+            sel_plan = strata::ds4::s66::plan_sel_partition(
+                lim_n, T, l.uses_cand, g.cand_blk, g.cand_topk, strata::ds4::s66::sel_multi_part_enabled());
+            sel_multi = sel_plan.use_sel_multi;
         }
         for (int k = 0; k < mp.nrun; ++k) {
             const MaRun& u = mp.run[k];
@@ -29130,7 +29848,7 @@ struct Model::Impl {
             kv_fenced_m = true;
         }
         bool idx_synced = false;
-        if (sel_multi && !attn_indexer_multi(l, mi, d, L0, mp, wp, err, &idx_synced)) return false;
+        if (sel_multi && !attn_indexer_multi(l, mi, d, L0, mp, wp, err, &idx_synced, &sel_plan)) return false;
         if (any_ng_m && !kv_fenced_m && !idx_synced) {
             tp_p2p_kv_sync(d, mi, nullptr, 0, s);
         }
@@ -32552,8 +33270,19 @@ struct Model::Impl {
         }
         if (kv_pool_on) {
             SeqMask amask;
-            for (int i = 0; i < n; ++i) amask.set(sv[i]);
-            for (int i = 0; i < n; ++i)
+            std::vector<strata::ds4::s66::PromoteSlotInfo> pord;
+            pord.reserve((size_t) n);
+            for (int i = 0; i < n; ++i) {
+                amask.set(sv[i]);
+                strata::ds4::s66::PromoteSlotInfo pi{};
+                pi.slot = i;
+                pi.ik_spilled = kv_ik_is_spilled(sv[i]);
+                pi.ckv_spilled = kv_slot_is_spilled(sv[i]) && !pi.ik_spilled;
+                pi.last_touch = ((size_t) sv[i] < seq_touch.size()) ? seq_touch[(size_t) sv[i]] : 0u;
+                pord.push_back(pi);
+            }
+            const std::vector<int> idx_ord = strata::ds4::s66::order_promote_candidates(pord);
+            for (int i : idx_ord)
                 if (!kv_ensure(sv[i], seq_pos(sv[i]) + lens[i] + kWin, amask, /*parked=*/false, err)) return false;
         }
         seq_park();   // (every conversation's host state in sqs while the rows run)
@@ -33324,6 +34053,7 @@ void Model::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }
 void Model::set_yield(std::function<bool()> f) { p_->yield_to = std::move(f); }
 int Model::fed() const { return p_->fed_n; }
 int Model::prompt_chunk() const { return p_->chunk; }
+int Model::prompt_flow_min() const { return p_->pick_flow_min(); }
 int Model::pipeline_stages() const { return std::max(1, (int) p_->groups.size()); }
 bool Model::cancelled() const { return p_->halted; }
 void Model::begin_request() { p_->begin_request(); }
@@ -33379,6 +34109,7 @@ void Model::seq_set_closed(int s, bool closed) { p_->seq_set_closed(s, closed); 
 bool Model::seq_is_closed(int s) const { return p_->seq_is_closed(s); }
 bool Model::kv_has_spilled_slots() const { return p_->kv_has_spilled_slots(); }
 bool Model::kv_slot_is_spilled(int s) const { return p_->kv_slot_is_spilled(s); }
+bool Model::kv_ik_is_spilled(int s) const { return p_->kv_ik_is_spilled(s); }
 size_t Model::kv_vmm_min_free_bytes() const { return p_->kv_vmm_min_free_bytes(); }
 int Model::kv_min_avail_pct() const { return p_->kv_min_avail_pct(); }
 bool Model::pipe_ready() const { return p_->pipe_ready(); }

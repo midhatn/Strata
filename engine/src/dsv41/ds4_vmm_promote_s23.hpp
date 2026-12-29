@@ -75,6 +75,7 @@ struct DevVmmBudget {
     size_t need_ik_chunks = 0;
     size_t ik_reserved_chunks = 0;
     size_t ik_used_chunks = 0;
+    size_t ik_dynamic_floor_chunks = 0;   // Wave S66-B2: dynamic ik headroom floor (default 0)
 };
 
 inline PromoteAction plan_vmm_promote(
@@ -85,8 +86,12 @@ inline PromoteAction plan_vmm_promote(
     const std::vector<DevVmmBudget>& devs,
     size_t headroom_chunks,
     uint64_t ticks_since_spill,
-    uint64_t cooldown_ticks) {
+    uint64_t cooldown_ticks,
+    bool any_other_ik_spilled = false) {
     if (host_mode || (!slot_spilled && !ckv_spilled) || devs.empty()) return PromoteAction::kNone;
+    // Wave S66-B3: While any other live slot still has its ik spilled on PCIe, defer promoting
+    // c_KV-only spilled slots back to full HBM2 so full-spilled ik slots reclaim HBM2 first.
+    if (hisparse_on && !slot_spilled && ckv_spilled && any_other_ik_spilled) return PromoteAction::kNone;
 
     const bool in_cooldown = (cooldown_ticks > 0 && ticks_since_spill < cooldown_ticks);
     const size_t req_margin = in_cooldown ? std::max<size_t>(headroom_chunks * 4u, 16u) : headroom_chunks;
@@ -108,8 +113,9 @@ inline PromoteAction plan_vmm_promote(
                 const size_t ik_used_after = d.ik_used_chunks + d.need_ik_chunks;
                 const size_t ik_rem_res =
                     d.ik_reserved_chunks > ik_used_after ? (d.ik_reserved_chunks - ik_used_after) : 0u;
+                const size_t ik_guard = std::max(ik_rem_res, d.ik_dynamic_floor_chunks);
                 const size_t avail_after = d.avail_chunks - need_tot;
-                if (avail_after < ik_rem_res + req_margin) can_full = false;
+                if (avail_after < ik_guard + req_margin) can_full = false;
             }
         }
 
@@ -119,6 +125,11 @@ inline PromoteAction plan_vmm_promote(
     }
 
     if (!any_ckv && !any_ik) return PromoteAction::kNone;
+    // Wave S66-B3: When multiple slots have ik spilled under HiSparse, promote this slot's ik first
+    // instead of consuming 3.6x larger c_KV chunks so every spilled slot gets HBM2 ik first.
+    if (hisparse_on && slot_spilled && any_other_ik_spilled && can_ik_only && any_ik) {
+        return PromoteAction::kPromoteIkOnly;
+    }
     if (can_full) return PromoteAction::kPromoteFull;
     if (can_ik_only && any_ik) return PromoteAction::kPromoteIkOnly;
     return PromoteAction::kNone;

@@ -385,12 +385,18 @@ class DsmlTranslator:
 class DsmlOutputParser(OutputParser):
     """OutputParser for DeepSeek-V4.1-Flash-1214: parallel DSML calls are read as template-form calls."""
 
+    @classmethod
+    def tool_call_openers(cls) -> tuple[str, ...]:
+        return (DSML,)
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._declared_schemas = self.schemas.copy()
-        # Wave S24 (dspy-dsml-adapter Trap #4): do not intercept/strip DSML tags when no tools are declared
-        # and deferred mode is off, so structured DSML outputs (dspy.Predict/RLM) pass cleanly in content.
-        self._dsml_active = bool(self._declared_schemas) or bool(getattr(self, "deferred", False)) or not bool(getattr(self, "declared_only", False))
+        # Wave S24 (dspy-dsml-adapter Trap #4) + ALL-59 (tool_choice="none"): do not intercept/strip DSML tags
+        # when parse_tools is False, or when no tools are declared and deferred mode is off.
+        self._dsml_active = bool(self.parse_tools) and (
+            bool(self._declared_schemas) or bool(getattr(self, "deferred", False)) or not bool(getattr(self, "declared_only", False))
+        )
         self.dsml = DsmlTranslator(self._on_param, self._on_invoke)
         self._reasoning: list[str] = []
         self._answered = False
@@ -469,7 +475,7 @@ class DsmlOutputParser(OutputParser):
     @property
     def clean(self) -> bool:
         """No tag is held back anywhere: a clean point to stop the thinking at."""
-        return not self.buf and not self.dsml.held
+        return not self.buf and (not self._dsml_active or not self.dsml.held)
 
 
 FIXTURE_TEMPLATE = Path(__file__).resolve().parent / "fixtures" / "deepseek41" / "chat_template.jinja"

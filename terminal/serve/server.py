@@ -1441,8 +1441,18 @@ class StrataEngine:
                 if sample is not None and self.proc is proc:
                     self.terminal_stage_sample = {**sample, "observed_monotonic": time.monotonic()}
                 continue
-            if line.startswith(("OK REST_ADD", "OK WARM")):
-                if line.startswith("OK REST_ADD ") and self.proc is proc:
+            if line.startswith(("OK REST_ADD", "OK WARM", "PREFETCHED")):
+                if line.startswith("PREFETCHED") and self.proc is proc:
+                    parts = line.split()
+                    try:
+                        pf_rid = int(parts[1]) if len(parts) >= 2 else -1
+                        pf_slot = int(parts[2]) if len(parts) >= 3 else -1
+                        pf_toks = int(parts[3]) if len(parts) >= 4 else 0
+                    except ValueError:
+                        pf_rid, pf_slot, pf_toks = -1, -1, 0
+                    self._last_prefetch = (pf_rid, pf_slot, pf_toks)
+                    self._prefetch_count = int(getattr(self, "_prefetch_count", 0)) + 1
+                elif line.startswith("OK REST_ADD ") and self.proc is proc:
                     try:
                         self._last_rest_add = int(line.split()[2])
                     except (IndexError, ValueError):
@@ -3417,6 +3427,33 @@ class StrataEngine:
         except (OSError, ValueError):
             return False
 
+    def prefetch(self, rid: int) -> bool:
+        """Non-blocking L2 Host-RAM -> GPU HBM2 KV prefetch hint (`PREFETCH <rid>`) under self.wlock.
+        Writes str for text-mode pipes (StrataEngine default) and bytes for binary mocks."""
+        if not isinstance(rid, int) or isinstance(rid, bool) or rid < 0:
+            return False
+        proc = getattr(self, "proc", None)
+        if proc is None or getattr(proc, "stdin", None) is None:
+            return False
+        if hasattr(self, "alive") and not self.alive():
+            return False
+        stdin = proc.stdin
+        wire = f"PREFETCH {rid}\n"
+        is_text = isinstance(getattr(stdin, "encoding", None), str) or hasattr(stdin, "newlines")
+        payload = wire if is_text else wire.encode("ascii")
+        lock = getattr(self, "wlock", None) or getattr(self, "write_lock", None)
+        try:
+            if lock is not None:
+                with lock:
+                    stdin.write(payload)
+                    stdin.flush()
+            else:
+                stdin.write(payload)
+                stdin.flush()
+            return True
+        except Exception:
+            return False
+
     def warm_prompt(self, ids: list[int], timeout: float = 5.0) -> dict:
         """Send non-blocking `WARM` command to restore a Host-RAM L2 entry into an idle VRAM slot."""
         if not getattr(self, "dsv41_engine", False) or not getattr(self, "dsv41_warm", False):
@@ -3530,6 +3567,12 @@ class StrataEngine:
                 self._dsv41_next_rid = rid
             rid_map = self._dsv41_rids
             rid_map[rid] = slot
+            on_rid = getattr(cancel, "_strata_on_rid", None)
+            if callable(on_rid):
+                try:
+                    on_rid(rid, born)
+                except Exception:
+                    pass
             skeys = self.sampling_keys(
                 sampling or {},
                 hy4=getattr(self, "hy4_engine", False),
@@ -4251,14 +4294,77 @@ class Vision:
                 pass
         return Vision.DEFAULT_MAX_TOKENS["gpu" if cfg.get("gpu") else "cpu"]
 
+    # Cap CPU image encoding at ~70% of effective logical CPUs (respecting Linux affinity & cgroup quotas,
+    # keeping >= 2 threads free on 4+ thread CPUs) and run the process below normal OS priority so CPU ViT
+    # fallback never starves live inference / Engram CPU threads.
+    CPU_THREAD_FRACTION = 0.70
+    _GPU_READER_NAMES = frozenset(("strata-vision-hip", "strata-vision-hip.exe", "strata-vision-sycl", "strata-vision-sycl.exe"))
+
+    @staticmethod
+    def _cgroup_cpu_quota(v2_path: str = "/sys/fs/cgroup/cpu.max",
+                          v1_quota: str = "/sys/fs/cgroup/cpu/cpu.cfs_quota_us",
+                          v1_period: str = "/sys/fs/cgroup/cpu/cpu.cfs_period_us") -> int | None:
+        try:
+            parts = Path(v2_path).read_text(encoding="utf-8").strip().split()
+            if len(parts) == 2 and parts[0] != "max":
+                q, p = int(parts[0]), int(parts[1])
+                if q > 0 and p > 0:
+                    return max(1, math.ceil(q / p))
+        except (OSError, ValueError):
+            pass
+        try:
+            q = int(Path(v1_quota).read_text(encoding="utf-8").strip())
+            p = int(Path(v1_period).read_text(encoding="utf-8").strip())
+            if q > 0 and p > 0:
+                return max(1, math.ceil(q / p))
+        except (OSError, ValueError):
+            pass
+        return None
+
+    @staticmethod
+    def effective_cpu_count() -> int:
+        count = os.cpu_count() or 1
+        getaff = getattr(os, "sched_getaffinity", None)
+        if callable(getaff):
+            try:
+                aff = len(getaff(0))
+                if aff > 0:
+                    count = min(count, aff)
+            except OSError:
+                pass
+        if sys.platform.startswith("linux"):
+            quota = Vision._cgroup_cpu_quota()
+            if quota is not None:
+                count = min(count, quota)
+        return max(1, int(count))
+
+    @staticmethod
+    def default_cpu_threads(cpus: int | None = None) -> int:
+        n = int(cpus if cpus is not None else Vision.effective_cpu_count())
+        if n <= 1:
+            return 1
+        if n <= 3:
+            return max(1, n - 1)
+        return max(1, min(n - 2, int(n * Vision.CPU_THREAD_FRACTION)))
+
+    @classmethod
+    def _is_cpu_args(cls, args: list) -> bool:
+        if "--gpu" in args:
+            return False
+        exe_base = os.path.basename(str(args[0])).lower() if args else ""
+        return exe_base not in cls._GPU_READER_NAMES
+
     @staticmethod
     def reader_args(cfg: dict) -> list:
         absolute = lambda p: os.path.abspath(p) if os.path.dirname(str(p)) else p   # the encoder runs in its own dir (#480)  # noqa: E731
         args = [absolute(cfg["exe"]), "--mmproj", absolute(cfg["mmproj"]), "--model", absolute(cfg["model"])]
         if cfg.get("gpu"):
             args.append("--gpu")
-        if cfg.get("threads"):
-            args += ["--threads", str(cfg["threads"])]
+        threads = cfg.get("threads")
+        if threads:
+            args += ["--threads", str(threads)]
+        elif not cfg.get("gpu"):
+            args += ["--threads", str(Vision.default_cpu_threads())]
         limit = Vision.token_limit(cfg)
         if limit:
             args += ["--max-tokens", str(limit)]
@@ -4354,9 +4460,32 @@ class Vision:
         self._ensure_dir()
         # cwd is the encoder's directory: the ENC lines name the files relative to it (#480: no space in the line)
         since = vision_log_size(log)                      # this start's own lines of a log that earlier starts wrote to as well
+        is_cpu = self._is_cpu_args(args)
+        popen_kw: dict = {}
+        spawn_env = env
+        if is_cpu:
+            if "--threads" in args:
+                idx = args.index("--threads")
+                cap = args[idx + 1] if idx + 1 < len(args) else str(self.default_cpu_threads())
+            else:
+                cap = str(self.default_cpu_threads())
+            if spawn_env is not None or any(k not in os.environ for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")):
+                spawn_env = dict(os.environ if spawn_env is None else spawn_env)
+                for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+                    spawn_env.setdefault(var, cap)
+            if os.name == "nt":
+                popen_kw["creationflags"] = (
+                    getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
+                )
         self.proc = popen("the image encoder", args, role="vision", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=log or subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1,
-                          env=env, cwd=self.dir)
+                          env=spawn_env, cwd=self.dir, **popen_kw)
+        if is_cpu and os.name != "nt":
+            try:
+                os.setpriority(os.PRIO_PROCESS, self.proc.pid, 5)
+            except (AttributeError, OSError):
+                pass
         strays: list[str] = []
         try:
             line = self._await_ready(VISION_READY_S, strays)
@@ -5878,6 +6007,27 @@ def _prefix_memo_enabled() -> bool:
     return raw not in ("0", "false", "no", "off")
 
 
+def _prefix_memo_limits(slots: int | None = None) -> tuple[int, int]:
+    """Resolve (max_entries, max_tokens) for _PrefixTokenMemo.
+    Single-slot desktop runs keep (256, 2_000_000); high-concurrency parallel servers scale up to
+    (1024..2048, 16_000_000) so 96-256 active conversations never thrash their per-session prefix cache.
+    Optional overrides: STRATA_PREFIX_MEMO_MAX_ENTRIES and STRATA_PREFIX_MEMO_MAX_TOKENS."""
+    s = int(slots) if isinstance(slots, int) and slots > 1 else 1
+    default_entries = max(256, min(2048, s * 4)) if s > 1 else 256
+    default_tokens = max(2_000_000, min(16_000_000, s * 65536)) if s > 1 else 2_000_000
+    raw_e = os.environ.get("STRATA_PREFIX_MEMO_MAX_ENTRIES", "").strip()
+    raw_t = os.environ.get("STRATA_PREFIX_MEMO_MAX_TOKENS", "").strip()
+    try:
+        max_entries = max(1, int(raw_e)) if raw_e else default_entries
+    except ValueError:
+        max_entries = default_entries
+    try:
+        max_tokens = max(1024, int(raw_t)) if raw_t else default_tokens
+    except ValueError:
+        max_tokens = default_tokens
+    return max_entries, max_tokens
+
+
 class _PrefixTokenMemo:
     """Thread-safe LRU memoization of full prompts and prefix-free special-token boundaries.
 
@@ -6740,14 +6890,18 @@ class Service:
         # same ids as a full encode: tools/strata_tokenizer.py PromptEncoder).  Tokenizers without resume points
         # encode in full.
         self.prompts = None
+        memo_slots = prompt_encoder_slots(engine)
         if hasattr(tokenizer, "encode_marked") and hasattr(tokenizer, "max_special_len"):
             from strata_tokenizer import PromptEncoder
             # one kept prompt per conversation the engine's cache can hold (--conversation-cache-slots); the
             # encoder's own default without that setting
-            slots = prompt_encoder_slots(engine)
-            self.prompts = PromptEncoder(tokenizer, keep=slots) if slots is not None and slots > 0 \
+            self.prompts = PromptEncoder(tokenizer, keep=memo_slots) if memo_slots is not None and memo_slots > 0 \
                 else PromptEncoder(tokenizer)
-        self._prefix_memo = _PrefixTokenMemo(tokenizer, max_entries=256)
+        memo_entries, memo_tokens = _prefix_memo_limits(memo_slots)
+        self._prefix_memo = _PrefixTokenMemo(tokenizer, max_entries=memo_entries, max_tokens=memo_tokens)
+        self._session_last_rid: OrderedDict[str, int] = OrderedDict()
+        self._session_last_rid_lock = threading.Lock()
+        self._session_last_rid_gen: int | None = None
         self._disconnect_watcher = _ClientDisconnectWatcher(self)
         self._note_tls = threading.local()
         self.http_keepalive: bool = os.environ.get("STRATA_HTTP_KEEPALIVE", "").strip().lower() in ("1", "true", "yes", "on")
@@ -6806,6 +6960,86 @@ class Service:
     def force_text(self, force):
         """forced_call's opening of the call the reply must make, in this model's spelling."""
         return self._force_text(force) if self._force_text is not None else force
+
+    _SESSION_RID_MAX = 4096
+
+    def record_session_rid(self, session_key: str | None, rid: int, engine_gen: int | None = None) -> None:
+        """Record the latest engine request id (`rid`) for a session/cache key so POST /v1/kv/prefetch can
+        target its L2 KV entry without requiring clients to track engine-internal rids."""
+        if not isinstance(session_key, str) or not session_key.strip():
+            return
+        if not isinstance(rid, int) or isinstance(rid, bool) or rid < 0:
+            return
+        sk = session_key.strip()
+        if engine_gen is None:
+            engine_gen = getattr(getattr(self, "engine", None), "gen", None)
+        lock = getattr(self, "_session_last_rid_lock", None)
+        if lock is None:
+            lock = self._session_last_rid_lock = threading.Lock()
+        with lock:
+            cur_gen = getattr(self, "_session_last_rid_gen", None)
+            if engine_gen is not None and cur_gen is not None and engine_gen != cur_gen:
+                self._session_last_rid.clear()
+            if engine_gen is not None:
+                self._session_last_rid_gen = engine_gen
+            d = getattr(self, "_session_last_rid", None)
+            if not isinstance(d, OrderedDict):
+                d = self._session_last_rid = OrderedDict(d or {})
+            d[sk] = rid
+            d.move_to_end(sk)
+            while len(d) > self._SESSION_RID_MAX:
+                d.popitem(last=False)
+
+    def lookup_session_rid(self, session_key: str | None) -> int | None:
+        """Return the last recorded engine rid for `session_key` on the current engine generation, or None."""
+        if not isinstance(session_key, str) or not session_key.strip():
+            return None
+        sk = session_key.strip()
+        cur_gen = getattr(getattr(self, "engine", None), "gen", None)
+        lock = getattr(self, "_session_last_rid_lock", None)
+        if lock is None:
+            d = getattr(self, "_session_last_rid", None)
+            return d.get(sk) if isinstance(d, dict) else None
+        with lock:
+            rec_gen = getattr(self, "_session_last_rid_gen", None)
+            d = getattr(self, "_session_last_rid", None)
+            if not isinstance(d, dict):
+                return None
+            if cur_gen is not None and rec_gen is not None and cur_gen != rec_gen:
+                d.clear()
+                self._session_last_rid_gen = cur_gen
+                return None
+            rid = d.get(sk)
+            if rid is not None and isinstance(d, OrderedDict):
+                d.move_to_end(sk)
+            return rid
+
+    def _supports_logit_bias(self) -> bool:
+        """The engine takes token biases (its INFO says so) and is not the all-cards split engine or one of the
+        standalone engines that refuse logit_bias."""
+        return bool(getattr(self.engine, "info", {}).get("logit_bias") == 1
+                    and not getattr(self.engine, "split_engine", False)
+                    and not getattr(self.engine, "hy4_engine", False)
+                    and not getattr(self.engine, "inkling_engine", False)
+                    and not getattr(self.engine, "ling32_engine", False)
+                    and not getattr(self.engine, "nemochonk_engine", False)
+                    and not getattr(self.engine, "muse_engine", False)
+                    and not getattr(self.engine, "dsv41_engine", False)
+                    and not getattr(self.engine, "q4s_engine", False))
+
+    def tool_call_ban_ids(self) -> tuple[int, ...]:
+        """#8649 / #7546: the vocabulary ids of the single special tokens that open a tool call in the active parser's
+        dialect (parser_cls.tool_call_openers()).  tool_choice "none" bans them so the model cannot start a call
+        although its tools stay in the prompt."""
+        specials = getattr(self.tok, "special_tokens", None)
+        if not isinstance(specials, dict):
+            return ()
+        openers = getattr(self.parser_cls, "tool_call_openers", lambda: ())()
+        n_vocab = len(getattr(self.tok, "tokens", ())) or None
+        ids = {tid for tid in (specials.get(tag) for tag in openers)
+               if isinstance(tid, int) and not isinstance(tid, bool)
+               and tid >= 0 and (n_vocab is None or tid < n_vocab)}
+        return tuple(sorted(ids))
 
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()
@@ -9008,7 +9242,7 @@ class Service:
         return digests[-1] if digests else None
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-            declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
+            declared_only=False, deferred=False, parse_tools=True) -> Iterator[tuple[str, object]]:
         """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
         ka = self.keep_awake
         if ka is not None:
@@ -9025,7 +9259,8 @@ class Service:
                              deadline=None if self.queue_timeout_s is None else time.monotonic() + self.queue_timeout_s)
                 counted = True
             reasoning, content, calls = [], [], []
-            for item in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred):
+            for item in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
+                                  parse_tools):
                 if item[0] == "event" and item[1].kind in ("reasoning", "content"):
                     (reasoning if item[1].kind == "reasoning" else content).append(item[1].text or "")
                 elif item[0] == "event" and item[1].kind == "tool_call" and item[1].call is not None:
@@ -9059,7 +9294,7 @@ class Service:
                     f"loop_passes: engine was started without --loop-adapter (only 1 is valid, got {lp})")
 
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-             declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
+             declared_only=False, deferred=False, parse_tools=True) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
         req_explicit_loop_passes = isinstance(sampling, dict) and sampling.get("loop_passes") is not None
@@ -9085,6 +9320,14 @@ class Service:
             loaded_passes = int(((getattr(self.engine, "info", None) or {}).get("loop_passes")) or 0)
             if loaded_passes >= 2:
                 sampling = {**(sampling or {}), "loop_passes": 1}
+        if not parse_tools and self._supports_logit_bias() and (ban_ids := self.tool_call_ban_ids()):
+            # #8649 / #7546: tool_choice "none" (and post-max_rounds final answer) keeps tools in the prompt and
+            # bans the dialect's call opener instead of hiding them; merged on a shallow copy.
+            n_vocab = len(getattr(self.tok, "tokens", ())) or None
+            bias = bias_api.normalize((sampling or {}).get("logit_bias"), n_vocab)
+            merged = {**bias, **{tid: -100.0 for tid in ban_ids}}
+            if n_vocab is None or sum(b == -100.0 for b in merged.values()) < n_vocab:
+                sampling = {**(sampling or {}), "logit_bias": merged}
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
         # #6734: Inkling-2-Mini writes hidden thinking whatever the request asks for (even with its effort at "none"), so its budget
         # (the request's or the answer room's) applies to every request: the parser reports the hidden block (`reasoning_now`)
@@ -9114,9 +9357,13 @@ class Service:
         soft_landing_on = req_soft if isinstance(req_soft, bool) else bool(self.reasoning_soft_landing)
         landing = soft_landing_plan(budget, max_new) if (thinking and soft_landing_on) else None
         noted = False                                   # the landing note was written
-        parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
-                                 recover=self.tool_call_recovery, declared_only=declared_only,
-                                 deferred=deferred or self.undeclared_tool_calls == "call")   # #4622: opt-in, as for a deferred tool
+        if not parse_tools:            # #8649 / #7546 tool_choice "none": no call is read at all
+            parser = self.parser_cls(thinking=thinking, tools=None, stream_tools=True, recover=False,
+                                     declared_only=True, deferred=False, parse_tools=False)
+        else:
+            parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
+                                     recover=self.tool_call_recovery, declared_only=declared_only,
+                                     deferred=deferred or self.undeclared_tool_calls == "call")   # #4622: opt-in, as for a deferred tool
         inkling_special_ids = None
         if self.inkling and hasattr(parser, "feed_token"):
             types = getattr(self.tok, "token_types", None)
@@ -9141,13 +9388,14 @@ class Service:
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
 
-        # the names the parser takes as declared: the request's tools and those its history called (#4663)
-        declared = [t.get("name") for t in with_history_tools(tools, sampling) or []
-                    if isinstance(t, dict) and isinstance(t.get("name"), str)]
+        # the names the parser takes as declared: the request's tools and those its history called (#4663);
+        # under tool_choice "none" nothing is declared and the markup hold is off (#8649)
+        declared = [] if not parse_tools else [t.get("name") for t in with_history_tools(tools, sampling) or []
+                                               if isinstance(t, dict) and isinstance(t.get("name"), str)]
         # (a): armed for a request with tools, across OutputParser, JsonOutputParser, Hy4OutputParser and InklingOutputParser
         hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family in (None, "qwen4")
                                    and issubclass(self.parser_cls, OutputParser)))
-        parser_done, markup_retried = False, None
+        parser_done, markup_retried, budget_wrapped = False, None, False
 
         def cut(evs):
             """The events with the answer's text cut at a stop string (OpenAI stop, Anthropic stop_sequences), then
@@ -9454,12 +9702,14 @@ class Service:
                                         if landing is None:
                                             if thought >= budget:
                                                 wrap = True
+                                                budget_wrapped = True
                                                 break
                                         else:
                                             # soft landing: at the end of a sentence, or once the grace is spent
                                             ended = landing_sentence_end(ltail)
                                             if thought >= budget and (ended or thought >= budget + landing[1]):
                                                 wrap = True
+                                                budget_wrapped = True
                                                 break
                                             if not noted and thought >= landing[0] and ended:
                                                 note = True
@@ -9680,10 +9930,14 @@ class Service:
                                           flush=True)
                                     max_new -= len(extra)       # the note is prompt: the reply keeps inside the context
                                     prompt = prompt + seg + extra
-                                    parser = self.parser_cls(thinking=False, tools=with_history_tools(tools, sampling),
-                                                             stream_tools=True, recover=self.tool_call_recovery,
-                                                             declared_only=declared_only,
-                                                             deferred=deferred or self.undeclared_tool_calls == "call")
+                                    parser = (self.parser_cls(thinking=False, tools=None, stream_tools=True,
+                                                              recover=False, declared_only=True, deferred=False,
+                                                              parse_tools=False) if not parse_tools
+                                              else self.parser_cls(thinking=False,
+                                                                   tools=with_history_tools(tools, sampling),
+                                                                   stream_tools=True, recover=self.tool_call_recovery,
+                                                                   declared_only=declared_only,
+                                                                   deferred=deferred or self.undeclared_tool_calls == "call"))
                                     detok, tail, parser_done, force, budget = Detokenizer(self.tok), "", False, None, None
                                     if forced_text:     # a forced call (tool_choice): its opening again, read as
                                         for ev in cut(parser.feed(forced_text)):     # if the model had written it
@@ -9987,6 +10241,10 @@ class Service:
             prompt_total = image_prompt_tokens
         else:
             prompt_total = None
+        # #11349: if the thinking budget fired inside max_tokens and the model stopped with no visible answer or tool call,
+        # report finish="length" rather than a misleading "stop" so agent loops know the reply hit a budget.
+        if budget_wrapped and not answered and finish == "stop":
+            finish = "length"
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "reasoning_tokens": thinking_n,
                 "reasoning_recoveries": recovery_count}
@@ -10053,7 +10311,9 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
     messages = list(messages)
     while True:
         text, reasoning, calls, own_calls = [], [], [], 0
-        for kind, x in svc.run(ids, thinking, tools, max_new, sampling, cancel, declared_only=True):
+        run_kw = {"parse_tools": False} if finalizing else {}
+        for kind, x in svc.run(ids, thinking, None if finalizing else tools, max_new, sampling, cancel,
+                               declared_only=True, **run_kw):
             if kind == "done":
                 done = x
                 continue
@@ -10122,10 +10382,10 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         messages += [{"role": "tool", "content": r} for r in results]
         if rounds >= max_rounds:
             finalizing = True
-            tools = None
-            system_end = next((index for index, message in enumerate(messages)
-                               if message.get("role") not in ("system", "developer")), len(messages))
-            messages.insert(system_end, {"role": "system", "content":
+            # #9426 / #8649 (ALL-59): keep `tools` in the prompt so KV prefix cache stays intact, disable tool parsing
+            # (parse_tools=False + opener logit_bias ban on the finalizing pass), and append the limit note AFTER the
+            # last tool result so the cached prompt prefix stays untouched.
+            messages.append({"role": "tool", "content":
                 f"The tool-use limit of {max_rounds} rounds has been reached. No tools are available for this final "
                 "reply. Answer the user's original request in their language using the results already obtained. "
                 "Explain any gaps in the available evidence. Do not request or emit further tool calls."})
@@ -10164,9 +10424,11 @@ def prompt_progress(svc: Service):
             "time_ms": int(getattr(engine, "progress_ms", 0) or 0)}
 
 
-def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None):
+def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None,
+                  parse_tools=True):
     """`run`: the events to send instead of Service.run's (run_with_mcp); its ("mcp", {...}) items become chunks with
-    an empty delta and a `strata_mcp` field, which only the web app reads.  `force`: see Service.run."""
+    an empty delta and a `strata_mcp` field, which only the web app reads.  `force`: see Service.run.
+    `parse_tools` false (tool_choice "none"): see Service._run."""
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
     model = svc.model_for(req)
     # llama.cpp's flag, and its default: a client that wants prompt progress asks for it, and nothing changes for one
@@ -10201,7 +10463,9 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     finished = set()                               # ... and the ones whose final tool_call came (#211)
     answered_done = False                          # the run's own end (its "done" event) arrived
     born = getattr(svc.engine, "gen", None)        # the engine process this request is on (read again with every event: a start inside the run is its own)
-    for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True):
+    run_kw = {} if parse_tools else {"parse_tools": False}
+    for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
+                                                       declared_only=True, **run_kw):
         born = getattr(svc.engine, "gen", born)
         if kind == "ping":
             # a PP line: the prompt is being read and there is nothing to say yet.  It used to be only the SSE comment;
@@ -10337,7 +10601,8 @@ _ANTHROPIC_EVENT_BLOCK_KIND = {
 _ANTHROPIC_STOP_REASON = {"stop": "end_turn", "length": "max_tokens", "cancel": "end_turn"}
 
 
-def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, deferred=False):
+def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, deferred=False,
+                     parse_tools=True):
     mid = "msg_" + uuid.uuid4().hex[:24]
     yield "message_start", {"type": "message_start", "message": {
         "id": mid, "type": "message", "role": "assistant", "model": svc.model_for(req), "content": [],
@@ -10351,8 +10616,9 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
         yield "content_block_stop", {"type": "content_block_stop", "index": index}
 
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came (#211)
+    run_kw = {} if parse_tools else {"parse_tools": False}
     for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True,
-                           deferred=deferred):
+                           deferred=deferred, **run_kw):
         if kind == "event":
             ev: Event = x
             ev_kind = ev.kind
@@ -11398,34 +11664,46 @@ def make_handler(svc: Service):
             if path.startswith("/slots/") and not self._own_page("conversations can be saved or restored"):
                 return
             if path == "/v1/kv/prefetch":
-                # Wave S28: Non-blocking L2 RAM -> GPU HBM2 KV prefetch hint (e.g. from DSH during tool exec).
+                # Wave S28 / S66-E: Non-blocking L2 RAM -> GPU HBM2 KV prefetch hint (e.g. from DSH during tool exec).
                 try:
                     clen = int(self.headers.get("Content-Length") or 0)
                     raw = self.rfile.read(clen) if clen > 0 else b""
                     data = json.loads(raw.decode("utf-8")) if raw else {}
+                    if not isinstance(data, dict):
+                        raise ValueError("JSON body must be an object")
                 except Exception:
                     self._json(400, {"error": {"type": "invalid_request_error", "message": "invalid JSON body"}})
                     return
                 rid = data.get("rid")
                 if rid is None:
-                    sk = data.get("session_id") or data.get("cache_key")
-                    if isinstance(sk, str) and sk:
-                        rid = getattr(svc, "_session_last_rid", {}).get(sk)
-                if not isinstance(rid, int) or rid < 0:
+                    sk = (data.get("session_id") or data.get("cache_key") or data.get("prompt_cache_key")
+                          or self.headers.get("X-DSH-Session-Id") or self.headers.get("X-Session-Id")
+                          or self.headers.get("X-Session-Affinity") or self.headers.get("Session-Id"))
+                    if isinstance(sk, str) and sk.strip():
+                        lookup = getattr(svc, "lookup_session_rid", None)
+                        rid = lookup(sk) if callable(lookup) else getattr(svc, "_session_last_rid", {}).get(sk.strip())
+                if not isinstance(rid, int) or isinstance(rid, bool) or rid < 0:
                     self._json(202, {"status": "not_found", "rid": -1})
                     return
                 eng = getattr(svc, "engine", None)
                 sent = False
-                if eng is not None and getattr(eng, "proc", None) is not None and eng.proc.stdin is not None:
+                pf_fn = getattr(eng, "prefetch", None)
+                if callable(pf_fn):
+                    sent = bool(pf_fn(rid))
+                elif eng is not None and getattr(eng, "proc", None) is not None and eng.proc.stdin is not None:
+                    stdin = eng.proc.stdin
+                    wire = f"PREFETCH {rid}\n"
+                    is_text = isinstance(getattr(stdin, "encoding", None), str) or hasattr(stdin, "newlines")
+                    payload = wire if is_text else wire.encode("ascii")
+                    wl = getattr(eng, "wlock", None) or getattr(eng, "write_lock", None)
                     try:
-                        wl = getattr(eng, "write_lock", None)
                         if wl is not None:
                             with wl:
-                                eng.proc.stdin.write(f"PREFETCH {rid}\n".encode("ascii"))
-                                eng.proc.stdin.flush()
+                                stdin.write(payload)
+                                stdin.flush()
                         else:
-                            eng.proc.stdin.write(f"PREFETCH {rid}\n".encode("ascii"))
-                            eng.proc.stdin.flush()
+                            stdin.write(payload)
+                            stdin.flush()
                         sent = True
                     except Exception:
                         sent = False
@@ -11978,22 +12256,41 @@ def make_handler(svc: Service):
                 raise ValueError("warm requires 'messages' or 'prompt_ids'")
             self._json(200, svc.warm_session(ids))
 
+        def _session_key(self, req: dict | None) -> str | None:
+            """Extract optional client session / cache-affinity key from request body or headers for /v1/kv/prefetch."""
+            if isinstance(req, dict):
+                for field in ("prompt_cache_key", "session_id"):
+                    v = req.get(field)
+                    if isinstance(v, str) and v.strip():
+                        return v.strip()
+            for hdr in ("X-DSH-Session-Id", "X-Session-Id", "X-Session-Affinity", "Session-Id"):
+                v = self.headers.get(hdr)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+            return None
+
+        def _bind_session_rid(self, cancel: threading.Event, session_key: str | None) -> None:
+            if session_key:
+                cancel._strata_on_rid = lambda rid, born=None, k=session_key: svc.record_session_rid(k, rid, born)
+
         def _openai(self, req):
+            session_key = self._session_key(req)
             req = svc.with_shared(req, "openai")
             if req.get("grammar") is not None:                # #10623: native engines have no GBNF grammar decoder; refuse loudly instead of silently generating unconstrained text
                 raise ValueError("grammar is not supported; use response_format with json_object or json_schema instead")
-            ck = req.get("prompt_cache_key")                  # OpenAI: a string the client groups requests by: checked and otherwise ignored (a slot is chosen by what it holds of the prompt, never by a key)
+            ck = req.get("prompt_cache_key")                  # OpenAI: a string the client groups requests by (validated; also indexes /v1/kv/prefetch)
             if ck is not None and (not isinstance(ck, str) or len(ck) > 1024):
                 raise ValueError("prompt_cache_key must be a string of at most 1024 characters")
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             messages, tools, kw = openai_to_messages(req)
             require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
             self._no_local_images(messages)
-            if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
-                tools = None
-            force = svc.force_text(forced_call(req.get("tool_choice"), tools))      # a bad value is a 400 before anything is sent
+            # #8649 / #7546: tool_choice "none" keeps the request's tools in the prompt (the conversation's cached prefix):
+            # no call is read (parse_tools=False) and the engine bans the dialect's opener where supported.
+            no_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
+            force = None if no_tools else svc.force_text(forced_call(req.get("tool_choice"), tools))      # a bad value is a 400 before anything is sent
             native_format = bool(getattr(svc, "nemochonk", False) and getattr(svc.template, "native_json_schema", False))     # NemoChonk: the schema goes into [MODEL_SETTINGS], no directive in the prompt
-            messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(tools), inject_prompt=not native_format)
+            messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(tools) and not no_tools, inject_prompt=not native_format)
             if validator is not None and native_format:
                 kw = {**kw, "json_schema": format_schema(req.get("response_format"))}
             if validator is not None and req.get("strata_mcp"):
@@ -12023,7 +12320,7 @@ def make_handler(svc: Service):
                     raise ValueError(f"allowed_token_ids: {bad[0]} is outside the vocabulary "
                                      f"(0..{n_vocab - 1})")
             bias_api.validate_request(req, svc.engine, len(getattr(svc.tok, "tokens", ())) or None)
-            use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
+            use_mcp = (not no_tools) and req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py); "none" runs no MCP tool
             own = {t.get("name") for t in tools or [] if isinstance(t, dict)}   # #592: a second line of defence
             if use_mcp:
                 if not self._own_page("MCP tools can be used"):   # tools run with the user's rights on this PC
@@ -12043,12 +12340,14 @@ def make_handler(svc: Service):
                     req = {**req, "strata_predict": predict}
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             cancel = threading.Event()
+            self._bind_session_rid(cancel, session_key)
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
-            chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
+            chunks = openai_chunks(svc, req, ids, thinking, None if no_tools else tools, max_new, cancel, run=run,
+                                   force=force, parse_tools=not no_tools)
             if validator is not None:
                 chunks = structured_chunks(chunks, validator)
             chunks = self._capture(chunks, "openai")
@@ -12137,6 +12436,7 @@ def make_handler(svc: Service):
             if title is not None:
                 return self._responses_ready(req, title)
             cancel = threading.Event()
+            self._bind_session_rid(cancel, self._session_key(req))
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             try:
                 ids, thinking, tools, max_new, asm, validator, req, force = self._responses_prepare(req, cancel)
@@ -12159,7 +12459,8 @@ def make_handler(svc: Service):
                 yield from asm.start()
                 done = None
                 quiet = time.monotonic()                     # #7132: the last time a byte went out
-                for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force):
+                run_kw = {"parse_tools": False} if tool_choice_of(req.get("tool_choice"))[0] == "none" else {}
+                for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force, **run_kw):
                     if kind == "ping":
                         quiet = time.monotonic()
                         yield None
@@ -12258,7 +12559,10 @@ def make_handler(svc: Service):
             req = {k: v for k, v in req.items() if k != "prompt_cache_key"}      # accepted and ignored here: Codex gives every sub-agent the same key (serve/responses.py)
             messages = responses_api.input_messages(req)
             tools, names, skipped = responses_api.request_tools(req)
-            force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # "required" / {"type": "function", "name": N}
+            # #8649 / #7546: tool_choice "none" keeps tools in the prompt (request_tools does not hide them);
+            # no call is read (parse_tools=False) and the engine bans the dialect's opener where supported.
+            no_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
+            force = None if no_tools else svc.force_text(forced_call(req.get("tool_choice"), tools))   # "required" / {"type": "function", "name": N}
             kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()})
             try:
                 self._no_local_images(messages)              # as on the chat route: no file read for a foreign page
@@ -12266,7 +12570,9 @@ def make_handler(svc: Service):
                 raise ResponsesError(str(e), "input") from None
             native_format = bool(getattr(svc, "nemochonk", False) and getattr(svc.template, "native_json_schema", False))
             try:
-                messages, validator = prepare_format(responses_api.text_format(req), messages, with_tools=bool(tools), inject_prompt=not native_format)
+                messages, validator = prepare_format(responses_api.text_format(req), messages,
+                                                     with_tools=bool(tools) and not no_tools,
+                                                     inject_prompt=not native_format)
             except ValueError as e:
                 raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
             if validator is not None and native_format:
@@ -12325,14 +12631,15 @@ def make_handler(svc: Service):
             # cache, stay as they were) the parser and the response accept exactly those names as declared - never a
             # guessed one.  tool_choice "none" (tools None) hides the found tools too.
             found, found_names = responses_api.client_found_tools(req)
-            if tools is not None and found:
+            if tools is not None and found and not no_tools:
                 tools = tools + [t for t in found if t["name"] not in names]
                 names = {**found_names, **names}
             include = req.get("include") if isinstance(req.get("include"), list) else []
-            asm = responses_api.Assembler(req, svc.model_for(req), len(ids), names,
+            asm = responses_api.Assembler(req, svc.model_for(req), len(ids), {} if no_tools else names,
                                           "reasoning.encrypted_content" in include, validator is not None)
-            # the request is also the sampling dict, as on the chat path (temperature, top_p, top_k, seed, ...)
-            return ids, thinking, tools, max_new, asm, validator, req, force
+            # the request is also the sampling dict, as on the chat path (temperature, top_p, top_k, seed, ...);
+            # "none": the parser gets no tools either (the prompt above kept them), and Service.run reads no call
+            return ids, thinking, None if no_tools else tools, max_new, asm, validator, req, force
 
         def _tokenize(self, req):
             """POST /tokenize: the prompt this server would read, rendered and tokenized - the model does not run.
@@ -12370,13 +12677,12 @@ def make_handler(svc: Service):
                 req = svc.with_shared(req, "openai")
                 messages, tools, kw = openai_to_messages(req)
                 require_messages(messages)
-                if req.get("strata_mcp") is True and svc.mcp is not None:
+                no_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
+                if (not no_tools) and req.get("strata_mcp") is True and svc.mcp is not None:
                     raise ValueError("strata_mcp is not counted: the MCP tools a chat request adds are not part of this "
                                      "count; send the request without it")
-                if tool_choice_of(req.get("tool_choice"))[0] == "none":
-                    tools = None
-                force = svc.force_text(forced_call(req.get("tool_choice"), tools))
-                messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(tools))   # its schema is written into the prompt
+                force = None if no_tools else svc.force_text(forced_call(req.get("tool_choice"), tools))
+                messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(tools) and not no_tools)   # its schema is written into the prompt
                 if validator is not None and req.get("strata_mcp"):
                     raise ValueError("structured response_format with MCP is not supported")   # as the chat route says it
                 kw["add_generation_prompt"] = bool(req.get("add_generation_prompt", True))
@@ -12422,6 +12728,7 @@ def make_handler(svc: Service):
             self._json(200, {"input_tokens": len(ids)})
 
         def _anthropic(self, req):
+            session_key = self._session_key(req)
             svc.load()
             # #6460: check whether the client asked for thinking BEFORE with_shared fills server-default effort
             asked_thinking = _anthropic_client_asked_thinking(req)
@@ -12430,15 +12737,19 @@ def make_handler(svc: Service):
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             self._no_local_images(messages)
             callable_tools, deferred = anthropic_tools(req)     # #4663: the deferred tools are callable, unlisted
-            if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
-                tools = callable_tools = None
-            force = svc.force_text(forced_call(req.get("tool_choice"), tools, callable_tools))   # "any" / {"type": "tool", "name": N}
+            # #8649 / #7546: Anthropic's {"type": "none"} keeps tools in the prompt (KV prefix intact):
+            # no call is read (parse_tools=False) and the engine bans the dialect's opener where supported.
+            no_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
+            if no_tools:
+                callable_tools, deferred = None, False
+            force = None if no_tools else svc.force_text(forced_call(req.get("tool_choice"), tools, callable_tools))   # "any" / {"type": "tool", "name": N}
             max_new = token_limit(req.get("max_tokens"), "max_tokens") or 0   # 0/-1: the rest of the context
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             cancel = threading.Event()
+            self._bind_session_rid(cancel, session_key)
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             try:
                 ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
@@ -12459,7 +12770,7 @@ def make_handler(svc: Service):
                     raise ValueError(e.anthropic_text()) from None
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force,
-                                      deferred=deferred)
+                                      deferred=deferred, parse_tools=not no_tools)
             events = self._capture(events, "anthropic")
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(events))

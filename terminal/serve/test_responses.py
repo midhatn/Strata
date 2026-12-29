@@ -135,7 +135,8 @@ class Parsing(unittest.TestCase):
         self.assertEqual(names["mcp_fs.read"], ("mcp_fs", "read", "function"))
         self.assertEqual(names["apply_patch"], (None, "apply_patch", "custom"))
         self.assertEqual(skipped, ["web_search"])
-        self.assertIsNone(request_tools({"tools": TOOLS, "tool_choice": "none"})[0])
+        # ALL-59 (#8649): tool_choice="none" keeps tools in prompt so KV prefix stays cached
+        self.assertEqual([t["name"] for t in request_tools({"tools": TOOLS, "tool_choice": "none"})[0]], ["exec_command"])
 
     def test_additional_tools_input_items_are_accepted(self):
         """#782: Codex sends an `additional_tools` input item; it used to be refused with a 400."""
@@ -1236,9 +1237,9 @@ class CodexCompactionOverHttp(Server):
         self.parser_tools = []
         run = self.svc.run
 
-        def recorded(ids, thinking, tools, *rest):
+        def recorded(ids, thinking, tools, *rest, **kw):
             self.parser_tools.append(tools)
-            return run(ids, thinking, tools, *rest)
+            return run(ids, thinking, tools, *rest, **kw)
         self.svc.run = recorded
 
     def compaction(self, meta, output="before", between=None, **extra):

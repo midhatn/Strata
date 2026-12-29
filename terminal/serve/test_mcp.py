@@ -469,7 +469,7 @@ class ToolLoop(unittest.TestCase):
         self.assertIn("<tool_response>\nfirst result\n</tool_response>", final_prompt)
         self.assertIn("<tool_response>\nsecond result\n</tool_response>", final_prompt)
         self.assertIn("No tools are available for this final reply", final_prompt)
-        self.assertNotIn("<tools>", final_prompt)
+        self.assertIn("<tools>", final_prompt)
         self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
         self.assertEqual(chunks[-1]["usage"]["prompt_tokens"], len(self.engine.prompts[2]))
 
@@ -487,7 +487,7 @@ class ToolLoop(unittest.TestCase):
         self.assertIn("Keep answers concise.", final_prompt)
         self.assertIn("Use the provided evidence.", final_prompt)
         self.assertIn("<tool_response>\n5\n</tool_response>", final_prompt)
-        self.assertNotIn("<tools>", final_prompt)
+        self.assertIn("<tools>", final_prompt)
 
     def test_max_rounds_counts_rounds_with_multiple_calls(self):
         self.hub.settings["max_rounds"] = 1
@@ -519,7 +519,7 @@ class ToolLoop(unittest.TestCase):
         final_prompt = self.engine.prompt_text(16)
         self.assertIn("<tool_response>\nsource 0\n</tool_response>", final_prompt)
         self.assertIn("<tool_response>\nsource 15\n</tool_response>", final_prompt)
-        self.assertNotIn("<tools>", final_prompt)
+        self.assertIn("<tools>", final_prompt)
         self.assertIn("Summary after sixteen rounds.", "".join(chunk["choices"][0]["delta"].get("content", "")
                                                               for chunk in chunks))
 
@@ -532,7 +532,7 @@ class ToolLoop(unittest.TestCase):
         chunks = self.chunks(text)
         self.assertFalse(any(chunk["choices"][0]["delta"].get("tool_calls") for chunk in chunks))
         self.assertIn("error: it failed on purpose", self.engine.prompt_text(1))
-        self.assertNotIn("<tools>", self.engine.prompt_text(1))
+        self.assertIn("<tools>", self.engine.prompt_text(1))
         self.assertIn("here is what is known", "".join(chunk["choices"][0]["delta"].get("content", "")
                                                      for chunk in chunks))
 

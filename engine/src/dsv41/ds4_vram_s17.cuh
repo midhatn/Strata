@@ -253,14 +253,16 @@ inline void dequantize_q5_k_row(const uint8_t* src_q5k, int k_cols, float* dst_f
 // Returns true iff taking `need_chunks` chunks (of which `need_ik_chunks` carry ik data and the remaining
 // `need_chunks - need_ik_chunks` carry pure c_KV) succeeds without invading the protected 1M ik reserve.
 inline bool hisparse_can_take_mixed(size_t free_chunks, size_t need_chunks, size_t need_ik_chunks,
-                                    size_t ik_reserved_chunks, size_t ik_mapped_chunks) {
+                                    size_t ik_reserved_chunks, size_t ik_mapped_chunks,
+                                    size_t dynamic_ik_floor_chunks = 0u) {
     if (free_chunks < need_chunks) return false;
     const size_t ik_take = std::min(need_chunks, need_ik_chunks);
     const size_t ckv_take = need_chunks - ik_take;
     if (ckv_take == 0u) return true;
     const size_t ik_after = ik_mapped_chunks + ik_take;
     const size_t ik_need_after = (ik_reserved_chunks > ik_after) ? (ik_reserved_chunks - ik_after) : 0u;
-    return (free_chunks - need_chunks) >= ik_need_after;
+    const size_t guard = std::max(ik_need_after, dynamic_ik_floor_chunks);
+    return (free_chunks - need_chunks) >= guard;
 }
 
 // Given pack_prefix_layout's interleaved [ckv_0, ik_0, ckv_1, ik_1, ...] byte sizes and offsets,

@@ -37,7 +37,7 @@ from serve.frontend import Event, WRITTEN_CALLS, _late_system_to_user, _name_too
 
 ENCRYPTED_PREFIX = "strata.r1:"                   # our own reasoning replay strings; others' are ignored
 HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
-                "code_interpreter", "image_generation", "local_shell", "mcp", "tool_search")
+                "code_interpreter", "image_generation", "local_shell", "shell", "apply_patch", "mcp", "tool_search")
 CLIENT_TOOL_SEARCH = "tool_search"                # the template name of a client-side tool_search (it has none)
 CALL_ITEMS = ("function_call", "custom_tool_call", "tool_search_call")
 
@@ -425,9 +425,8 @@ def request_tools(req: dict):
              if isinstance(item, dict) and item.get("type") == "additional_tools" and isinstance(item.get("tools"), list)
              for t in item["tools"]]
     _declare_tools(list(given) + extra, "tools", tools, names, skipped)
-    choice = req.get("tool_choice")
-    if choice == "none":
-        return None, names, skipped
+    # #8649 / #7546: tool_choice "none" keeps its tools too: the prompt stays the conversation's cached prefix;
+    # the route reads no calls (parse_tools=False) and bans the dialect's opener instead of hiding the tools.
     return tools or None, names, skipped
 
 

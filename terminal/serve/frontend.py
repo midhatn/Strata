@@ -678,14 +678,60 @@ def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS, sentinels: frozenset[str]
     return v
 
 
-def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
-    if isinstance(v, str):
-        return any(tag in v for tag in tags)
-    if isinstance(v, dict):
-        return any(_has_tag(x, tags) for x in v.values())
-    if isinstance(v, list):
-        return any(_has_tag(x, tags) for x in v)
+_HAS_TAG_MATCHER_CACHE: dict[tuple[str, ...], tuple[tuple[str, ...], tuple[tuple[str, re.Pattern], ...]]] = {}
+
+
+def _tag_matcher(tags: dict[str, str]) -> tuple[tuple[str, ...], tuple[tuple[str, re.Pattern], ...]]:
+    """Compile tags grouped by first character so every regex keeps C-level memchr prefix skip."""
+    key = tuple(tags)
+    cached = _HAS_TAG_MATCHER_CACHE.get(key)
+    if cached is None:
+        by_ch: dict[str, list[str]] = {}
+        for t in sorted((x for x in set(key) if x), key=len, reverse=True):
+            by_ch.setdefault(t[0], []).append(t)
+        singles: list[str] = []
+        groups: list[tuple[str, re.Pattern]] = []
+        for ch, items in by_ch.items():
+            if len(items) <= 2:
+                singles.extend(items)
+            else:
+                pat = re.compile(re.escape(ch) + "(?:" + "|".join(re.escape(x[1:]) for x in items) + ")")
+                groups.append((ch, pat))
+        cached = (tuple(singles), tuple(groups))
+        if len(_HAS_TAG_MATCHER_CACHE) > 64:
+            _HAS_TAG_MATCHER_CACHE.clear()
+        _HAS_TAG_MATCHER_CACHE[key] = cached
+    return cached
+
+
+def _str_has_tag(text: str, matcher: tuple[tuple[str, ...], tuple[tuple[str, re.Pattern], ...]]) -> bool:
+    if not text:
+        return False
+    singles, groups = matcher
+    for t in singles:
+        if t in text:
+            return True
+    for ch, pat in groups:
+        if ch in text and pat.search(text) is not None:
+            return True
     return False
+
+
+def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
+    if not tags:
+        return False
+    matcher = _tag_matcher(tags)
+
+    def walk(node) -> bool:
+        if isinstance(node, str):
+            return _str_has_tag(node, matcher)
+        if isinstance(node, dict):
+            return any(walk(x) for x in node.values())
+        if isinstance(node, list):
+            return any(walk(x) for x in node)
+        return False
+
+    return walk(v)
 
 
 _TOOL_RESULT_OPEN, _TOOL_RESULT_CLOSE = "<tool_response>", "</tool_response>"
@@ -731,9 +777,11 @@ def mark_json_literals(value, tags: dict[str, str] = LITERAL_TAGS, *, force: boo
     values only; a property named like a control token would still become the control token when the prompt is encoded with the literals parsed."""
     sentinels = frozenset(tags.values())
 
+    matcher = _tag_matcher(tags)
+
     def has(v):
         if isinstance(v, str):
-            return any(tag in v for tag in tags)
+            return _str_has_tag(v, matcher)
         if isinstance(v, dict):
             return any(has(k) or has(x) for k, x in v.items())
         if isinstance(v, list):
@@ -910,14 +958,44 @@ def _stable_tool_order(tools: list[dict], name_of) -> list[dict]:
     return sorted(tools, key=lambda t: pos[name_of(t)])
 
 
+BUILTIN_TYPED_TOOLS = frozenset((
+    "web_search", "web_search_preview", "file_search",
+    "computer_use", "computer_use_preview",
+    "code_interpreter", "image_generation",
+    "local_shell", "shell", "apply_patch",
+    "mcp", "tool_search",
+))
+_DATED_BUILTIN_TOOL_RE = re.compile(
+    r"^(?:web_search(?:_preview)?|file_search|computer(?:_use)?(?:_preview)?|"
+    r"code_(?:interpreter|execution)|image_generation|local_shell|bash|"
+    r"text_editor|str_replace_(?:editor|based_edit_tool)|"
+    r"tool_search_tool_(?:regex|bm25))_\d{4}(?:_?\d{2}){2}$"
+)
+
+
+def is_builtin_typed_tool(tool: object) -> bool:
+    """True when `tool` is a nameless allowlisted provider-hosted/built-in tool descriptor
+    (e.g. {"type": "web_search"} or {"type": "computer_use_preview"}) that local serving omits
+    without HTTP 400. Malformed function tools and unknown types fail closed (False)."""
+    if not isinstance(tool, dict):
+        return False
+    kind = tool.get("type")
+    if not isinstance(kind, str) or not kind or kind == "function":
+        return False
+    if "function" in tool or "name" in tool:
+        return False
+    return kind in BUILTIN_TYPED_TOOLS or bool(_DATED_BUILTIN_TOOL_RE.match(kind))
+
+
 def _tool_list(value, wrapper: str | None) -> list[dict]:
     """#592: a request's "tools" as a list of tool objects, each with a name - in the OpenAI shape
     {"type": "function", "function": {"name": ...}} (`wrapper` "function"; a bare {"name": ...} is still taken), or
-    in the Anthropic shape {"name": ...} (`wrapper` None).  A value that is not (a string such as "auto", a list of
-    names, an object without a name) is a ValueError - a 400 naming the field - where it used to take the request
-    thread down with no reply at all.  No value (or an empty one) is no tools, as always.  A tool's schema -
-    "parameters" in the OpenAI shape, "input_schema" in the Anthropic one - is an object when it is there, for the
-    same reason: a string or a list passed and raised later instead, on the model's first call of that tool."""
+    in the Anthropic shape {"name": ...} (`wrapper` None).  Nameless allowlisted built-in/hosted tool descriptors
+    (e.g. {"type": "web_search"}, {"type": "computer_use_preview"}) are omitted cleanly without HTTP 400 while
+    malformed function tools and unknown nameless types still fail closed with ValueError (HTTP 400).
+    No value (or an empty one) is no tools, as always.  A tool's schema - "parameters" in the OpenAI shape,
+    "input_schema" in the Anthropic one - is an object when it is there, for the same reason: a string or a list
+    passed and raised later instead, on the model's first call of that tool."""
     if not value:
         return []
     shape = ('{"type": "function", "function": {"name": ..., "parameters": {...}}}' if wrapper else
@@ -927,7 +1005,10 @@ def _tool_list(value, wrapper: str | None) -> list[dict]:
     except ValueError:
         raise ValueError(f"tools must be a list of tool objects, each {shape}") from None
     key = "parameters" if wrapper else "input_schema"
+    kept: list[dict] = []
     for i, t in enumerate(tools):
+        if is_builtin_typed_tool(t):
+            continue
         fn = t.get(wrapper, t) if wrapper and t.get("type") == wrapper else t
         if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]:
             raise ValueError(f"tools[{i}] has no name: each tool must be {shape}")
@@ -937,7 +1018,10 @@ def _tool_list(value, wrapper: str | None) -> list[dict]:
             # AttributeError in the request thread - after the 200 and whatever the model had said before the call
             raise ValueError(f'tools[{i}] ({fn["name"]}): "{key}" must be an object (the JSON schema of its '
                              f"parameters), not {type(schema).__name__}")
-    return _stable_tool_order(tools, lambda t: (t.get(wrapper, t) if wrapper and t.get("type") == wrapper else t)["name"])
+        kept.append(t)
+    if not kept:
+        return []
+    return _stable_tool_order(kept, lambda t: (t.get(wrapper, t) if wrapper and t.get("type") == wrapper else t)["name"])
 
 
 def declared_parameters(tools, name):
@@ -2395,11 +2479,20 @@ def without_plural(name):
 
 
 def is_string_array(prop):
-    """#6285: a parameter declared `array` whose items are strings."""
+    """#6285 / #11031: a parameter declared `array` whose items are strictly strings (not objects or unions allowing objects)."""
     if not isinstance(prop, dict) or declared_type(prop) != "array":
         return False
     items = prop.get("items")
-    return isinstance(items, dict) and _declares(declared_type(items), "string")
+    if not isinstance(items, dict):
+        return False
+    for combo in ("anyOf", "oneOf", "allOf"):
+        opts = items.get(combo)
+        if isinstance(opts, list) and any(isinstance(o, dict) and declared_type(o) != "string" for o in opts):
+            return False
+    t = declared_type(items)
+    if isinstance(t, list):
+        return bool(t) and all(x == "string" for x in t)
+    return t == "string"
 
 
 def borrowed_parameter(written, props, required):
@@ -2697,8 +2790,13 @@ class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
 
+    @classmethod
+    def tool_call_openers(cls) -> tuple[str, ...]:       # the special tokens that open a call in this parser's dialect
+        return (CALL_START,)                             # (tool_choice "none" bans them, see Service.tool_call_ban_ids)
+
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False,
+                 parse_tools: bool = True):
         self.state = "reasoning" if thinking else "content"
         self.buf = ""
         self.lead = False
@@ -2794,6 +2892,13 @@ class OutputParser:
         self._special_think_tail: int | None = None   # distance from end of self.buf for a dedicated special </think> token (Qwen4 248069)
         self._held = ""              # #5276/#5409: the end of a misspelt opener or a prefixed name still arriving (see _prefixed)
         self._call_open = CALL_START # the opener text consumed when entering call/json/invoke (restored if cut off or invalid)
+        # tool_choice "none" (#8649 / #7546): the request's tools stay in the prompt (the conversation's cached prefix),
+        # but no call is read: an opener that arrives is the answer's text, and nothing counts as declared.
+        self.parse_tools = parse_tools
+        if not parse_tools:
+            self.schemas, self.aliases = {}, {}
+            self.deferred = self.recover = False
+            self.declared_only = True
         self._reset_scan()
 
     @property
@@ -3823,7 +3928,7 @@ class OutputParser:
                         self.buf = ""
                         return out
                     self.buf, self.lead = stripped, False
-                i = self.buf.find(CALL_START)
+                i = self.buf.find(CALL_START) if self.parse_tools else -1
                 stray = self._stray_think_at() if self.after_think else -1
                 if stray >= 0 and (i < 0 or stray < i):
                     # #4077: the reasoning ended at a `</think>` the model wrote while thinking (quoting the format on a
@@ -3876,12 +3981,15 @@ class OutputParser:
                 if i < 0:
                     # Hold a partial tag AND the newlines before it: if a tool call follows, they are dropped,
                     # so emitting them early would make streamed and whole outputs differ.
-                    tags = (CALL_START, THINK_END) if self.after_think else (CALL_START,)
-                    if self.recover and self.schemas:
-                        tags += (FUNCTION_CALLS_START, "<invoke ")
-                    # the start of a closing tag waits for the next characters too, so a reply that ends on one ("\n</"
-                    # after its calls) can drop it at finish() instead of having already sent it
-                    tags += _CLOSING_HOLD
+                    if self.parse_tools:
+                        tags = (CALL_START, THINK_END) if self.after_think else (CALL_START,)
+                        if self.recover and self.schemas:
+                            tags += (FUNCTION_CALLS_START, "<invoke ")
+                        # the start of a closing tag waits for the next characters too, so a reply that ends on one ("\n</"
+                        # after its calls) can drop it at finish() instead of having already sent it
+                        tags += _CLOSING_HOLD
+                    else:                                        # tool_choice "none": no call can open here, only a stray `</think>` can
+                        tags = (THINK_END,) if self.after_think else ()
                     j = len(self.buf) - self._hold(self.buf, tags)
                     if self.recover and self.schemas:            # a line that may be becoming a bare <function=
                         k = self.buf.rfind("\n") + 1
@@ -3889,7 +3997,7 @@ class OutputParser:
                         opener = tail.lstrip(" \t")         # indented like _opener_ok allows: whole parsing takes it
                         if tail and FUNC_START.startswith(opener) and self._ok_at(k + len(tail) - len(opener)):
                             j = min(j, k)
-                    while j > 0 and self.buf[j - 1] == "\n":
+                    while tags and j > 0 and self.buf[j - 1] == "\n":
                         j -= 1
                     if j > 0:
                         out.append(Event("content", self._track(self.buf[:j])))
@@ -4198,7 +4306,7 @@ class OutputParser:
             return out
         if self.state == "reasoning" and self.buf == THINK_END:   # the output ends on a held `</think>`: its end
             self.buf, self.state = "", "content"
-        if self.state == "content" and reason in (None, "stop") and _closing_tag_stub(self.buf):
+        if self.parse_tools and self.state == "content" and reason in (None, "stop") and _closing_tag_stub(self.buf):
             # a reply that ends on the first characters of a closing tag it never wrote out ("\n</" after its calls, seen
             # with Qwen4-35B-A3B through OpenCode): held as a possible tag, it would come out here as the answer's last
             # text, a lone "</" in the chat; an answer never ends on a bare closing tag's first characters
@@ -4252,9 +4360,10 @@ class JsonOutputParser(OutputParser):
     not the server's tool_call_recovery is on.  Everything else (reasoning, code fences, declared-tool rules) is OutputParser's."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False,
+                 parse_tools: bool = True):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=True,
-                         declared_only=declared_only, deferred=deferred)
+                         declared_only=declared_only, deferred=deferred, parse_tools=parse_tools)
 
 
 class Hy4OutputParser(OutputParser):
@@ -4263,11 +4372,17 @@ class Hy4OutputParser(OutputParser):
     OutputParser's.  A call is in the declared-tool form once translated, so the recovery that reads a drifted opener is on, as for the JSON form."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False,
+                 parse_tools: bool = True):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=recover,
-                         declared_only=declared_only, deferred=deferred)
+                         declared_only=declared_only, deferred=deferred, parse_tools=parse_tools)
         from serve import hy4_dialect
-        self._dialect = hy4_dialect.Hy4Dialect()
+        self._dialect = hy4_dialect.Hy4Dialect(parse_tools=parse_tools)
+
+    @classmethod
+    def tool_call_openers(cls) -> tuple[str, ...]:
+        from serve import hy4_dialect
+        return (hy4_dialect.CALLS, hy4_dialect.CALL)
 
     @property
     def has_tool_markup_to_finalize(self) -> bool:
@@ -4288,11 +4403,17 @@ class Ling32OutputParser(OutputParser):
     rules, recovery) is OutputParser's.  Thinking ON ends the prompt with `<think>`, so the reply starts in the reasoning state (`thinking=True`); OFF starts in the answer."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False,
+                 parse_tools: bool = True):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=recover,
-                         declared_only=declared_only, deferred=deferred)
+                         declared_only=declared_only, deferred=deferred, parse_tools=parse_tools)
         from serve import ling32_dialect
-        self._dialect = ling32_dialect.Ling32Dialect(thinking=thinking)
+        self._dialect = ling32_dialect.Ling32Dialect(thinking=thinking, parse_tools=parse_tools)
+
+    @classmethod
+    def tool_call_openers(cls) -> tuple[str, ...]:
+        from serve import ling32_dialect
+        return (ling32_dialect.CALL,)
 
     def feed(self, delta: str) -> list[Event]:
         return super().feed(self._dialect.feed(delta))
@@ -4312,14 +4433,20 @@ class NemochonkOutputParser(JsonOutputParser):
     (the community dialect's bug, PR #10138)."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False,
+                 parse_tools: bool = True):
         super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
-                         declared_only=declared_only, deferred=deferred)
+                         declared_only=declared_only, deferred=deferred, parse_tools=parse_tools)
         from serve import nemochonk_dialect
-        self._dialect = nemochonk_dialect.NemochonkDialect(stream_args=stream_tools)
+        self._dialect = nemochonk_dialect.NemochonkDialect(stream_args=stream_tools, parse_tools=parse_tools)
         self._live_call: ToolCall | None = None
         self.wrap_up = nemochonk_dialect.WRAP_UP                     # what closes the thinking when its budget is spent
         self.wrap_up_short = nemochonk_dialect.WRAP_UP_SHORT
+
+    @classmethod
+    def tool_call_openers(cls) -> tuple[str, ...]:
+        from serve import nemochonk_dialect
+        return (nemochonk_dialect.CALLS,)
 
     @property
     def reasoning_now(self) -> bool:
@@ -4396,13 +4523,19 @@ class InklingOutputParser(JsonOutputParser):
     so `reasoning_effort=none`, interleaved thinking, and direct tool calls all parse cleanly."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False,
+                 parse_tools: bool = True):
         super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
-                         declared_only=declared_only, deferred=deferred)
+                         declared_only=declared_only, deferred=deferred, parse_tools=parse_tools)
         from serve import inkling_dialect
-        self._dialect = inkling_dialect.InklingDialect()
+        self._dialect = inkling_dialect.InklingDialect(parse_tools=parse_tools)
         self.wrap_up = inkling_dialect.REASONING_WRAP_UP       # what closes the thinking when its budget is spent (#6734)
         self.wrap_up_short = inkling_dialect.END_MSG          # ... and when the room left to answer is short: just the block's end
+
+    @classmethod
+    def tool_call_openers(cls) -> tuple[str, ...]:
+        from serve import inkling_dialect
+        return (inkling_dialect.CONTENT_TOOL_JSON, inkling_dialect.CONTENT_TOOL_TEXT)
 
     @property
     def reasoning_now(self) -> bool:
@@ -4443,14 +4576,20 @@ class MuseOutputParser(JsonOutputParser):
     the base parser reads in recovery mode."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False,
+                 parse_tools: bool = True):
         super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
-                         declared_only=declared_only, deferred=deferred)
+                         declared_only=declared_only, deferred=deferred, parse_tools=parse_tools)
         from serve import muse_dialect
-        self._dialect = muse_dialect.MuseDialect(tools)
+        self._dialect = muse_dialect.MuseDialect(tools if parse_tools else None, parse_tools=parse_tools)
         self.wrap_up = muse_dialect.WRAP_UP                 # close to=self and open to=user at the budget
         self.wrap_up_short = muse_dialect.WRAP_UP_SHORT
         self.wrap_up_for_force = muse_dialect.EOM           # a forced call opens its own recipient instead of to=user
+
+    @classmethod
+    def tool_call_openers(cls) -> tuple[str, ...]:
+        from serve import muse_dialect
+        return (muse_dialect.CALLS_OPEN, muse_dialect.TOOL_OPEN)
 
     def _is_string_parameter(self, name, key):
         schema = self.schemas.get(self.aliases.get(name, name)) or {}

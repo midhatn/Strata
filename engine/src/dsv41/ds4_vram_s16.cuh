@@ -182,10 +182,13 @@ inline void hisparse_src_chunks(int64_t kv_pool_toks, int64_t hisparse_ckv_toks,
     }
 }
 
-// Returns true iff c_KV may claim one more chunk from free_chunks without invading the protected 1M ik reserve.
-inline bool hisparse_ckv_can_take_chunk(size_t free_chunks, size_t ik_reserved_chunks, size_t ik_mapped_chunks) {
+// Returns true iff c_KV may claim one more chunk from free_chunks without invading the protected 1M ik reserve
+// or the dynamic ik growth headroom floor (Wave S66-B2, default 0 preserves legacy static-1M check).
+inline bool hisparse_ckv_can_take_chunk(size_t free_chunks, size_t ik_reserved_chunks, size_t ik_mapped_chunks,
+                                        size_t dynamic_ik_floor_chunks = 0u) {
     const size_t ik_need = (ik_reserved_chunks > ik_mapped_chunks) ? (ik_reserved_chunks - ik_mapped_chunks) : 0u;
-    return free_chunks > ik_need;
+    const size_t guard = std::max(ik_need, dynamic_ik_floor_chunks);
+    return free_chunks > guard;
 }
 
 // Compute bidirectional NVLink slice-exchange offsets for fused WQA + WKV sharding.

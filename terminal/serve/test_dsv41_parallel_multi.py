@@ -229,7 +229,7 @@ class Dsv41ParallelArgsAndConfig(unittest.TestCase):
         cfg = {"arch": "deepseek41", "args": ["--model", "m.gguf", "--max-context", "131072"]}
         self.assertNotIn("--parallel", dsv41_kind.engine_args({**cfg, "parallel": 1}, announce=False))
         self.assertNotIn("--parallel", dsv41_kind.engine_args(cfg, announce=False))
-        for ask, want in ((2, "2"), (16, "16"), (64, "64"), (128, "128"), (256, "128")):
+        for ask, want in ((2, "2"), (16, "16"), (64, "64"), (128, "128"), (256, "256"), (512, "256")):
             argv = dsv41_kind.engine_args({**cfg, "parallel": ask}, announce=False)
             self.assertEqual(argv[argv.index("--parallel") + 1], want, ask)
             self.assertNotIn("--batch", argv)

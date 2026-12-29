@@ -195,6 +195,7 @@ public:
     /// The chunked prompt path's chunk (0: windows), and the split's pipeline stages (its groups of GPUs, one after
     /// another): a read of that many chunks keeps them all busy - --parallel's prompt pieces are that many chunks.
     int prompt_chunk() const;
+    int prompt_flow_min() const;
     int pipeline_stages() const;
     /// A request starts (before its prompt): DISK_SKIP_AUTO may switch back on here, never mid-answer.
     void begin_request();
@@ -222,6 +223,7 @@ public:
     /// Wave S23: VMM KV pool pressure & spilled-slot introspection for proactive idle->L2 parking.
     bool kv_has_spilled_slots() const;
     bool kv_slot_is_spilled(int s) const;
+    bool kv_ik_is_spilled(int s) const;
     size_t kv_vmm_min_free_bytes() const;
     int kv_min_avail_pct() const;
     /// One token into each of n conversations (distinct, n <= 16, each at its own next position) through the model

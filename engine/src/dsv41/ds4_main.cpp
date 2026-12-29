@@ -32,12 +32,15 @@
 #include "ds4_marks.hpp"
 #include "ds4_model.hpp"
 #include "ds4_kv_l3_s27.hpp"
+#include "ds4_s66_prefix_l2.hpp"
 #include "ds4_pld.hpp"
 #include "ds4_pctree.hpp"
 #include "ds4_hold_s18.hpp"
 #include "ds4_sched_s19.hpp"
 #include "ds4_sched_s20.hpp"
 #include "ds4_vmm_promote_s23.hpp"
+#include "ds4_s66_hisparse_ik.hpp"
+#include "ds4_s66_prefill_sched.hpp"
 #include "ds4_pipe_s17.cuh"
 #include "ds4_rest_sa.hpp"
 #include "ds4_experts_rule.hpp"
@@ -2179,6 +2182,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         std::vector<long long> seq_last_rid((size_t) nseq, -1);  // last request rid served on each slot (for CLOSE <rid>)
         std::vector<bool> seq_closed((size_t) nseq, false);      // explicitly closed idle session: evicted first
         std::vector<uint64_t> seq_used((size_t) nseq, 0);        // (the least recently used goes first)
+        std::vector<double> seq_idle_since_ms((size_t) nseq, 0.0); // wall-clock idle start for S66-D3 park cooldown
+        bool ultra_decode_turn = false;                            // 1:1 cadence toggle for S66-D2 >256K isolation
         std::vector<std::string> seq_cache_key((size_t) nseq);   // prompt_cache_key affinity tie-breaker
         std::vector<std::vector<Pic>> held_of((size_t) nseq);   // the pictures each one holds (`held`: the bound one's)
         uint64_t use_clock = 0;
@@ -2682,44 +2687,41 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             seq_rid[(size_t) a.seq] = -1;
             seq_last_rid[(size_t) a.seq] = a.r.rid;
             seq_used[(size_t) a.seq] = ++use_clock;
+            seq_idle_since_ms[(size_t) a.seq] = now_ms();
             in.forget(a.r.rid);
         };
         // Wave S23 Track 1: proactively park idle resident VRAM slots into the 80 GiB Host KV L2 pool
         // whenever HBM2 pool pressure is high or active slots are spilled, freeing HBM2 for immediate auto-promotion.
         const auto proactive_park_idle_l2 = [&]() {
             if (!kv_host_cache.enabled() || !strata::ds4::s23::proactive_l2_park_enabled()) return;
+            const double park_now = now_ms();
             bool has_active_spilled = false;
-            bool has_idle_spilled = false;
-            std::vector<strata::ds4::s23::ParkCandidate> cands;
+            std::vector<strata::ds4::s66::ParkCandidateS66> cands;
             cands.reserve((size_t) nseq);
             for (int s = 0; s < nseq; ++s) {
-                strata::ds4::s23::ParkCandidate c{};
+                strata::ds4::s66::ParkCandidateS66 c{};
                 c.slot = s;
                 c.active = (seq_rid[(size_t) s] >= 0);
                 c.closed = seq_closed[(size_t) s];
                 c.spilled = m.kv_slot_is_spilled(s);
                 c.tokens = m.seq_tokens(s).size();
                 c.last_used = seq_used[(size_t) s];
-                if (c.spilled && c.tokens > 0) {
-                    if (c.active) has_active_spilled = true;
-                    else has_idle_spilled = true;
-                }
+                c.idle_ms = (seq_idle_since_ms[(size_t) s] > 0.0)
+                                ? std::max(0.0, park_now - seq_idle_since_ms[(size_t) s])
+                                : 1e9;
+                if (c.spilled && c.tokens > 0 && c.active) has_active_spilled = true;
                 cands.push_back(c);
             }
             const int avail_pct = m.kv_min_avail_pct();
-            const bool low_vram = (avail_pct < strata::ds4::s23::proactive_l2_park_pct());
-            const bool allow_vram_evict = has_active_spilled || low_vram;
-            if (!allow_vram_evict && !has_idle_spilled) return;
-            // Wave S27.4: Protect the 2 most-recently-used open VRAM conversations across tool turns
-            // unless HBM2 VRAM is critically low (<10%), eliminating 310 ms/turn L2 park->restore thrash.
-            const int hot_protect = (avail_pct < 10) ? 0 : strata::ds4::s23::proactive_l2_hot_protect();
-            const auto victims = strata::ds4::s23::pick_proactive_l2_park_victims(
+            // Wave S66-D3: Enforce idle cooldown (DS4_KV_HOST_PARK_COOLDOWN_MS) + VRAM watermark
+            // (DS4_KV_HOST_PARK_VRAM_FREE_PCT) across both resident and HiSparse-spilled open idle
+            // slots so hot multi-turn tool callers stay warm in HBM2 between turns.
+            const auto victims = strata::ds4::s66::pick_proactive_l2_park_victims_s66(
                 cands, kv_host_min, strata::ds4::s23::proactive_l2_park_max(),
-                allow_vram_evict, /*include_idle_spilled=*/true, hot_protect);
+                avail_pct, has_active_spilled, strata::ds4::s23::proactive_l2_hot_protect());
             if (victims.empty()) return;
             // Wave S28.1: Drain all in-flight spipe/pipe GPU waves across all 8 GPUs BEFORE bind(v) + m.reset()
-            // (cuMemUnmap!), fixing the cudaErrorIllegalAddress race observed live at 13:31:04 when a slot parked
-            // while 5 companion conversations were still executing in spipe_q!
+            // (cuMemUnmap!), preventing races when a slot parks while companion conversations are in flight.
             pipe_drain();
             const int orig_bound = m.seq_bound();
             for (int v : victims) {
@@ -2731,6 +2733,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 held.clear();
                 held_of[(size_t) v].clear();
                 seq_closed[(size_t) v] = false;
+                seq_idle_since_ms[(size_t) v] = 0.0;
             }
             bind(orig_bound);
         };
@@ -2760,9 +2763,28 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         size_t several_n = 0;
         for (auto& ap : acts) several_n += ap->reading ? 0 : 1;
         const bool several = several_n > 1;
+        std::vector<Act*> ready_ans;
+        ready_ans.reserve(acts.size());
         for (auto& ap : acts) {
+            if (!ap->reading && !ap->done && !ap->inflight) ready_ans.push_back(ap.get());
+        }
+        // Wave S66-D2: Isolate >256K ultra-long decoders from <=256K decode batches (1:1 cadence),
+        // tracking mid-decode context crossings dynamically from m.seq_pos(seq) BEFORE token emission.
+        if (ready_ans.size() > 1 && strata::ds4::s66::MixedPrefillBudgetCfg::get().ultra_decode_iso) {
+            std::vector<int64_t> ans_pos;
+            ans_pos.reserve(ready_ans.size());
+            for (const Act* cand : ready_ans) ans_pos.push_back(m.seq_pos(cand->seq));
+            const auto usplit = strata::ds4::s66::partition_ultra_decode(ans_pos);
+            if (usplit.is_mixed()) {
+                const auto& picked = strata::ds4::s66::select_ultra_decode_turn(usplit, ultra_decode_turn);
+                std::vector<Act*> filt;
+                filt.reserve(picked.size());
+                for (size_t idx : picked) filt.push_back(ready_ans[idx]);
+                ready_ans = std::move(filt);
+            }
+        }
+        for (Act* ap : ready_ans) {
             Act& a = *ap;
-            if (a.reading || a.done || a.inflight) continue;
             ++n_answer;
             for (;;) {
                 if (in.stopped(a.r.rid)) {
@@ -3257,13 +3279,20 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         };
         // the next `piece` tokens of its prompt into its conversation (a STOP ends it here, its DONE written); `yield`:
         // the piece ends early at a chunk the model reaches once a line is waiting
-        const auto read_turn = [&](Act& a, size_t piece, bool yield) {
+        const auto read_turn = [&](Act& a, size_t piece, bool yield, double yield_budget_ms = 0.0) {
             bind(a.seq);
             if (!a.P.imgs.empty()) m.set_images(a.P.imgs);
             else m.set_images({});
             const long long rid = a.r.rid;
+            const double rt_t0 = (yield_budget_ms > 0.0) ? now_ms() : 0.0;
             std::function<bool()> y;
-            if (yield) y = [&] { return lines_posted.load(std::memory_order_acquire) != lines_taken; };
+            if (yield || yield_budget_ms > 0.0) {
+                y = [&, yield, rt_t0, yield_budget_ms] {
+                    if (yield && lines_posted.load(std::memory_order_acquire) != lines_taken) return true;
+                    if (yield_budget_ms > 0.0 && (now_ms() - rt_t0) >= yield_budget_ms) return true;
+                    return false;
+                };
+            }
             const bool read = prompt_piece(a.r, " " + std::to_string(rid), [&in, rid] { return in.stopped(rid); }, a.P,
                                            piece, y);
             if (!read) {
@@ -3344,9 +3373,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 return;
             }
             // Single-flight in-flight prefix gate (DS4_PREFIX_INFLIGHT=1): if an active reading leader is prefilling
-            // a shared prefix >= prefix_inflight_min that beats our best already-clonable reuse, park until the leader
-            // checkpoints/completes that shared prefix, then wake and CoW-clone in < 0.5 ms!
+            // a shared prefix >= prefix_inflight_min that meaningfully beats our best already-ready resident/L2 reuse
+            // (Wave S66: skips waiting when already-ready reuse covers within DS4_PREFIX_INFLIGHT_MIN_GAIN or
+            // >= DS4_PREFIX_INFLIGHT_MAX_READY_PCT%), park until the leader checkpoints/completes that shared prefix!
             if (prefix_share_on && prefix_inflight_on && reuse && !geni && r.ids.size() > prefix_inflight_min) {
+                const size_t inflight_min_gain = strata::ds4::s66::prefix_inflight_min_gain();
+                const int inflight_max_ready_pct = strata::ds4::s66::prefix_inflight_max_ready_pct();
                 size_t ready_reuse = best_u > 0 ? (size_t) best_u : 0u;
                 for (int s = 0; s < nseq; ++s) {
                     const auto& ot = m.seq_tokens(s);
@@ -3357,6 +3389,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         if (cl > (int64_t) ready_reuse) ready_reuse = (size_t) cl;
                     }
                 }
+                if (kv_host_cache.enabled()) {
+                    static const std::vector<strata::ds4::SlotPic> kNoPics;
+                    size_t l2_ready = 0;
+                    (void) kv_host_cache.pick(r.ids, kNoPics, ready_reuse, l2_ready);
+                    if (l2_ready > ready_reuse) ready_reuse = l2_ready;
+                }
                 Act* best_leader = nullptr;
                 size_t best_target = 0;
                 for (auto& up : acts) {
@@ -3364,7 +3402,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     size_t lcp = 0;
                     const size_t cap = std::min(up->r.ids.size(), r.ids.size());
                     while (lcp + 1 < cap && up->r.ids[lcp] == r.ids[lcp]) ++lcp;
-                    if (lcp < prefix_inflight_min || lcp <= ready_reuse) continue;
+                    if (!strata::ds4::s66::should_wait_inflight_prefix(
+                            lcp, ready_reuse, prefix_inflight_min, inflight_min_gain, inflight_max_ready_pct)) continue;
                     // Pick an existing planned cut on the leader <= lcp (or prompt end - 1, or inject a shared mark)
                     size_t target = 0;
                     if (lcp == up->r.ids.size() - 1 && up->P.done < lcp) {
@@ -3378,7 +3417,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                             target = lcp;
                         }
                     }
-                    if (target >= prefix_inflight_min && target > ready_reuse && target > best_target) {
+                    if (strata::ds4::s66::should_wait_inflight_prefix(
+                            target, ready_reuse, prefix_inflight_min, inflight_min_gain, inflight_max_ready_pct) &&
+                        target > best_target) {
                         best_leader = up.get();
                         best_target = target;
                     }
@@ -3419,6 +3460,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             seq_closed[(size_t) best] = false;
             m.seq_set_closed(best, false);
             seq_used[(size_t) best] = ++use_clock;
+            seq_idle_since_ms[(size_t) best] = 0.0;
             seq_cache_key[(size_t) best] = r.cache_key;
             a->admit_ms = now_ms();
             if (acts.empty()) m.begin_request();   // (DISK_SKIP_AUTO: between requests only - none runs now)
@@ -3434,8 +3476,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             a->reading = true;
             while (a->P.next_cut < a->P.cuts.size() && (size_t) a->P.cuts[a->P.next_cut].pos <= a->P.done) ++a->P.next_cut;
             const bool no_pen_admit = r.pen_n == 0 || (r.pen_repeat == 1.0f && r.pen_freq == 0.0f && r.pen_present == 0.0f);
+            const size_t admit_pf_max = std::max(pipe_pf_max, strata::ds4::s66::PipeFeedConcCfg::get().max_conc);
             const bool defer_pipe_pf = pipe_pf_on && m.pipe_ready() && a->P.pics.empty() &&
-                                       no_pen_admit && r.ids.size() > a->P.done && (r.ids.size() - a->P.done <= pipe_pf_max);
+                                       no_pen_admit && r.ids.size() > a->P.done && (r.ids.size() - a->P.done <= admit_pf_max);
             // Never run synchronous read_turn() inside admit() (kLine priority) while other prompts/answers are active,
             // preventing long/marked prompts (including CUA GENI with per-Act P.imgs) from starving queued/decoding agents!
             const size_t admit_rem = r.ids.size() > a->P.done ? r.ids.size() - a->P.done : 0u;
@@ -3512,22 +3555,41 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // until a line comes (a request: the run ends at the next chunk all stages reach, and pieces again)
         const auto read_turn_next = [&](bool answering) {
             pipe_drain();
+            size_t n_active_decoders = 0;
+            int64_t max_active_ctx = 0;
+            for (const auto& up : acts) {
+                if (!up->reading && !up->done) {
+                    ++n_active_decoders;
+                    max_active_ctx = std::max(max_active_ctx, m.seq_pos(up->seq));
+                }
+            }
             if (pipe_pf_on && m.pipe_ready() && read_line.size() >= 2) {
+                const int nsl_cfg = std::min(8, m.pipe_slots());
+                const size_t eff_pipe_pf_max = strata::ds4::s66::effective_pipe_feed_max(
+                    pipe_pf_max, n_active_decoders, read_line.size(), nsl_cfg);
                 std::deque<Act*> elig;
                 std::deque<Act*> rest;
+                size_t base_elig_cnt = 0;
+                int64_t max_pf_ctx = max_active_ctx;
                 while (!read_line.empty()) {
                     Act* x = read_line.front();
                     read_line.pop_front();
                     while (x->P.next_cut < x->P.cuts.size() && (size_t) x->P.cuts[x->P.next_cut].pos <= x->P.done)
                         ++x->P.next_cut;
                     const bool no_pen = x->r.pen_n == 0 || (x->r.pen_repeat == 1.0f && x->r.pen_freq == 0.0f && x->r.pen_present == 0.0f);
+                    const size_t x_rem = x->r.ids.size() > x->P.done ? x->r.ids.size() - x->P.done : 0u;
                     const bool ok_e = !x->done && x->reading && x->P.pics.empty() && no_pen &&
-                                      (x->r.ids.size() > x->P.done) && (x->r.ids.size() - x->P.done <= pipe_pf_max);
-                    if (ok_e) elig.push_back(x);
-                    else rest.push_back(x);
+                                      x_rem > 0u && x_rem <= eff_pipe_pf_max;
+                    if (ok_e) {
+                        if (x_rem <= pipe_pf_max) ++base_elig_cnt;
+                        max_pf_ctx = std::max(max_pf_ctx, (int64_t) x->r.ids.size());
+                        elig.push_back(x);
+                    } else {
+                        rest.push_back(x);
+                    }
                 }
-                if (elig.size() >= 2) {
-                    const int nsl = std::min(8, m.pipe_slots());
+                if (strata::ds4::s66::should_run_pipe_feed_batch(base_elig_cnt, elig.size(), nsl_cfg)) {
+                    const int nsl = nsl_cfg;
                     const int wmax = std::min(pipe_pf_bs, pipe_pf_vmax);
                     static const bool batch_sfx_on = [] {
                         const char* v = std::getenv("DS4_BATCH_SUFFIX");
@@ -3537,8 +3599,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     static bool logged_pf = false;
                     if (!logged_pf) {
                         logged_pf = true;
-                        std::fprintf(stderr, "ds4: pipe_feed (DS4_PIPE_PREFILL=1, batch_suffix=%d): bs=%d max_rem=%zu slots=%d (interior marks supported)\n",
-                                     batch_sfx_on ? 1 : 0, wmax, pipe_pf_max, nsl);
+                        const auto& pfc = strata::ds4::s66::PipeFeedConcCfg::get();
+                        std::fprintf(stderr, "ds4: pipe_feed (DS4_PIPE_PREFILL=1, batch_suffix=%d): bs=%d max_rem=%zu conc_max=%zu budget_tok=%zu budget_ms=%.0f slots=%d (interior marks supported)\n",
+                                     batch_sfx_on ? 1 : 0, wmax, pipe_pf_max, pfc.max_conc, pfc.budget_tok, pfc.budget_ms, nsl);
                     }
                     struct PfSeg { Act* act = nullptr; int n = 0; bool last = false; bool hit_cut = false; };
                     struct PfSlot { int slot = 0; std::vector<PfSeg> segs; int n_samp = 0; };
@@ -3617,9 +3680,17 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         }
                         for (auto it = cont.rbegin(); it != cont.rend(); ++it) elig.push_front(*it);
                     };
-                    while (!elig.empty() || !short_q.empty() || !pq.empty() || !pq_p0.empty() || !pf_cut.empty()) {
-                        while (!elig.empty() || !short_q.empty() || !pq.empty() || !pq_p0.empty()) {
-                            while ((int) (pq.size() + pq_p0.size()) < nsl && (!elig.empty() || !short_q.empty())) {
+                    const double pf_t0 = now_ms();
+                    size_t pf_toks_sub = 0;
+                    bool pf_stop_admit = false;
+                    while ((!pf_stop_admit && (!elig.empty() || !short_q.empty())) || !pq.empty() || !pq_p0.empty() || !pf_cut.empty()) {
+                        while ((!pf_stop_admit && (!elig.empty() || !short_q.empty())) || !pq.empty() || !pq_p0.empty()) {
+                            while (!pf_stop_admit && (int) (pq.size() + pq_p0.size()) < nsl && (!elig.empty() || !short_q.empty())) {
+                                if (strata::ds4::s66::should_stop_pipe_feed_admit(
+                                        answering, pf_toks_sub, now_ms() - pf_t0, pf_done.size(), nsl, wmax, max_pf_ctx)) {
+                                    pf_stop_admit = true;
+                                    break;
+                                }
                                 int sl = -1;
                                 for (int k = 0; k < nsl; ++k) if (!used[k]) { sl = k; break; }
                                 if (sl < 0) break;
@@ -3746,6 +3817,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                     continue;
                                 }
                                 used[sl] = true;
+                                pf_toks_sub += (size_t) used_rows;
                                 if (pipe_wf) pq_p0.push_back({sl, std::move(segs), n_samp});
                                 else pq.push_back({sl, std::move(segs), n_samp});
                             }
@@ -3774,21 +3846,34 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         bind(x->seq);
                         prompt_end(x->P);
                     }
-                    read_line = std::move(rest);
+                    // Preserve any phase-budgeted unfinished prompts ahead of rest so they resume monotonically.
+                    std::deque<Act*> next_rl;
+                    for (Act* x : short_q) if (!x->done && x->reading) next_rl.push_back(x);
+                    for (Act* x : elig) if (!x->done && x->reading) next_rl.push_back(x);
+                    for (Act* x : rest) if (!x->done && x->reading) next_rl.push_back(x);
+                    read_line = std::move(next_rl);
                     return;
                 }
-                for (Act* x : elig) rest.push_front(x);
+                for (auto it = elig.rbegin(); it != elig.rend(); ++it) rest.push_front(*it);
                 read_line = std::move(rest);
             }
             Act* a = nullptr;
             int short_pick = -1;
             if (interleave.cfg.enabled() && read_line.size() > 1) {
+                const double pick_now = now_ms();
+                std::vector<strata::ds4::s66::ReaderCand> rcands;
                 std::vector<size_t> rems;
+                rcands.reserve(read_line.size());
                 rems.reserve(read_line.size());
                 for (const Act* cand : read_line) {
-                    rems.push_back(cand->r.ids.size() > cand->P.done ? cand->r.ids.size() - cand->P.done : 0u);
+                    const size_t crem = cand->r.ids.size() > cand->P.done ? cand->r.ids.size() - cand->P.done : 0u;
+                    rems.push_back(crem);
+                    rcands.push_back({crem, std::max(0.0, pick_now - cand->admit_ms), cand->P.done > cand->P.from});
                 }
-                short_pick = interleave.pick_short_reader(rems);
+                short_pick = strata::ds4::s66::pick_short_reader_anti_livelock(
+                    rcands, (size_t) std::max(0, interleave.cfg.short_prompt_max),
+                    (size_t) std::max(0, interleave.cfg.min_rem));
+                if (short_pick < 0) short_pick = interleave.pick_short_reader(rems);
             }
             if (short_pick >= 0) {
                 a = read_line[(size_t) short_pick];
@@ -3821,11 +3906,30 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                       ? (size_t) a->P.cuts[a->P.next_cut].pos
                                       : a->r.ids.size();
             const size_t a_rem_stop = a_stop > a->P.done ? a_stop - a->P.done : 0u;
-            const auto rt_plan = strata::ds4::s20::plan_read_turn(
+            auto rt_plan = strata::ds4::s20::plan_read_turn(
                 a->r.ids.size(), a_rem, read_piece, m.prompt_chunk(), alone,
                 interleave.cfg.enabled(), interleave.cfg.min_rem,
                 strata::ds4::s20::PrefillCutCfg::get(), a_rem_stop);
-            if (!a->done) read_turn(*a, rt_plan.piece, rt_plan.yield);
+            const int64_t a_kv_pos = (int64_t) a->P.done;
+            // Wave S66-D2: Generalize mixed-load prefill piece cap (>=8K under >=8 decoders, >=128K -> 2048); solo untouched.
+            rt_plan.piece = strata::ds4::s66::apply_mixed_prefill_cap_s66(
+                rt_plan.piece, a_rem, a_kv_pos, alone, n_active_decoders);
+            // Wave S66-D1-B: Keep single/pair high-conc 2K-4K non-spilled tool returns on 4-stage pipelined
+            // feed_windows() (0 ms handback, 0 lent-tail teardown) instead of stop-the-world forward_chunks.
+            const int flow_min = m.prompt_flow_min();
+            const bool a_ik_sp = m.kv_ik_is_spilled(a->seq);
+            const bool a_ckv_only_sp = m.kv_slot_is_spilled(a->seq) && !a_ik_sp;
+            const bool a_win_blocked = !strata::ds4::s66::feed_windows_pipe_allowed(
+                a_ik_sp, a_ckv_only_sp, strata::ds4::s66::hisparse_pipe_feed_win_enabled());
+            rt_plan.piece = strata::ds4::s66::apply_conc_win_piece_cap(
+                rt_plan.piece, a_rem, alone, n_active_decoders, !a->P.pics.empty(),
+                m.pipe_ready(), a_win_blocked, flow_min, pipe_pf_vmax);
+            // Wave S66-D2-B: Wall-time mixed-load yield budget for forward_chunks pieces (solo untouched).
+            const bool uses_flow_piece = (flow_min > 0 && rt_plan.piece >= (size_t) flow_min);
+            const double yield_budget_ms = uses_flow_piece
+                ? strata::ds4::s66::mixed_prefill_yield_budget_ms(alone, answering, n_active_decoders, a_kv_pos)
+                : 0.0;
+            if (!a->done) read_turn(*a, rt_plan.piece, rt_plan.yield, yield_budget_ms);
             if (a->reading && !a->done) read_line.push_back(a);
         };
         std::function<void()> settle;
@@ -3840,16 +3944,21 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                                    [](const std::unique_ptr<Act>& a) { return !a->reading; });
                 const bool ftf_ready = sched_ftf && answering && ftf_burst < ftf_max_burst &&
                                        std::any_of(read_line.begin(), read_line.end(), one_piece);
-                bool has_long_r = false, has_short_r = false;
-                if (interleave.cfg.enabled()) {
-                    for (const Act* cand : read_line) {
-                        const size_t rem = cand->r.ids.size() > cand->P.done ? cand->r.ids.size() - cand->P.done : 0u;
+                bool has_long_r = false, has_short_r = false, has_ultra_r = false;
+                const int64_t ultra_ctx = strata::ds4::s66::MixedPrefillBudgetCfg::get().ultra_ctx_tok;
+                for (const Act* cand : read_line) {
+                    const size_t rem = cand->r.ids.size() > cand->P.done ? cand->r.ids.size() - cand->P.done : 0u;
+                    if (interleave.cfg.enabled()) {
                         if (interleave.cfg.is_long_prefill(rem)) has_long_r = true;
                         if (interleave.cfg.is_short_prompt(rem)) has_short_r = true;
                     }
+                    if (ultra_ctx > 0 && ((int64_t) cand->P.done >= ultra_ctx || (int64_t) cand->r.ids.size() >= ultra_ctx)) {
+                        has_ultra_r = true;
+                    }
                 }
+                const int eff_read_rounds = strata::ds4::s66::effective_read_rounds_s66(read_rounds, has_ultra_r);
                 const auto turn_choice = interleave.choose_turn(
-                    !read_line.empty(), answering, has_long_r, has_short_r, rounds, read_rounds, ftf_ready);
+                    !read_line.empty(), answering, has_long_r, has_short_r, rounds, eff_read_rounds, ftf_ready);
                 if (turn_choice == strata::ds4::s19::TurnChoice::kPrefill) {
                     read_turn_next(answering);
                     rounds = 0;
@@ -3890,6 +3999,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         seq_closed[(size_t) dst_s] = false;
                         m.seq_set_closed(dst_s, false);
                         seq_used[(size_t) dst_s] = ++use_clock;
+                        seq_idle_since_ms[(size_t) dst_s] = now_ms();
                     }
                 }
             }
@@ -3953,6 +4063,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                     seq_last_rid[(size_t) dst_s] = target_rid;
                                     seq_closed[(size_t) dst_s] = false;
                                     seq_used[(size_t) dst_s] = ++use_clock;
+                                    seq_idle_since_ms[(size_t) dst_s] = now_ms();
                                     m.seq_set_closed(dst_s, false);
                                     const double dt = now_ms() - t0;
                                     const size_t ntok = ent.tokens.size();
@@ -4067,6 +4178,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                     seq_last_rid[(size_t) dst_s] = target_rid;
                                     seq_closed[(size_t) dst_s] = false;
                                     seq_used[(size_t) dst_s] = ++use_clock;
+                                    seq_idle_since_ms[(size_t) dst_s] = now_ms();
                                     m.seq_set_closed(dst_s, false);
                                     pf_slot = dst_s;
                                     pf_toks = ent.tokens.size();

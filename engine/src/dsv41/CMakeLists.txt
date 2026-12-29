@@ -701,7 +701,58 @@ if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s22_bsoa_iq_test.cpp")
   add_test(NAME ds4_s22_bsoa_iq_test COMMAND ds4_s22_bsoa_iq_test)
 endif()
 
+# Host Wave S66-B HiSparse ik-first active c_KV eviction, dynamic ik floor & feed_windows test (zero GPU required).
+if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s66_hisparse_ik_test.cpp")
+  add_executable(ds4_s66_hisparse_ik_test "${_dsv41_tests_dir}/ds4_s66_hisparse_ik_test.cpp")
+  target_include_directories(ds4_s66_hisparse_ik_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+  target_compile_features(ds4_s66_hisparse_ik_test PRIVATE cxx_std_20)
+  if(MSVC)
+    target_compile_options(ds4_s66_hisparse_ik_test PRIVATE /utf-8)
+  endif()
+  set_target_properties(ds4_s66_hisparse_ik_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME ds4_s66_hisparse_ik_test COMMAND ds4_s66_hisparse_ik_test)
+endif()
+
 # Host Wave S27 persistent NVMe L3 KV cache test (zero GPU required).
+if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s66_sel_partition_test.cpp")
+  add_executable(ds4_s66_sel_partition_test "${_dsv41_tests_dir}/ds4_s66_sel_partition_test.cpp")
+  target_include_directories(ds4_s66_sel_partition_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+  target_compile_features(ds4_s66_sel_partition_test PRIVATE cxx_std_20)
+  if(MSVC)
+    target_compile_options(ds4_s66_sel_partition_test PRIVATE /utf-8)
+  endif()
+  set_target_properties(ds4_s66_sel_partition_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME ds4_s66_sel_partition_test COMMAND ds4_s66_sel_partition_test)
+endif()
+if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s66_prefix_l2_test.cpp")
+  add_executable(ds4_s66_prefix_l2_test "${_dsv41_tests_dir}/ds4_s66_prefix_l2_test.cpp")
+  target_include_directories(ds4_s66_prefix_l2_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+  target_compile_features(ds4_s66_prefix_l2_test PRIVATE cxx_std_20)
+  if(MSVC)
+    target_compile_options(ds4_s66_prefix_l2_test PRIVATE /utf-8)
+  endif()
+  set_target_properties(ds4_s66_prefix_l2_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME ds4_s66_prefix_l2_test COMMAND ds4_s66_prefix_l2_test)
+endif()
+if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s66_prefill_sched_test.cpp")
+  add_executable(ds4_s66_prefill_sched_test "${_dsv41_tests_dir}/ds4_s66_prefill_sched_test.cpp")
+  target_include_directories(ds4_s66_prefill_sched_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+  )
+  target_compile_features(ds4_s66_prefill_sched_test PRIVATE cxx_std_20)
+  if(MSVC)
+    target_compile_options(ds4_s66_prefill_sched_test PRIVATE /utf-8)
+  endif()
+  set_target_properties(ds4_s66_prefill_sched_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME ds4_s66_prefill_sched_test COMMAND ds4_s66_prefill_sched_test)
+endif()
+
 if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s65_engram_huge1g_budget_test.cpp")
   add_executable(ds4_s65_engram_huge1g_budget_test "${_dsv41_tests_dir}/ds4_s65_engram_huge1g_budget_test.cpp")
   target_include_directories(ds4_s65_engram_huge1g_budget_test PRIVATE
