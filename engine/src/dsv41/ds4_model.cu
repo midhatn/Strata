@@ -13718,7 +13718,15 @@ struct Model::Impl {
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
             (void) cudaStreamSynchronize(d.st);
+            if (d.kv_dma_st != nullptr) (void) cudaStreamSynchronize(d.kv_dma_st);
         }
+        bool mutated = false;
+        struct MirrorGuard {
+            Impl* self;
+            int slot;
+            bool& dirty;
+            ~MirrorGuard() { if (dirty) self->kv_mirror_slot(slot); }
+        } mirror_guard{this, s, mutated};
         auto grow_one = [&](KvVmmBuf& b, uint8_t*& qptr, uint8_t*& sptr, size_t di) -> bool {
             if (b.host_spill == nullptr) return true;
             const size_t cap_b = (size_t) b.cap * b.row_bytes;
@@ -13739,6 +13747,7 @@ struct Model::Impl {
             b.host_spill_mmap = hmmap;
             qptr = b.host_spill;
             if (s == sq_bound) sptr = b.host_spill;
+            mutated = true;
             return true;
         };
         for (size_t j = 0; j < srcs.size(); ++j)
@@ -13747,6 +13756,7 @@ struct Model::Impl {
                 if (!grow_one(kv_vmm_ik[(size_t) s][j][di], q.ik[j][di], srcs[j].ik[di], di)) return false;
             }
         kv_mirror_slot(s);
+        mutated = false;
         return true;
     }
 
@@ -13760,6 +13770,13 @@ struct Model::Impl {
         }
         SeqState& q = sqs[(size_t) s];
         const int64_t pfx_pos = q.pfx_pos;
+        bool mutated = false;
+        struct MirrorGuard {
+            Impl* self;
+            int slot;
+            bool& dirty;
+            ~MirrorGuard() { if (dirty) self->kv_mirror_slot(slot); }
+        } mirror_guard{this, s, mutated};
         auto spill_one = [&](KvVmmBuf& b, uint8_t*& qptr, uint8_t*& sptr, size_t di) -> bool {
             if (b.va == 0 || b.host_spill != nullptr) return true;
             const size_t gran = kv_vmm_devs[di].gran;
@@ -13800,6 +13817,7 @@ struct Model::Impl {
             b.host_spill_mmap = hmmap;
             qptr = b.host_spill;
             if (s == sq_bound) sptr = b.host_spill;
+            mutated = true;
             return true;
         };
         for (size_t j = 0; j < srcs.size(); ++j)
@@ -13808,6 +13826,7 @@ struct Model::Impl {
                 if (!spill_one(kv_vmm_ik[(size_t) s][j][di], q.ik[j][di], srcs[j].ik[di], di)) return false;
             }
         kv_mirror_slot(s);
+        mutated = false;
         kv_slot_spilled[(size_t) s] = true;
         if ((size_t) s < kv_ckv_spilled.size()) kv_ckv_spilled[(size_t) s] = true;
         if ((size_t) s < kv_spill_tick.size()) kv_spill_tick[(size_t) s] = ++kv_promote_clock;
@@ -13826,6 +13845,13 @@ struct Model::Impl {
         }
         SeqState& q = sqs[(size_t) s];
         const int64_t pfx_pos = q.pfx_pos;
+        bool mutated = false;
+        struct MirrorGuard {
+            Impl* self;
+            int slot;
+            bool& dirty;
+            ~MirrorGuard() { if (dirty) self->kv_mirror_slot(slot); }
+        } mirror_guard{this, s, mutated};
         for (size_t j = 0; j < srcs.size(); ++j)
             for (size_t di = 0; di < devs.size(); ++di) {
                 KvVmmBuf& b = kv_vmm_ckv[(size_t) s][j][di];
@@ -13867,8 +13893,10 @@ struct Model::Impl {
                 b.host_spill_mmap = hmmap;
                 q.ckv[j][di] = b.host_spill;
                 if (s == sq_bound) srcs[j].ckv[di] = b.host_spill;
+                mutated = true;
             }
         kv_mirror_slot(s);
+        mutated = false;
         kv_ckv_spilled[(size_t) s] = true;
         if ((size_t) s < kv_spill_tick.size()) kv_spill_tick[(size_t) s] = ++kv_promote_clock;
         if (!kv_pool_host_mode) {
@@ -13885,6 +13913,7 @@ struct Model::Impl {
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
             (void) cudaStreamSynchronize(d.st);
+            if (d.kv_dma_st != nullptr) (void) cudaStreamSynchronize(d.kv_dma_st);
         }
         SeqState& q = sqs[(size_t) s];
         auto restore_one = [&](KvVmmBuf& b, uint8_t*& qptr, uint8_t*& sptr, size_t di) {
@@ -21709,7 +21738,7 @@ struct Model::Impl {
                         Dev& dm = devs[(size_t) member(L[(size_t) g.nl], m).dev];
                         cudaSetDevice(dm.id);
                         dm.mtp_graphs.evict_for(
-                            gkeys[m], [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); }, max_mtp_slots);
+                            gkeys[m], [&dm](cudaGraphExec_t old_e) { destroy_graph_exec_synced(dm, old_e); }, max_mtp_slots);
                         unsigned* mh = dm.mtp_meta_h + (size_t) ((dm.mtp_meta_slot++ & 15) * 2);
                         mh[0] = (unsigned) p0;
                         mh[1] = dm.ar_seq;
@@ -21753,7 +21782,7 @@ struct Model::Impl {
                             if (ue != cudaSuccess) reclaim_dev_graphs_on_oom(dm, ue);
                             if (ue == cudaSuccess && execs[m] != nullptr) {
                                 dm.mtp_graphs.store(
-                                    gkeys[m], execs[m], [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); },
+                                    gkeys[m], execs[m], [&dm](cudaGraphExec_t old_e) { destroy_graph_exec_synced(dm, old_e); },
                                     cap_ar, max_mtp_slots);
                                 ar_counts[m] = cap_ar;
                                 captured_now[m] = true;
@@ -21782,8 +21811,8 @@ struct Model::Impl {
                             dm.h2 = h2_save[m];
                             dm.ar_seq = ar_save[m];
                             cudaSetDevice(dm.id);
-                            dm.mtp_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
-                            dm.mtp_multi_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+                            dm.mtp_graphs.clear([&dm](cudaGraphExec_t old_e) { destroy_graph_exec_synced(dm, old_e); });
+                            dm.mtp_multi_graphs.clear([&dm](cudaGraphExec_t old_e) { destroy_graph_exec_synced(dm, old_e); });
                             (void) cudaGetLastError();
                         }
                         std::fprintf(stderr, "ds4: DS4_MTP_GRAPH: single-seq capture fallback to eager (cuda err=%d)\n",
@@ -21800,7 +21829,7 @@ struct Model::Impl {
                         dm.h2 = h2_save[m];
                         dm.ar_seq = ar_save[m];
                         cudaSetDevice(dm.id);
-                        dm.mtp_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+                        dm.mtp_graphs.clear([&dm](cudaGraphExec_t old_e) { destroy_graph_exec_synced(dm, old_e); });
                         (void) cudaGetLastError();
                     }
                 }
@@ -22139,7 +22168,7 @@ struct Model::Impl {
                         if (ue == cudaSuccess && fexecs[m] != nullptr) {
                             dm.fused_dspark_graphs.store(
                                 fkeys[m], fexecs[m], cap_ar,
-                                [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+                                [&dm](cudaGraphExec_t old_e) { destroy_graph_exec_synced(dm, old_e); });
                             ar_counts[m] = cap_ar;
                             captured_now[m] = true;
                         } else {
@@ -22165,7 +22194,7 @@ struct Model::Impl {
                         dm.h2 = h2_save[m];
                         dm.ar_seq = ar_save[m];
                         cudaSetDevice(dm.id);
-                        dm.fused_dspark_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+                        dm.fused_dspark_graphs.clear([&dm](cudaGraphExec_t old_e) { destroy_graph_exec_synced(dm, old_e); });
                         (void) cudaGetLastError();
                     }
                 }
@@ -22556,7 +22585,7 @@ struct Model::Impl {
                                 if (ue != cudaSuccess) reclaim_dev_graphs_on_oom(e, ue);
                                 if (ue == cudaSuccess && hexecs[m] != nullptr) {
                                     e.head_mk_graphs.store(hkeys[m], hexecs[m],
-                                                           [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+                                                           [&e](cudaGraphExec_t old_e) { destroy_graph_exec_synced(e, old_e); });
                                 } else {
                                     if (hexecs[m] != nullptr) cudaGraphExecDestroy(hexecs[m]);
                                     hexecs[m] = nullptr;
@@ -22574,7 +22603,7 @@ struct Model::Impl {
                             for (int m = 0; m < nm; ++m) {
                                 Dev& e = devs[(size_t) hg[(size_t) m]];
                                 cudaSetDevice(e.id);
-                                e.head_mk_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+                                e.head_mk_graphs.clear([&e](cudaGraphExec_t old_e) { destroy_graph_exec_synced(e, old_e); });
                                 (void) cudaGetLastError();
                             }
                         }
@@ -23036,7 +23065,7 @@ struct Model::Impl {
                 Dev& dm = devs[(size_t) member(L[(size_t) g.nl], m).dev];
                 cudaSetDevice(dm.id);
                 dm.mtp_multi_graphs.evict_for(
-                    gkeys[m], [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); }, max_multi_cap);
+                    gkeys[m], [&dm](cudaGraphExec_t old_e) { destroy_graph_exec_synced(dm, old_e); }, max_multi_cap);
                 unsigned* mh = dm.mtp_meta_h + (size_t) ((dm.mtp_meta_slot++ & 15) * 2);
                 mh[0] = 0u;
                 mh[1] = dm.ar_seq;
@@ -23083,7 +23112,7 @@ struct Model::Impl {
                     if (ue != cudaSuccess) reclaim_dev_graphs_on_oom(dm, ue);
                     if (ue == cudaSuccess && execs[m] != nullptr) {
                         dm.mtp_multi_graphs.store(
-                            gkeys[m], execs[m], [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); },
+                            gkeys[m], execs[m], [&dm](cudaGraphExec_t old_e) { destroy_graph_exec_synced(dm, old_e); },
                             cap_ar, max_multi_cap);
                         ar_counts[m] = cap_ar;
                         captured_now[m] = true;
@@ -23111,8 +23140,8 @@ struct Model::Impl {
                     dm.h2 = h2_save[m];
                     dm.ar_seq = ar_save[m];
                     cudaSetDevice(dm.id);
-                    dm.mtp_multi_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
-                    dm.mtp_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+                    dm.mtp_multi_graphs.clear([&dm](cudaGraphExec_t old_e) { destroy_graph_exec_synced(dm, old_e); });
+                    dm.mtp_graphs.clear([&dm](cudaGraphExec_t old_e) { destroy_graph_exec_synced(dm, old_e); });
                     (void) cudaGetLastError();
                 }
                 std::fprintf(stderr, "ds4: DS4_MTP_GRAPH: multi-slot capture fallback to eager (cuda err=%d)\n",
@@ -23129,7 +23158,7 @@ struct Model::Impl {
                 dm.h2 = h2_save[m];
                 dm.ar_seq = ar_save[m];
                 cudaSetDevice(dm.id);
-                dm.mtp_multi_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+                dm.mtp_multi_graphs.clear([&dm](cudaGraphExec_t old_e) { destroy_graph_exec_synced(dm, old_e); });
                 (void) cudaGetLastError();
             }
         }
@@ -23455,7 +23484,7 @@ struct Model::Impl {
                                 if (ue == cudaSuccess && fexecs[m] != nullptr) {
                                     dm.fused_dspark_graphs.store(
                                         fkeys[m], fexecs[m], cap_ar,
-                                        [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+                                        [&dm](cudaGraphExec_t old_e) { destroy_graph_exec_synced(dm, old_e); });
                                     ar_counts[m] = cap_ar;
                                     captured_now[m] = true;
                                 } else {
@@ -23480,7 +23509,7 @@ struct Model::Impl {
                                 dm.h2 = h2_save[m];
                                 dm.ar_seq = ar_save[m];
                                 cudaSetDevice(dm.id);
-                                dm.fused_dspark_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+                                dm.fused_dspark_graphs.clear([&dm](cudaGraphExec_t old_e) { destroy_graph_exec_synced(dm, old_e); });
                                 (void) cudaGetLastError();
                             }
                         }
@@ -23738,7 +23767,7 @@ struct Model::Impl {
                             if (ue != cudaSuccess) reclaim_dev_graphs_on_oom(e, ue);
                             if (ue == cudaSuccess && hexecs[m] != nullptr) {
                                 e.head_mk_graphs.store(hkeys[m], hexecs[m],
-                                                       [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+                                                       [&e](cudaGraphExec_t old_e) { destroy_graph_exec_synced(e, old_e); });
                             } else {
                                 if (hexecs[m] != nullptr) cudaGraphExecDestroy(hexecs[m]);
                                 hexecs[m] = nullptr;
@@ -23756,7 +23785,7 @@ struct Model::Impl {
                         for (int m = 0; m < nm; ++m) {
                             Dev& e = devs[(size_t) hg[(size_t) m]];
                             cudaSetDevice(e.id);
-                            e.head_mk_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+                            e.head_mk_graphs.clear([&e](cudaGraphExec_t old_e) { destroy_graph_exec_synced(e, old_e); });
                             (void) cudaGetLastError();
                         }
                     }
@@ -30940,6 +30969,8 @@ struct Model::Impl {
         if (l.ix_src && !l.mtp) {
             ++d.topk_epoch;
             d.spill_cache.invalidate();
+        } else if (l.kv_src && !l.mtp) {
+            d.spill_cache.invalidate();
         }
         if (NHL == 0) return true;
         const float scale = 1.0f / std::sqrt((float) HD);
@@ -31009,7 +31040,10 @@ struct Model::Impl {
                             if (d0_g.vmm_arena.enabled) peer_mscr_ok = (d0_g.vmm_arena.peer_id == d1_g.id);
 #endif
                             tp_ok = (nh0 > 0 && (nh0 % 8) == 0 && nh1 > 0 && (nh1 % 8) == 0 &&
+                                     !d0_g.trunk_graph_capturing && !d1_g.trunk_graph_capturing &&
+                                     !d0_g.mtp_graph_capturing && !d1_g.mtp_graph_capturing &&
                                      d0_g.mscr.rows != nullptr && d1_g.mscr.rows != nullptr &&
+                                     (d0_g.mscr.split_done != nullptr) == (d1_g.mscr.split_done != nullptr) &&
                                      d0_g.mscr.max_t == d1_g.mscr.max_t && d0_g.mscr.cap == d1_g.mscr.cap &&
                                      d0_g.s16_flags != nullptr && d1_g.s16_flags != nullptr && peer_mscr_ok);
                         }
@@ -31026,7 +31060,10 @@ struct Model::Impl {
                         const bool h8_dec = strata::ds4::mla_s20::attn_v8_h8_dec_enabled();
                         const bool fused_r = strata::ds4::mla_s20::attn_v8_fused_reduce_enabled();
                         const int64_t h8_min = strata::ds4::mla_s20::attn_v8_h8_min_ctx_setting();
-                        const bool has_done = (d.mscr.split_done != nullptr);
+                        const bool has_done = tp_ok
+                            ? (devs[(size_t) G.mem[0]].mscr.split_done != nullptr &&
+                               devs[(size_t) G.mem[1]].mscr.split_done != nullptr)
+                            : (d.mscr.split_done != nullptr);
                         const size_t cur_part_b = strata::ds4::s68::compute_v8_part_bytes(
                             NHL, b.n, explicit_total_max, sm_cnt, scr_bytes, has_done, h8_dec, fused_r, h8_min);
                         const size_t max_part_b = tp_ok
@@ -31046,7 +31083,7 @@ struct Model::Impl {
                             uint8_t* scr_b = reinterpret_cast<uint8_t*>(base_d.mscr.rows);
                             uint8_t* dst_ckv = scr_b + gplan.ckv_offset_b;
                             int* dst_sel = reinterpret_cast<int*>(scr_b + gplan.sel_offset_b);
-                            if (d.spill_cache.matches(skey, cur_part_b)) {
+                            if (d.spill_cache.matches(skey, max_part_b)) {
                                 ++d.spill_cache.hits;
                             } else {
                                 ++d.spill_cache.misses;
@@ -33771,7 +33808,7 @@ struct Model::Impl {
                             if (ue != cudaSuccess) reclaim_dev_graphs_on_oom(e, ue);
                             if (ue == cudaSuccess && hexecs[m] != nullptr) {
                                 e.head_mk_graphs.store(hkeys[m], hexecs[m],
-                                                       [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+                                                       [&e](cudaGraphExec_t old_e) { destroy_graph_exec_synced(e, old_e); });
                             } else {
                                 if (hexecs[m] != nullptr) cudaGraphExecDestroy(hexecs[m]);
                                 hexecs[m] = nullptr;
@@ -33789,7 +33826,7 @@ struct Model::Impl {
                         for (int m = 0; m < nm; ++m) {
                             Dev& e = devs[(size_t) hg[(size_t) m]];
                             cudaSetDevice(e.id);
-                            e.head_mk_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+                            e.head_mk_graphs.clear([&e](cudaGraphExec_t old_e) { destroy_graph_exec_synced(e, old_e); });
                             (void) cudaGetLastError();
                         }
                     }

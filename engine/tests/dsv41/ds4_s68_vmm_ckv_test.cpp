@@ -174,6 +174,16 @@ static void test_spill_gather_top_and_coalesce_t1_to_t64() {
         for (int t = 0; t < 16; ++t) {
             assert(pl0.slot_of_t[t] == ((t & 1) ? (t / 2) : -1));
         }
+        // Rank-invariant matches(key, max_part_b) prevents TP=2 hit/miss divergence on s16_spill_seq.
+        s68::SpillYocoCache c0{}, c1{};
+        const s68::SpillYocoKey k_asym{7, 0, 0, 1, 0, 16, 512, 512, 0xAAAAull, 0x1234ull, true};
+        uint8_t dummy_c[8] = {};
+        int dummy_s[8] = {};
+        c0.store(k_asym, pl0, dummy_c, dummy_s);
+        c1.store(k_asym, pl0, dummy_c, dummy_s);
+        assert(c0.matches(k_asym, p_max) && c1.matches(k_asym, p_max));
+        const size_t p_over = pl0.ckv_offset_b + 256u;
+        assert(!c0.matches(k_asym, p_over) && !c1.matches(k_asym, p_over));
     }
 
     // Case 4: Overlap refusal when scratch is too small for part_bytes + gather.
