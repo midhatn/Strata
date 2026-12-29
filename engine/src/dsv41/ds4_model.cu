@@ -59,6 +59,7 @@
 #include "ds4_s68_voltasm.hpp"
 #include "ds4_s69_shortdelta.hpp"
 #include "ds4_s69_gv100.hpp"
+#include "ds4_s69_vmm_guard.hpp"
 #include "ds4_model.hpp"
 #include "ds4_lane_wave.hpp"
 #include "ds4_pctree.hpp"
@@ -7454,6 +7455,7 @@ struct Model::Impl {
             Dev& d = devs[di];
             cudaSetDevice(d.id);
             (void) init_p2p_watchdog();
+            if (strata::ds4::s69::vmm_topk_check_enabled()) (void) init_vmm_topk_check();
             if (chunk > 0) {
                 size_t ms_b = 0;
                 if (init_moe_sort(d.st, &ms_b) && ms_b > 0) d.scratch += ms_b;
@@ -13493,6 +13495,7 @@ struct Model::Impl {
             err = "kv_pool: cuMemSetAccess failed (CUresult " + std::to_string((int) r) + ") on CUDA" + std::to_string(devs[di].id);
             return false;
         }
+        if (strata::ds4::s69::vmm_peer_map_sync_enabled()) kv_sync_dev(di);
         return true;
     }
 
@@ -13526,6 +13529,8 @@ struct Model::Impl {
         const size_t gran = kv_vmm_devs[di].gran;
         const CUdeviceptr base_addr = b.va + (CUdeviceptr) (b.chunks.size() * gran);
         const size_t n = hs.size();
+        // Wave S69-VMM: ensure owner device context is current before cuMemMap/cuMemSetAccess (matches kv_vmm_map_at).
+        cudaSetDevice(devs[di].id);
         for (size_t i = 0; i < n; ++i) {
             const CUresult r = a.map(base_addr + (CUdeviceptr) (i * gran), gran, 0, hs[i], 0);
             if (r != CUDA_SUCCESS) {
@@ -13539,13 +13544,13 @@ struct Model::Impl {
             (void) a.unmap(base_addr, tot_bytes);
             return false;
         }
-        cudaSetDevice(devs[di].id);
         if (cudaMemsetAsync((void*) base_addr, 0, tot_bytes, devs[di].st) != cudaSuccess) {
             (void) cudaGetLastError();
             (void) a.unmap(base_addr, tot_bytes);
             err = "kv_pool: cudaMemsetAsync(batch) failed on CUDA" + std::to_string(devs[di].id);
             return false;
         }
+        if (strata::ds4::s69::vmm_peer_map_sync_enabled()) kv_sync_dev(di);
         for (CUmemGenericAllocationHandle h : hs) {
             b.chunks.push_back(h);
             kv_vmm_ref_inc(di, h);
@@ -14215,6 +14220,8 @@ struct Model::Impl {
                 const int64_t rows = keep_pos / std::max(1, srcs[j].ratio);
                 if (rows <= 0) continue;
                 for (size_t di = 0; di < devs.size(); ++di) {
+                    // Wave S69-VMM: under DS4_KV_TP_SHARE=1, slave rank shares identical VMM pointers with owner.
+                    if (strata::ds4::s69::should_skip_materialize_dev(kv_vmm_slave(di))) continue;
                     cudaSetDevice(devs[di].id);
                     if (hold->ckv[j][di] != nullptr && q.ckv[j][di] != nullptr) {
                         const cudaMemcpyKind kc = kv_buf_spilled(s, j, di, false) ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice;
@@ -14863,28 +14870,37 @@ struct Model::Impl {
             }
             return true;
         };
+        // Wave S69-VMM: RAII MirrorGuard ensures mid-loop errors or early spills never leave slave pointers stale.
+        bool need_mirror_guard = true;
+        struct EnsureMirrorGuard {
+            Impl* self;
+            int slot;
+            bool& armed;
+            ~EnsureMirrorGuard() { if (armed) self->kv_mirror_slot(slot); }
+        } ensure_mirror_guard{this, s, need_mirror_guard};
         if (kv_hisparse_toks > 0) {
             // Wave S66-B1: Under HiSparse, grow all ik buffers BEFORE c_KV so a slot's own c_KV never starves its ik.
             for (size_t j = 0; j < srcs.size(); ++j)
                 for (size_t di = 0; di < devs.size(); ++di) {
                     if (!grow_buf(di, kv_vmm_ik[(size_t) s][j][di], qs.ik[j][di], srcs[j].ik[di])) return false;
-                    if (kv_slot_spilled[(size_t) s]) { kv_mirror_slot(s); return true; }
+                    if (kv_slot_spilled[(size_t) s]) { kv_mirror_slot(s); need_mirror_guard = false; return true; }
                 }
             for (size_t j = 0; j < srcs.size() && !kv_ckv_spilled[(size_t) s]; ++j)
                 for (size_t di = 0; di < devs.size() && !kv_ckv_spilled[(size_t) s]; ++di) {
                     if (!grow_buf(di, kv_vmm_ckv[(size_t) s][j][di], qs.ckv[j][di], srcs[j].ckv[di])) return false;
-                    if (kv_slot_spilled[(size_t) s]) { kv_mirror_slot(s); return true; }
+                    if (kv_slot_spilled[(size_t) s]) { kv_mirror_slot(s); need_mirror_guard = false; return true; }
                 }
         } else {
             for (size_t j = 0; j < srcs.size(); ++j)
                 for (size_t di = 0; di < devs.size(); ++di) {
                     if (!grow_buf(di, kv_vmm_ckv[(size_t) s][j][di], qs.ckv[j][di], srcs[j].ckv[di])) return false;
-                    if (kv_slot_spilled[(size_t) s]) { kv_mirror_slot(s); return true; }
+                    if (kv_slot_spilled[(size_t) s]) { kv_mirror_slot(s); need_mirror_guard = false; return true; }
                     if (!grow_buf(di, kv_vmm_ik[(size_t) s][j][di], qs.ik[j][di], srcs[j].ik[di])) return false;
-                    if (kv_slot_spilled[(size_t) s]) { kv_mirror_slot(s); return true; }
+                    if (kv_slot_spilled[(size_t) s]) { kv_mirror_slot(s); need_mirror_guard = false; return true; }
                 }
         }
         kv_mirror_slot(s);
+        need_mirror_guard = false;
         for (size_t di = 0; di < devs.size(); ++di)
             if (touched[di] && (sync_new || promoted_any || (di < kv_vmm_peer.size() && kv_vmm_peer[di] >= 0))) {
                 cudaSetDevice(devs[di].id);
@@ -14892,12 +14908,233 @@ struct Model::Impl {
                     err = "kv_pool: stream sync failed";
                     return false;
                 }
+                if (strata::ds4::s69::vmm_peer_map_sync_enabled() &&
+                    di < kv_vmm_peer.size() && kv_vmm_peer[di] >= 0) {
+                    kv_sync_dev(di);
+                }
             }
         return true;
 #else
         (void) s; (void) need_pos; (void) active_mask; (void) parked; (void) err; (void) sync_new;
         return true;
 #endif
+    }
+
+    // Wave S69-VMM (DS4_VMM_PRECHECK=1): O(srcs * owner_devs) host-only VMM state invariant validator.
+    bool kv_vmm_precheck_slot(int s, int64_t target_pos, bool parked, std::string& err) const {
+#if STRATA_DS4_HAS_VMM
+        if (!kv_pool_on || !strata::ds4::s69::vmm_precheck_enabled()) return true;
+        if (s < 0 || (size_t) s >= sqs.size()) return true;
+        const SeqState& qs = sqs[(size_t) s];
+        const auto& sp = qs.shared_pfx;
+        for (size_t j = 0; j < srcs.size(); ++j) {
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (kv_vmm_slave(di)) continue;
+                const int peer_di = (di < kv_vmm_peer.size() && kv_vmm_peer[di] >= 0) ? kv_vmm_peer[di] : -1;
+                const bool has_slave = (peer_di >= 0 && (size_t) peer_di < devs.size() && kv_vmm_slave((size_t) peer_di));
+                const size_t gran = (di < kv_vmm_devs.size()) ? kv_vmm_devs[di].gran : 0u;
+                auto check_one = [&](const KvVmmBuf& b, bool is_ik) -> bool {
+                    if (b.va == 0) return true;
+                    strata::ds4::s69::KvBufAuditView v{};
+                    v.slot = s;
+                    v.src_idx = (int) j;
+                    v.dev_idx = (int) di;
+                    v.is_ik = is_ik;
+                    v.has_peer_slave = has_slave;
+                    v.tp_idx0_skip = (is_ik && has_slave && tp_idx0_grp(devs[(size_t) peer_di].grp));
+                    v.is_bound_slot = (s == sq_bound);
+                    v.parked = parked;
+                    v.va = (uint64_t) b.va;
+                    v.va_bytes = b.va_bytes;
+                    v.row_bytes = b.row_bytes;
+                    v.gran = gran;
+                    v.ratio = b.ratio;
+                    v.cap = b.cap;
+                    v.mapped_chunks = b.chunks.size();
+                    v.in_slab = b.in_slab;
+                    v.slab_ptr = (uint64_t) (uintptr_t) b.slab_ptr;
+                    v.slab_rows = b.slab_rows;
+                    v.sub_page = b.sub_page;
+                    v.sub_ptr = (uint64_t) (uintptr_t) b.sub_ptr;
+                    v.sub_rows = b.sub_rows;
+                    v.host_spill = (uint64_t) (uintptr_t) b.host_spill;
+                    v.host_bytes = b.host_bytes;
+                    v.owner_qptr = (uint64_t) (uintptr_t) (is_ik ? qs.ik[j][di] : qs.ckv[j][di]);
+                    if (has_slave) {
+                        v.slave_qptr = (uint64_t) (uintptr_t) (is_ik ? qs.ik[j][(size_t) peer_di] : qs.ckv[j][(size_t) peer_di]);
+                    }
+                    if (v.is_bound_slot) {
+                        v.bound_sptr = (uint64_t) (uintptr_t) (is_ik ? srcs[j].ik[di] : srcs[j].ckv[di]);
+                        if (has_slave) {
+                            v.bound_slave_sptr = (uint64_t) (uintptr_t) (is_ik ? srcs[j].ik[(size_t) peer_di] : srcs[j].ckv[(size_t) peer_di]);
+                        }
+                    }
+                    v.has_shared_pfx = (bool) sp;
+                    v.shared_pfx_released = sp ? sp->released : false;
+                    v.shared_pfx_pos = sp ? sp->pfx_pos : 0;
+                    if (sp && j < sp->ckv.size() && di < sp->ckv[j].size()) {
+                        v.shared_pfx_ptr = (uint64_t) (uintptr_t) (is_ik ? sp->ik[j][di] : sp->ckv[j][di]);
+                    }
+                    v.slot_pfx_pos = qs.pfx_pos;
+                    v.target_pos = target_pos;
+                    const auto res = strata::ds4::s69::validate_slot_kv_buf(v);
+                    if (!res.ok()) {
+                        err = strata::ds4::s69::format_kv_buf_audit_error(v, res);
+                        std::fprintf(stderr, "ds4: %s\n", err.c_str());
+                        std::fflush(stderr);
+                        return false;
+                    }
+                    return true;
+                };
+                if (!check_one(kv_vmm_ckv[(size_t) s][j][di], false)) return false;
+                if (!check_one(kv_vmm_ik[(size_t) s][j][di], true)) return false;
+            }
+        }
+        return true;
+#else
+        (void) s; (void) target_pos; (void) parked; (void) err;
+        return true;
+#endif
+    }
+
+    static bool is_fatal_cuda_err_text(const std::string& e) noexcept {
+        return e.find("illegal memory access") != std::string::npos ||
+               e.find("hardware exception") != std::string::npos ||
+               e.find("misaligned address") != std::string::npos ||
+               e.find("unspecified launch failure") != std::string::npos;
+    }
+
+    mutable std::atomic<int> vmm_fatal_dump_once{0};
+
+    void report_vmm_topk_oob_if_any(const char* where) const {
+        if (!strata::ds4::s69::vmm_topk_check_enabled()) return;
+        TopkOobReport trep{};
+        if (read_vmm_topk_oob(trep, true) && trep.count > 0u) {
+            const uint64_t p0u = ((uint64_t) trep.first_p0_hi << 32) | (uint64_t) trep.first_p0_lo;
+            std::fprintf(stderr,
+                         "ds4 vmm_topk_check (%s): TOPK_OOB count=%u first_layer=%d first_row=%d first_slot=%d "
+                         "bad_val=%d max_valid=%d pos=%llu\n",
+                         where != nullptr ? where : "run",
+                         trep.count, trep.first_layer, trep.first_row, trep.first_slot,
+                         trep.first_bad_val, trep.first_max_valid, (unsigned long long) p0u);
+            std::fflush(stderr);
+        }
+    }
+
+    // Wave S69-VMM: zero-hot-path-cost fatal-error VMM VA-table dumper (pure host memory reads, safe on dead CUDA context).
+    void dump_vmm_va_table(const char* reason = nullptr) const {
+        if (vmm_fatal_dump_once.fetch_add(1, std::memory_order_acq_rel) > 0) return;
+        std::fprintf(stderr, "ds4 vmm_dump: === VMM VA TABLE DUMP (%s, sq_bound=%d, sq_parked=%d, pos=%lld) ===\n",
+                     reason != nullptr ? reason : "fatal", sq_bound, sq_parked ? 1 : 0, (long long) pos);
+        TopkOobReport trep{};
+        if (read_vmm_topk_oob(trep, false) && trep.count > 0u) {
+            const uint64_t p0u = ((uint64_t) trep.first_p0_hi << 32) | (uint64_t) trep.first_p0_lo;
+            std::fprintf(stderr,
+                         "ds4 vmm_dump: TOPK_OOB detected! count=%u first_layer=%d first_row=%d first_slot=%d "
+                         "bad_val=%d max_valid=%d pos=%llu\n",
+                         trep.count, trep.first_layer, trep.first_row, trep.first_slot,
+                         trep.first_bad_val, trep.first_max_valid, (unsigned long long) p0u);
+        }
+        for (size_t di = 0; di < devs.size(); ++di) {
+            const Dev& d = devs[di];
+#if STRATA_DS4_HAS_VMM
+            if (d.vmm_arena.va != 0 && d.vmm_arena.va_cap > 0) {
+                strata::ds4::s69::VmmRegionEntry e{};
+                e.kind = strata::ds4::s69::VmmRegionKind::kDenseArena;
+                e.dev_idx = (int) di;
+                e.va_start = (uint64_t) d.vmm_arena.va;
+                e.va_bytes = d.vmm_arena.va_cap;
+                e.gran = d.vmm_arena.gran;
+                e.mapped_chunks = (d.vmm_arena.gran > 0) ? (d.vmm_arena.mapped / d.vmm_arena.gran) : 0u;
+                std::fprintf(stderr, "%s\n", strata::ds4::s69::format_vmm_region_line(e).c_str());
+            }
+#endif
+            if (d.tail != nullptr && d.tail_bytes > 0) {
+                strata::ds4::s69::VmmRegionEntry e{};
+                e.kind = strata::ds4::s69::VmmRegionKind::kTail;
+                e.dev_idx = (int) di;
+                e.va_start = (uint64_t) (uintptr_t) d.tail;
+                e.va_bytes = d.tail_bytes;
+                e.gran = 1u;
+                e.mapped_chunks = d.tail_bytes;
+                std::fprintf(stderr, "%s\n", strata::ds4::s69::format_vmm_region_line(e).c_str());
+            }
+        }
+#if STRATA_DS4_HAS_VMM
+        if (kv_pool_on) {
+            std::vector<const SharedKvPrefix*> seen_sp;
+            for (size_t s = 0; s < sqs.size(); ++s) {
+                const auto& sp = sqs[s].shared_pfx;
+                if (!sp) continue;
+                bool dup = false;
+                for (const SharedKvPrefix* p : seen_sp) if (p == sp.get()) { dup = true; break; }
+                if (dup) continue;
+                seen_sp.push_back(sp.get());
+                for (size_t di = 0; di < sp->dev_va.size() && di < kv_vmm_devs.size(); ++di) {
+                    if (sp->dev_va[di] == 0) continue;
+                    strata::ds4::s69::VmmRegionEntry e{};
+                    e.kind = strata::ds4::s69::VmmRegionKind::kSharedPfx;
+                    e.dev_idx = (int) di;
+                    e.va_start = (uint64_t) sp->dev_va[di];
+                    e.va_bytes = sp->dev_va_bytes[di];
+                    e.mapped_chunks = sp->dev_chunks[di].size();
+                    e.gran = kv_vmm_devs[di].gran;
+                    e.pfx_pos = sp->pfx_pos;
+                    std::fprintf(stderr, "%s\n", strata::ds4::s69::format_vmm_region_line(e).c_str());
+                }
+            }
+            for (size_t s = 0; s < sqs.size(); ++s) {
+                const SeqState& qs = sqs[s];
+                const int64_t spos = seq_pos((int) s);
+                bool has_any = (spos > 0 || qs.pfx_pos > 0);
+                for (size_t j = 0; !has_any && j < srcs.size(); ++j)
+                    for (size_t di = 0; !has_any && di < devs.size(); ++di) {
+                        if (kv_vmm_slave(di)) continue;
+                        const KvVmmBuf& cb = kv_vmm_ckv[s][j][di];
+                        const KvVmmBuf& ib = kv_vmm_ik[s][j][di];
+                        if (!cb.chunks.empty() || cb.sub_page >= 0 || cb.host_spill != nullptr ||
+                            !ib.chunks.empty() || ib.sub_page >= 0 || ib.host_spill != nullptr)
+                            has_any = true;
+                    }
+                if (!has_any) continue;
+                for (size_t j = 0; j < srcs.size(); ++j)
+                    for (size_t di = 0; di < devs.size(); ++di) {
+                        if (kv_vmm_slave(di)) continue;
+                        const size_t gran = (di < kv_vmm_devs.size()) ? kv_vmm_devs[di].gran : 0u;
+                        auto emit = [&](const KvVmmBuf& b, bool is_ik) {
+                            if (b.va == 0) return;
+                            strata::ds4::s69::VmmRegionEntry e{};
+                            e.kind = strata::ds4::s69::VmmRegionKind::kKvBuf;
+                            e.slot = (int) s;
+                            e.src_idx = (int) j;
+                            e.dev_idx = (int) di;
+                            e.is_ik = is_ik;
+                            e.va_start = (uint64_t) b.va;
+                            e.va_bytes = b.va_bytes;
+                            e.mapped_chunks = b.chunks.size();
+                            e.gran = gran;
+                            e.row_bytes = b.row_bytes;
+                            e.ratio = b.ratio;
+                            e.sub_ptr = (uint64_t) (uintptr_t) b.sub_ptr;
+                            e.sub_bytes = b.sub_bytes;
+                            e.host_spill = (uint64_t) (uintptr_t) b.host_spill;
+                            e.host_bytes = b.host_bytes;
+                            if (qs.shared_pfx && di < qs.shared_pfx->dev_va.size()) {
+                                e.pfx_va = (uint64_t) qs.shared_pfx->dev_va[di];
+                                e.pfx_chunks = qs.shared_pfx->dev_chunks[di].size();
+                            }
+                            e.pfx_pos = qs.pfx_pos;
+                            e.pos = spos;
+                            std::fprintf(stderr, "%s\n", strata::ds4::s69::format_vmm_region_line(e).c_str());
+                        };
+                        emit(kv_vmm_ckv[s][j][di], false);
+                        emit(kv_vmm_ik[s][j][di], true);
+                    }
+            }
+        }
+#endif
+        std::fprintf(stderr, "ds4 vmm_dump: === END VMM VA TABLE DUMP ===\n");
+        std::fflush(stderr);
     }
 
     // ---- --parallel: several conversations (Options::seqs), each its own rings, partial groups and KV
@@ -25209,6 +25446,25 @@ struct Model::Impl {
             const int sq_attn = (seq_override >= 0 && !sqs.empty()) ? seq_override : sq_bound;
             const uint8_t* pfx_c = l.src >= 0 ? seq_pfx_ckv(sq_attn, l.src, (size_t) l.dev) : nullptr;
             const int pfx_cn = (pfx_c != nullptr && l.src >= 0) ? (int) seq_pfx_rows(sq_attn, srcs[(size_t) l.src].ratio) : 0;
+            if (strata::ds4::s69::vmm_topk_check_enabled() && l.src >= 0) {
+                const Src& sr_chk = srcs[(size_t) l.src];
+                int max_valid = strata::ds4::s69::max_valid_kv_rows_for_chunk(p0, T, l.ratio, sr_chk.cap);
+#if STRATA_DS4_HAS_VMM
+                if (kv_pool_on && sq_attn >= 0 && (size_t) sq_attn < kv_vmm_ckv.size()) {
+                    const size_t odi = kv_vmm_slave((size_t) l.dev) ? (size_t) kv_vmm_owner[(size_t) l.dev] : (size_t) l.dev;
+                    const KvVmmBuf& cb = kv_vmm_ckv[(size_t) sq_attn][(size_t) l.src][odi];
+                    if (cb.va != 0 && odi < kv_vmm_devs.size()) {
+                        const int map_ub = strata::ds4::s69::mapped_kv_rows_upper_bound(
+                            pfx_cn, cb.in_slab, cb.slab_rows, cb.sub_page, cb.sub_rows,
+                            cb.host_spill != nullptr, cb.host_bytes, cb.chunks.size(),
+                            kv_vmm_devs[odi].gran, cb.row_bytes, cb.cap);
+                        max_valid = std::min(max_valid, map_ub);
+                    }
+                }
+#endif
+                vmm_check_topk_bounds(c.topk + (size_t) a0 * topk_stride(), (int) topk_stride(),
+                                      ar, na, l.il, max_valid, s);
+            }
             sparse_attn(c.q, c.ext, ckv, c.topk + (size_t) a0 * topk_stride(), (int) topk_stride(), ar, l.sink, NHL, HD,
                         na, 1.0f / std::sqrt((float) HD), c.o, s, kKvFp4, 0, &d.attn_scr, pfx_c, pfx_cn);   // (a short last slab)
             prof_mark(d, 9);
@@ -28605,6 +28861,7 @@ struct Model::Impl {
             return false;
         }
         if (!kv_ensure(sq_bound, pos + n + kWin, SeqMask::one(sq_bound), false, err)) return false;
+        if (!kv_vmm_precheck_slot(sq_bound, pos + n, false, err)) return false;
         for (int t = 0; t < n; ++t)
             if (tk[t] < 0 || tk[t] >= g.vocab) {
                 err = "token " + std::to_string(tk[t]) + " out of range";
@@ -28782,9 +29039,11 @@ struct Model::Impl {
             const std::string primary_err = strata::ds4::vram_s19::pick_primary_chunk_error(
                 errs, kHalted, strata::ds4::vram_s19::kPeerAbortErr);
             if (!primary_err.empty()) {
+                if (is_fatal_cuda_err_text(primary_err)) dump_vmm_va_table("forward_chunks");
                 err = primary_err;
                 return false;
             }
+            report_vmm_topk_oob_if_any("forward_chunks");
         }
         const bool yielded = yielding.load(std::memory_order_acquire);
         for (const std::string& e : errs)
@@ -29006,6 +29265,7 @@ struct Model::Impl {
         for (size_t bi = 0; bi < items.size(); ++bi) {
             const auto& it = items[bi];
             if (!kv_ensure(it.seq, old_pos[bi] + it.n + kWin, batch_mask, true, err)) return false;
+            if (!kv_vmm_precheck_slot(it.seq, old_pos[bi] + it.n, true, err)) return false;
         }
 
         static const int sub2p = [] {
@@ -29202,7 +29462,7 @@ struct Model::Impl {
             halt_k = INT_MAX;
             halt_seen = -1;
         }
-        bool halting = false, stopping = false;
+        strata::ds4::s69::BatchHaltState bhs{};
         run_yields = yield_to != nullptr;
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, &run, &errs] {
@@ -29212,13 +29472,15 @@ struct Model::Impl {
         for (;;) {
             bool all = true;
             for (auto& w : workers) all = all && w->idle();
-            const bool stop = !all && !stopping && cancel && cancel();
-            const bool yield = !all && !halting && yield_to && yield_to();
+            const bool stop = !all && !bhs.stopping && cancel && cancel();
+            const bool yield = !all && !bhs.halting && yield_to && yield_to();
             if (stop || yield) {
-                if (stop) stopping = true;
-                else halting = true, yielding.store(true, std::memory_order_release);
                 std::lock_guard<std::mutex> lk(halt_mu);
-                halt_k = std::min(halt_k, halt_seen + 1);
+                bhs.halt_k = halt_k;
+                strata::ds4::s69::apply_batch_stop_yield(bhs, stop, yield, halt_seen);
+                halt_k = bhs.halt_k;
+                yielding.store(bhs.yielding, std::memory_order_release);
+                halt.store(bhs.halt_flag, std::memory_order_release);
             }
             if (all) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -29228,10 +29490,12 @@ struct Model::Impl {
             const std::string primary_err = strata::ds4::vram_s19::pick_primary_chunk_error(
                 errs, kHalted, strata::ds4::vram_s19::kPeerAbortErr);
             if (!primary_err.empty()) {
+                if (is_fatal_cuda_err_text(primary_err)) dump_vmm_va_table("forward_chunks_batch");
                 rollback_all_toks();
                 err = primary_err;
                 return false;
             }
+            report_vmm_topk_oob_if_any("forward_chunks_batch");
         }
         const bool yielded = yielding.load(std::memory_order_acquire);
         for (const std::string& e : errs)
@@ -32987,11 +33251,13 @@ struct Model::Impl {
                 if (pslot[k].live)
                     for (int sq : pslot[k].sv) amask.set(sq);
             for (int i = 0; i < n; ++i) amask.set(sv[i]);
-            for (int i = 0; i < n; ++i)
-                if (!kv_ensure(sv[i], sqs[(size_t) sv[i]].pos + 1 + kWin, amask, /*parked=*/true, err)) {
+            for (int i = 0; i < n; ++i) {
+                if (!kv_ensure(sv[i], sqs[(size_t) sv[i]].pos + 1 + kWin, amask, /*parked=*/true, err) ||
+                    !kv_vmm_precheck_slot(sv[i], sqs[(size_t) sv[i]].pos + 1, /*parked=*/true, err)) {
                     if (pipe_live_n == 0) seq_unpark();
                     return false;
                 }
+            }
         }
         PipeSlot& p = pslot[s];
         WinPlan& wp = p.wp;
@@ -33122,11 +33388,13 @@ struct Model::Impl {
                 if (pslot[k].live)
                     for (int sq : pslot[k].sv) amask.set(sq);
             for (int i = 0; i < n; ++i) amask.set(sv[i]);
-            for (int i = 0; i < n; ++i)
-                if (!kv_ensure(sv[i], sqs[(size_t) sv[i]].pos + 1 + kWin, amask, /*parked=*/true, err)) {
+            for (int i = 0; i < n; ++i) {
+                if (!kv_ensure(sv[i], sqs[(size_t) sv[i]].pos + 1 + kWin, amask, /*parked=*/true, err) ||
+                    !kv_vmm_precheck_slot(sv[i], sqs[(size_t) sv[i]].pos + 1, /*parked=*/true, err)) {
                     if (pipe_live_n == 0) seq_unpark();
                     return false;
                 }
+            }
         }
         PipeSlot& p = pslot[s];
         WinPlan& wp = p.wp;
@@ -33333,7 +33601,8 @@ struct Model::Impl {
                 if (pslot[k].live)
                     for (int sq : pslot[k].sv) amask.set(sq);
             amask.set(seq);
-            if (!kv_ensure(seq, sqs[(size_t) seq].pos + n + kWin, amask, /*parked=*/true, err)) {
+            if (!kv_ensure(seq, sqs[(size_t) seq].pos + n + kWin, amask, /*parked=*/true, err) ||
+                !kv_vmm_precheck_slot(seq, sqs[(size_t) seq].pos + n, /*parked=*/true, err)) {
                 if (pipe_live_n == 0) seq_unpark();
                 return false;
             }
@@ -33490,11 +33759,13 @@ struct Model::Impl {
                 if (pslot[k].live)
                     for (int sq : pslot[k].sv) amask.set(sq);
             for (int i = 0; i < n_segs; ++i) amask.set(sv[i]);
-            for (int i = 0; i < n_segs; ++i)
-                if (!kv_ensure(sv[i], sqs[(size_t) sv[i]].pos + lens[i] + kWin, amask, /*parked=*/true, err)) {
+            for (int i = 0; i < n_segs; ++i) {
+                if (!kv_ensure(sv[i], sqs[(size_t) sv[i]].pos + lens[i] + kWin, amask, /*parked=*/true, err) ||
+                    !kv_vmm_precheck_slot(sv[i], sqs[(size_t) sv[i]].pos + lens[i], /*parked=*/true, err)) {
                     if (pipe_live_n == 0) seq_unpark();
                     return false;
                 }
+            }
         }
         PipeSlot& p = pslot[s];
         WinPlan& wp = p.wp;
@@ -34395,11 +34666,13 @@ struct Model::Impl {
                 if (pslot[k].live)
                     for (int sq : pslot[k].sv) amask.set(sq);
             for (int i = 0; i < n; ++i) amask.set(sv[i]);
-            for (int i = 0; i < n; ++i)
-                if (!kv_ensure(sv[i], sqs[(size_t) sv[i]].pos + lens[i] + kWin, amask, /*parked=*/true, err)) {
+            for (int i = 0; i < n; ++i) {
+                if (!kv_ensure(sv[i], sqs[(size_t) sv[i]].pos + lens[i] + kWin, amask, /*parked=*/true, err) ||
+                    !kv_vmm_precheck_slot(sv[i], sqs[(size_t) sv[i]].pos + lens[i], /*parked=*/true, err)) {
                     if (pipe_live_n == 0) seq_unpark();
                     return false;
                 }
+            }
         }
         PipeSlot& p = pslot[s];
         SpecPipeSlot& sp = spipe[s];
@@ -34651,11 +34924,13 @@ struct Model::Impl {
                 if (pslot[k].live)
                     for (int sq : pslot[k].sv) amask.set(sq);
             for (int i = 0; i < n; ++i) amask.set(sv[i]);
-            for (int i = 0; i < n; ++i)
-                if (!kv_ensure(sv[i], sqs[(size_t) sv[i]].pos + lens[i] + kWin, amask, /*parked=*/true, err)) {
+            for (int i = 0; i < n; ++i) {
+                if (!kv_ensure(sv[i], sqs[(size_t) sv[i]].pos + lens[i] + kWin, amask, /*parked=*/true, err) ||
+                    !kv_vmm_precheck_slot(sv[i], sqs[(size_t) sv[i]].pos + lens[i], /*parked=*/true, err)) {
                     if (pipe_live_n == 0) seq_unpark();
                     return false;
                 }
+            }
         }
         PipeSlot& p = pslot[s];
         SpecPipeSlot& sp = spipe[s];
@@ -35936,5 +36211,6 @@ const Stats& Model::stats() const {
 }
 std::string Model::describe() const { return p_->describe(); }
 std::vector<std::string> Model::info_lines() const { return p_->info_lines(); }
+void Model::dump_vmm_va_table(const char* reason) const { p_->dump_vmm_va_table(reason); }
 
 }  // namespace strata::ds4

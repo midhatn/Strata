@@ -404,6 +404,8 @@ public:
     std::string describe() const;
     /// INFO / VRAM lines for the server's Monitor.
     std::vector<std::string> info_lines() const;
+    /// Zero-hot-path-cost diagnostic dump of VMM VA ranges & active KV buffers (host-only, safe on dead GPU context).
+    void dump_vmm_va_table(const char* reason = nullptr) const;
 
     struct Impl;
 

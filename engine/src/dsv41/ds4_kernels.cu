@@ -13760,4 +13760,110 @@ int apply_uniform_carveout_kernels(int mode) {
 #endif
 }
 
+// Wave S69-VMM (DS4_VMM_TOPK_CHECK=0|1, default 0): separate diagnostic topk OOB checker kernel.
+// Writes first OOB (layer, row, slot, val, max_valid, p0) into pinned host-mapped memory with system fence
+// so the report survives even if a subsequent sparse_attn launch faults the CUDA context.
+namespace {
+struct VmmTopkCheckState {
+    std::mutex mu;
+    TopkOobReport* host_rep = nullptr;
+    TopkOobReport* dev_rep = nullptr;
+};
+VmmTopkCheckState& vmm_topk_check_state() {
+    static VmmTopkCheckState st;
+    return st;
+}
+}  // namespace
+
+#if !defined(STRATA_METAL)
+__global__ void __launch_bounds__(256) vmm_check_topk_bounds_kernel(
+    const int* __restrict__ sel, int sel_stride, AttnRows ar, int layer_id, int max_valid_rows,
+    TopkOobReport* __restrict__ rep) {
+    const int t = (int) blockIdx.x;
+    int w0 = 0, n_win = 0, n_sel = 0;
+    attn_rows_at(ar, t, w0, n_win, n_sel);
+    const int* sl = sel + (size_t) t * (size_t) sel_stride;
+    for (int i = (int) threadIdx.x; i < n_sel; i += (int) blockDim.x) {
+        const int v = sl[i];
+        if (v < 0 || v >= max_valid_rows) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600
+            const uint32_t prev = atomicAdd_system(&rep->count, 1u);
+#else
+            const uint32_t prev = atomicAdd(&rep->count, 1u);
+#endif
+            if (prev == 0u) {
+                rep->first_layer = layer_id;
+                rep->first_row = t;
+                rep->first_slot = i;
+                rep->first_bad_val = v;
+                rep->first_max_valid = max_valid_rows;
+                const uint64_t p0u = (uint64_t) (ar.p0 + ar.t0 + t);
+                rep->first_p0_lo = (uint32_t) (p0u & 0xffffffffull);
+                rep->first_p0_hi = (uint32_t) (p0u >> 32);
+#if !defined(STRATA_USE_HIP)
+                __threadfence_system();
+#endif
+            }
+            return;
+        }
+    }
+}
+#endif
+
+bool init_vmm_topk_check() {
+#if defined(STRATA_METAL)
+    return false;
+#else
+    auto& st = vmm_topk_check_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.host_rep == nullptr) {
+        void* ptr = nullptr;
+        if (cudaHostAlloc(&ptr, sizeof(TopkOobReport), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        std::memset(ptr, 0, sizeof(TopkOobReport));
+        void* dptr = nullptr;
+        if (cudaHostGetDevicePointer(&dptr, ptr, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            cudaFreeHost(ptr);
+            return false;
+        }
+        st.host_rep = static_cast<TopkOobReport*>(ptr);
+        st.dev_rep = static_cast<TopkOobReport*>(dptr);
+    }
+    return st.dev_rep != nullptr;
+#endif
+}
+
+void vmm_check_topk_bounds(const int* sel, int sel_stride, AttnRows ar, int T, int layer_id,
+                           int max_valid_rows, cudaStream_t s) {
+#if defined(STRATA_METAL)
+    (void) sel; (void) sel_stride; (void) ar; (void) T; (void) layer_id; (void) max_valid_rows; (void) s;
+#else
+    if (sel == nullptr || T <= 0 || sel_stride <= 0) return;
+    TopkOobReport* dev_rep = vmm_topk_check_state().dev_rep;
+    if (dev_rep == nullptr) return;
+    strata_ds4_launch(vmm_check_topk_bounds_kernel, (unsigned) T, 256, 0, s,
+                      sel, sel_stride, ar, layer_id, max_valid_rows, dev_rep);
+#endif
+}
+
+bool read_vmm_topk_oob(TopkOobReport& out, bool reset) {
+    out = TopkOobReport{};
+#if defined(STRATA_METAL)
+    (void) reset;
+    return false;
+#else
+    auto& st = vmm_topk_check_state();
+    TopkOobReport* hr = st.host_rep;
+    if (hr == nullptr) return false;
+    const volatile uint32_t cnt = hr->count;
+    if (cnt == 0u) return false;
+    std::memcpy(&out, hr, sizeof(TopkOobReport));
+    if (reset) std::memset(hr, 0, sizeof(TopkOobReport));
+    return true;
+#endif
+}
+
 }  // namespace strata::ds4

@@ -588,4 +588,21 @@ void pack_h_fp16_scaled(const float* src_f32, uint16_t* dst_f16, float* dst_scal
 void unpack_h_fp16_scaled(const uint16_t* src_f16, const float* src_scales, float* dst_f32, int n_rows, int dim, cudaStream_t s);
 int apply_uniform_carveout_kernels(int mode);
 
+/// Wave S69-VMM (DS4_VMM_TOPK_CHECK=0|1, default 0): separate diagnostic topk OOB checker (+0 B VRAM when off).
+/// Never modifies sparse_attn_packed_kernel / unpack_sel_kernel / sparse_attn_wmma_sm70_kernel registers or spills.
+struct TopkOobReport {
+    uint32_t count = 0;
+    int32_t first_layer = -1;
+    int32_t first_row = -1;
+    int32_t first_slot = -1;
+    int32_t first_bad_val = 0;
+    int32_t first_max_valid = 0;
+    uint32_t first_p0_lo = 0;
+    uint32_t first_p0_hi = 0;
+};
+bool init_vmm_topk_check();
+void vmm_check_topk_bounds(const int* sel, int sel_stride, AttnRows ar, int T, int layer_id,
+                           int max_valid_rows, cudaStream_t s);
+bool read_vmm_topk_oob(TopkOobReport& out, bool reset = false);
+
 }  // namespace strata::ds4

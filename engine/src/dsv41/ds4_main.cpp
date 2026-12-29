@@ -510,7 +510,10 @@ bool gpu_fatal_text(const std::string& e) {
         if (e.find(w) != std::string::npos) return true;
     return false;
 }
+const strata::ds4::Model* g_fatal_dump_model = nullptr;
+
 [[noreturn]] void die_gpu_fatal(const std::string& e) {
+    if (g_fatal_dump_model != nullptr) g_fatal_dump_model->dump_vmm_va_table(e.c_str());
     std::fprintf(stderr, "ds4: fatal GPU error (%s): the GPU context cannot be used again, so the engine ends and the server starts it again\n",
                  e.c_str());
     std::fflush(stderr);
@@ -792,6 +795,10 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
 }
 
 int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float conf_min, const std::string& pack, double kv_host_gb = 0.0) {
+    g_fatal_dump_model = &m;
+    struct FatalDumpGuard {
+        ~FatalDumpGuard() { g_fatal_dump_model = nullptr; }
+    } fatal_dump_guard_{};
     std::vector<int> eos = parse_ids(eos_list);
     for (const std::string& l : m.info_lines()) std::printf("%s\n", l.c_str());
     if (m.seq_count() > 1)   // (--parallel: n conversations at once, GEN rid=<id>)
