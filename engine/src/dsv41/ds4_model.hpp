@@ -152,6 +152,22 @@ public:
     /// read at the points, as before.  feed()'s `after`: the prompt's tokens still to come in later feeds (a piece of it)
     bool feed_marks(const int* tokens, int n, int logits_rows, int slot,
                     const std::vector<std::pair<int64_t, bool>>& inner, std::string& err);
+    /// Wave S68-A2b: chunk-level multi-request coalesced prefill item sharing one lent-tail
+    /// borrow pass and 2-pass wavefront pipeline across queued prompts.
+    struct BatchPrefillItem {
+        int seq = 0;
+        const int* tokens = nullptr;
+        int n = 0;
+        int snap_slot = -1;          // checkpoint slot before last token (e.g. 1 for feed_mark), or -1
+        int after = 0;               // trailing tokens still to come in later feeds
+        bool want_logits = true;     // copy last token's logits [vocab] to host `logits`
+        int fed = 0;                 // output: tokens actually fed (n unless yielded early)
+        std::vector<float> logits;   // output: last-token logits [vocab] when want_logits && fed == n
+    };
+    /// Coalesce up to 8 queued prompt feeds (distinct `seq` IDs) through one chunked lent-tail pass.
+    bool feed_chunks_batch(std::vector<BatchPrefillItem>& items, std::string& err);
+    /// Upload a single host logit row [vocab] into the head device's logit buffer for sample().
+    bool set_host_logits(const float* host_logits, std::string& err);
     bool marks_inside(int n, const std::vector<int64_t>& rel) const;
     /// The next token from the last feed's last logit row (greedy when temperature <= 0).
     int sample(float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter);

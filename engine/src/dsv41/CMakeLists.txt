@@ -769,6 +769,19 @@ if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s66_prefill_sched_test
   add_test(NAME ds4_s66_prefill_sched_test COMMAND ds4_s66_prefill_sched_test)
 endif()
 
+if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s68_prefill_test.cpp")
+  add_executable(ds4_s68_prefill_test "${_dsv41_tests_dir}/ds4_s68_prefill_test.cpp")
+  target_include_directories(ds4_s68_prefill_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+  )
+  target_compile_features(ds4_s68_prefill_test PRIVATE cxx_std_20)
+  if(MSVC)
+    target_compile_options(ds4_s68_prefill_test PRIVATE /utf-8)
+  endif()
+  set_target_properties(ds4_s68_prefill_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME ds4_s68_prefill_test COMMAND ds4_s68_prefill_test)
+endif()
+
 if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s65_engram_huge1g_budget_test.cpp")
   add_executable(ds4_s65_engram_huge1g_budget_test "${_dsv41_tests_dir}/ds4_s65_engram_huge1g_budget_test.cpp")
   target_include_directories(ds4_s65_engram_huge1g_budget_test PRIVATE

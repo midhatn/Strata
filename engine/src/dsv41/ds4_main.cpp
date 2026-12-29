@@ -41,6 +41,7 @@
 #include "ds4_vmm_promote_s23.hpp"
 #include "ds4_s66_hisparse_ik.hpp"
 #include "ds4_s66_prefill_sched.hpp"
+#include "ds4_s68_prefill.hpp"
 #include "ds4_pipe_s17.cuh"
 #include "ds4_rest_sa.hpp"
 #include "ds4_experts_rule.hpp"
@@ -3866,6 +3867,142 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 }
                 for (auto it = elig.rbegin(); it != elig.rend(); ++it) rest.push_front(*it);
                 read_line = std::move(rest);
+            }
+            // Wave S68-A2b (DS4_PREFILL_BATCH_MAX=8): coalesce 2..8 queued >flow_min prompts from read_line
+            // into ONE lent-tail borrow + S68-A1 HBM2 c_KV stage-in + S68-A2a 2-pass wavefront pass!
+            const int batch_max_s68 = strata::ds4::s68::prefill_batch_max();
+            const int flow_min_s68 = m.prompt_flow_min();
+            static const bool last_window_s68 = std::getenv("DS4_LAST_WINDOW") != nullptr;
+            if (batch_max_s68 >= 2 && flow_min_s68 > 0 && m.seq_count() > 1 && m.prompt_chunk() > 0 &&
+                !last_window_s68 && read_line.size() >= 2) {
+                std::vector<strata::ds4::s68::BatchCand> bcands;
+                std::vector<size_t> b_feed_n;
+                std::vector<size_t> b_stop_pos;
+                bcands.reserve(read_line.size());
+                b_feed_n.reserve(read_line.size());
+                b_stop_pos.reserve(read_line.size());
+                const size_t fu = (size_t) m.feed_unit();
+                for (Act* cand : read_line) {
+                    while (cand->P.next_cut < cand->P.cuts.size() && (size_t) cand->P.cuts[cand->P.next_cut].pos <= cand->P.done)
+                        ++cand->P.next_cut;
+                    const size_t c_tot = cand->r.ids.size();
+                    const size_t c_stop = (cand->P.next_cut < cand->P.cuts.size() &&
+                                           (size_t) cand->P.cuts[cand->P.next_cut].pos < c_tot)
+                                              ? (size_t) cand->P.cuts[cand->P.next_cut].pos
+                                              : c_tot;
+                    const size_t c_rem = c_stop > cand->P.done ? (c_stop - cand->P.done) : 0u;
+                    const size_t c_rem_tot = c_tot > cand->P.done ? (c_tot - cand->P.done) : 0u;
+                    const size_t capped = strata::ds4::s66::apply_mixed_prefill_cap_s66(
+                        std::min({fu, c_rem, read_piece > 0 ? std::max(read_piece, (size_t) 16384) : fu}),
+                        c_rem_tot, (int64_t) cand->P.done, /*alone=*/false, n_active_decoders);
+                    const size_t feed_n = std::min(c_rem, capped);
+                    const bool stopped_now = in.stopped(cand->r.rid);
+                    const bool ok_b = !cand->done && cand->reading && !stopped_now &&
+                                      cand->P.pics.empty() && cand->P.imgs.empty() &&
+                                      (size_t) m.seq_pos(cand->seq) == cand->P.done &&
+                                      feed_n >= (size_t) flow_min_s68;
+                    bcands.push_back({cand->seq, feed_n, fu, ok_b});
+                    b_feed_n.push_back(feed_n);
+                    b_stop_pos.push_back(c_stop);
+                }
+                const auto picked_idx = strata::ds4::s68::select_batch_prefill_indices(
+                    bcands, batch_max_s68, strata::ds4::s68::prefill_batch_max_tok(), (size_t) flow_min_s68);
+                if (picked_idx.size() >= 2) {
+                    std::vector<char> in_batch(read_line.size(), 0);
+                    std::vector<Act*> batch_acts;
+                    std::vector<strata::ds4::Model::BatchPrefillItem> bitems;
+                    batch_acts.reserve(picked_idx.size());
+                    bitems.reserve(picked_idx.size());
+                    for (size_t idx : picked_idx) {
+                        in_batch[idx] = 1;
+                        Act* x = read_line[idx];
+                        const size_t fn = b_feed_n[idx];
+                        const size_t stop_p = b_stop_pos[idx];
+                        const bool fin = (x->P.done + fn == x->r.ids.size());
+                        strata::ds4::Model::BatchPrefillItem bi;
+                        bi.seq = x->seq;
+                        bi.tokens = x->r.ids.data() + x->P.done;
+                        bi.n = (int) fn;
+                        bi.snap_slot = fin ? 1 : -1;
+                        bi.after = fin ? 0 : strata::ds4::s20::compute_feed_after(x->P.done, fn, stop_p);
+                        bi.want_logits = fin;
+                        batch_acts.push_back(x);
+                        bitems.push_back(std::move(bi));
+                    }
+                    std::deque<Act*> rem_rl;
+                    for (size_t i = 0; i < read_line.size(); ++i)
+                        if (!in_batch[i]) rem_rl.push_back(read_line[i]);
+                    read_line = std::move(rem_rl);
+
+                    m.set_images({});
+                    m.set_yield(nullptr);
+                    m.set_cancel([&in, &batch_acts]() {
+                        for (const Act* x : batch_acts)
+                            if (!in.stopped(x->r.rid)) return false;
+                        return true;
+                    });
+                    std::string berr;
+                    const bool ok_b = m.feed_chunks_batch(bitems, berr);
+                    m.set_cancel(nullptr);
+                    if (!ok_b && gpu_fatal_text(berr)) die_gpu_fatal(berr);
+                    for (size_t bi = 0; bi < batch_acts.size(); ++bi) {
+                        Act* x = batch_acts[bi];
+                        const std::string tag = " " + std::to_string(x->r.rid);
+                        bind(x->seq);
+                        if (!ok_b) {
+                            const bool canc = m.cancelled() || in.stopped(x->r.rid);
+                            if (canc) {
+                                const bool back = x->P.from > 0 && m.restore((int64_t) x->P.from) &&
+                                                  (size_t) m.pos() == x->P.from;
+                                if (!back) {
+                                    m.reset();
+                                    held.clear();
+                                }
+                                std::printf("DONE%s 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", tag.c_str(),
+                                            x->r.ids.size(), now_ms() - x->P.t0, back ? x->P.from : (size_t) 0);
+                            } else {
+                                std::fprintf(stderr, "ds4: %s\n", berr.c_str());
+                                std::printf("ERR%s %s\n", tag.c_str(), berr.c_str());
+                                std::printf("DONE%s 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", tag.c_str(), x->r.ids.size());
+                                m.reset();
+                                held.clear();
+                            }
+                            std::fflush(stdout);
+                            x->ended = x->done = true;
+                            continue;
+                        }
+                        x->P.done += (size_t) bitems[bi].fed;
+                        if (x->P.next_cut < x->P.cuts.size() && x->P.done == (size_t) x->P.cuts[x->P.next_cut].pos) {
+                            const bool sh = x->P.cuts[x->P.next_cut++].shared;
+                            m.mark(sh);
+                            if (sh && x->P.from == 0 && x->P.next_cut == 1 && x->P.pics.empty()) prefix_keep();
+                        }
+                        if (x->P.done >= x->P.next_pp || x->P.done == x->r.ids.size()) {
+                            const double ms = now_ms() - x->P.t0;
+                            std::printf("PP%s %zu %zu %.1f %.1f %zu\n", tag.c_str(), x->P.done, x->r.ids.size(), ms,
+                                        ms > 0 ? 1000.0 * (double) (x->P.done - x->P.from) / ms : 0.0, x->P.from);
+                            std::fflush(stdout);
+                            x->P.next_pp = x->P.done + 64;
+                        }
+                        if (x->P.done == x->r.ids.size()) {
+                            std::string lerr;
+                            if (!bitems[bi].logits.empty() && m.set_host_logits(bitems[bi].logits.data(), lerr)) {
+                                start_answer(*x);
+                            } else {
+                                std::fprintf(stderr, "ds4: %s\n", lerr.c_str());
+                                std::printf("ERR%s %s\n", tag.c_str(), lerr.c_str());
+                                std::printf("DONE%s 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", tag.c_str(), x->r.ids.size());
+                                std::fflush(stdout);
+                                m.reset();
+                                held.clear();
+                                x->ended = x->done = true;
+                            }
+                        } else if (x->reading && !x->done) {
+                            read_line.push_back(x);
+                        }
+                    }
+                    return;
+                }
             }
             Act* a = nullptr;
             int short_pick = -1;
