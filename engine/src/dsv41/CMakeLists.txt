@@ -1215,11 +1215,28 @@ if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s27_kv_l3_test.cpp")
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${_dsv41_engine_root}/include"
   )
+  target_compile_features(ds4_s27_kv_l3_test PRIVATE cxx_std_20)
+  target_link_libraries(ds4_s27_kv_l3_test PRIVATE Threads::Threads)
   if(MSVC)
     target_compile_options(ds4_s27_kv_l3_test PRIVATE /utf-8)
   endif()
   set_target_properties(ds4_s27_kv_l3_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
   add_test(NAME ds4_s27_kv_l3_test COMMAND ds4_s27_kv_l3_test)
+endif()
+# Host Wave S67-A O_DIRECT striped pread & chained SHA-256 radix L3 dedup test (zero GPU required).
+if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s67_l3_radix_test.cpp")
+  add_executable(ds4_s67_l3_radix_test "${_dsv41_tests_dir}/ds4_s67_l3_radix_test.cpp")
+  target_include_directories(ds4_s67_l3_radix_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${_dsv41_engine_root}/include"
+  )
+  target_compile_features(ds4_s67_l3_radix_test PRIVATE cxx_std_20)
+  target_link_libraries(ds4_s67_l3_radix_test PRIVATE Threads::Threads)
+  if(MSVC)
+    target_compile_options(ds4_s67_l3_radix_test PRIVATE /utf-8)
+  endif()
+  set_target_properties(ds4_s67_l3_radix_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME ds4_s67_l3_radix_test COMMAND ds4_s67_l3_radix_test)
 endif()
 
 # Host Wave S26 zero-disk-wait TP=2 ExpertStore & tail_bak coverage test (zero GPU required).

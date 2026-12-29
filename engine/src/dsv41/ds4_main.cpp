@@ -898,10 +898,16 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             if (kv_l3_cache.configure(std::filesystem::path(l3_dir_env), l3_cap, m.slot_identity(),
                                       strata::ds4::s27::KvL3DiskCache::kDefaultFreeFloor, &loaded_l3, &pruned_l3)) {
                 kv_l3_writer.start(&kv_l3_cache);
+                const auto l3_cfg = kv_l3_cache.config();
                 std::fprintf(stderr,
-                             "ds4: host KV L3 NVMe pool: %s (%.1f GiB cap, min %zu tok; %zu saved / %.2f GiB ready, %zu pruned)\n",
+                             "ds4: host KV L3 NVMe pool: %s (%.1f GiB cap, min %zu tok; %zu saved / %.2f GiB phys / %.2f GiB log, %zu slabs, %zu cuts, %zu pruned; odirect=%d threads=%d radix=%d page=%u slab_ram=%zu MiB)\n",
                              l3_dir_env, l3_gb, kv_l3_min_tok, loaded_l3,
-                             (double) kv_l3_cache.total_bytes() / 1073741824.0, pruned_l3);
+                             (double) kv_l3_cache.total_bytes() / 1073741824.0,
+                             (double) kv_l3_cache.logical_bytes() / 1073741824.0,
+                             kv_l3_cache.slab_count(), kv_l3_cache.cutpoint_count(), pruned_l3,
+                             l3_cfg.use_odirect ? 1 : 0, l3_cfg.read_threads,
+                             l3_cfg.radix_enabled ? 1 : 0, kv_l3_cache.effective_page_tokens(),
+                             (size_t) (l3_cfg.slab_cache_bytes >> 20));
             } else {
                 std::fprintf(stderr, "ds4: host KV L3 NVMe pool: failed to open %s (disabled)\n", l3_dir_env);
             }
@@ -969,7 +975,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 const double tr0 = now_ms();
                 uint64_t got_b = 0;
                 size_t got_w = 0;
-                if (kv_l3_cache.load_into(l3_best, buf.ptr, buf.cap, got_b, got_w)) {
+                strata::ds4::s27::KvL3LoadInfo l3_info;
+                if (kv_l3_cache.load_into(l3_best, buf.ptr, buf.cap, got_b, got_w, &l3_info)) {
                     std::string e;
                     if (m.slot_load_pics(buf.ptr, (size_t) got_b, (int64_t) got_w, restored_pics, e, active_seqs)) {
                         if (l3_len < got_w && !(m.restore((int64_t) l3_len) && (size_t) m.pos() == l3_len)) {
@@ -987,10 +994,14 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         kv_host_cache.commit(m.tokens(), restored_pics, m.check_positions(), std::move(buf), got_b,
                                              false, (int64_t) rid);
                         std::fprintf(stderr,
-                                     "ds4: host KV L3 NVMe restored %zu/%zu tok (%zu pics, %.1f MB in %.1f ms, %.1f GB/s, %s); %zu new tok\n",
+                                     "ds4: host KV L3 NVMe restored %zu/%zu tok (%zu pics, %.1f MB in %.1f ms, %.1f GB/s, %s, %s/%s, slabs=%zu/%zu ram/nvme); %zu new tok\n",
                                      l3_len, got_w, restored_pics.size(), (double) got_b / 1e6, ms,
                                      ms > 0.0 ? ((double) got_b / 1e9) / (ms / 1e3) : 0.0,
-                                     was_pinned ? "pinned-2M" : "pageable", prompt.size() - l3_len);
+                                     was_pinned ? "pinned-2M" : "pageable",
+                                     l3_info.used_odirect ? "O_DIRECT" : "buffered",
+                                     l3_info.is_cutpoint ? "radix-cut" : (l3_info.is_radix ? "radix" : "mono"),
+                                     l3_info.slab_ram_hits, l3_info.slab_disk_reads,
+                                     prompt.size() - l3_len);
                         return l3_len;
                     }
                     std::fprintf(stderr, "ds4: host KV L3 restore failed (%s)\n", e.c_str());
@@ -4294,9 +4305,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             kv_l3_writer.stop_and_flush();
             std::fprintf(stderr,
-                         "ds4: host KV L3 shutdown flush: %zu slot(s) persisted in %.0f ms (%zu total / %.2f GiB in %s)\n",
+                         "ds4: host KV L3 shutdown flush: %zu slot(s) persisted in %.0f ms (%zu total / %.2f GiB phys / %.2f GiB log, %zu slabs, %zu cuts in %s)\n",
                          live_saved, now_ms() - ts0, kv_l3_cache.entry_count(),
-                         (double) kv_l3_cache.total_bytes() / 1073741824.0, kv_l3_cache.dir_str().c_str());
+                         (double) kv_l3_cache.total_bytes() / 1073741824.0,
+                         (double) kv_l3_cache.logical_bytes() / 1073741824.0,
+                         kv_l3_cache.slab_count(), kv_l3_cache.cutpoint_count(),
+                         kv_l3_cache.dir_str().c_str());
         }
     }
     // the engine ends (QUIT or the end of its input): the conversation in the model is set aside, and every one in
