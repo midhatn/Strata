@@ -3585,6 +3585,18 @@ struct Model::Impl {
                 (void) cudaStreamSynchronize(devs[ci].st);
                 if (chunks[ci]->dma_st != nullptr) (void) cudaStreamSynchronize(chunks[ci]->dma_st);
                 chunks[ci]->destroy_s17_dma();
+                for (int sl = 0; sl < 2; ++sl) {
+                    if (chunks[ci]->emb_ev[sl] != nullptr) {
+                        (void) cudaEventDestroy(chunks[ci]->emb_ev[sl]);
+                        chunks[ci]->emb_ev[sl] = nullptr;
+                    }
+                }
+                for (int sl = 0; sl < chunks[ci]->eg_slots && sl < 4; ++sl) {
+                    if (chunks[ci]->eg_ev[sl] != nullptr) {
+                        (void) cudaEventDestroy(chunks[ci]->eg_ev[sl]);
+                        chunks[ci]->eg_ev[sl] = nullptr;
+                    }
+                }
             }
         }
         for (Dev& d : devs) {
@@ -26084,10 +26096,14 @@ struct Model::Impl {
 #endif
         cudaStream_t s = d.st;
         const int D = g.dim, H = g.hc, nk = (int) run.T.size();
+        bool has_pass1_engram = false;
+        for (int il_e = 0; il_e < g.nl; ++il_e)
+            if (!L[(size_t) il_e].mtp && L[(size_t) il_e].eg >= 0 && L[(size_t) il_e].pass > 0)
+                has_pass1_engram = true;
         const bool use_2p_wf = strata::ds4::s68::should_use_2pass_wavefront(
             strata::ds4::s68::prefill_2pass_wavefront_enabled(),
             max_passes, (int) groups.size(), nk, chunk_hand_slots,
-            c.lm, logits_all, dump_l != nullptr || dump_s != nullptr);
+            c.lm, logits_all, dump_l != nullptr || dump_s != nullptr, has_pass1_engram);
         const auto wave_steps = strata::ds4::s68::build_2pass_wavefront_steps(
             nk, use_2p_wf ? (int) groups.size() : 0);
         Streamer S;
@@ -26891,83 +26907,87 @@ struct Model::Impl {
                     Src& sr = srcs[(size_t) sidx];
                     if (L[(size_t) sr.layer].grp == L0.grp) continue;
                     if (!kv_vmm_slave((size_t) di)) {
-                        if (yoco_defer[(size_t) sidx] && !drain_yoco_sr(sidx, k, true, s17_stage_warmed)) return false;
+                        if (yoco_defer[(size_t) sidx]) {
+                            // Wave S68-A2a: strictly monotonic drain through chunk k (never rewinds yoco_kd
+                            // when a later YOCO-skipped chunk already drained past k under 2-pass wavefront).
+                            if (!drain_yoco_sr(sidx, k + 1, true, s17_stage_warmed)) return false;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-                        if (c.dma_yoco_pending) {
-                            if (!s17_stage_warmed && c.dma_st != nullptr) CK(cudaStreamSynchronize(c.dma_st));
-                            else CK(cudaStreamWaitEvent(s, c.ev_kv_in, 0));
-                            c.dma_yoco_pending = false;
-                        }
+                            if (c.dma_yoco_pending) {
+                                if (!s17_stage_warmed && c.dma_st != nullptr) CK(cudaStreamSynchronize(c.dma_st));
+                                else CK(cudaStreamWaitEvent(s, c.ev_kv_in, 0));
+                                c.dma_yoco_pending = false;
+                            }
 #endif
-                        const int64_t g_first = p0 / sr.ratio;
-                        const int64_t pfx_r = seq_pfx_rows(sq_k, sr.ratio);
-                        const int ng = (int) std::max<int64_t>(0, (p0 + T) / sr.ratio - g_first);
-                        uint8_t* const ckv_dst = seq_ckv_ptr(sidx, (size_t) di, sq_ov);
-                        uint8_t* const ik_dst = seq_ik_ptr(sidx, (size_t) di, sq_ov);
+                        } else {
+                            const int64_t g_first = p0 / sr.ratio;
+                            const int64_t pfx_r = seq_pfx_rows(sq_k, sr.ratio);
+                            const int ng = (int) std::max<int64_t>(0, (p0 + T) / sr.ratio - g_first);
+                            uint8_t* const ckv_dst = seq_ckv_ptr(sidx, (size_t) di, sq_ov);
+                            uint8_t* const ik_dst = seq_ik_ptr(sidx, (size_t) di, sq_ov);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-                        if (peer_kv_active_for(sr, sq_k)) {
-                            const int src_di = L[(size_t) sr.layer].dev;
-                            const int src_id = devs[(size_t) src_di].id;
-                            uint8_t* const ckv_src = seq_ckv_ptr(sidx, (size_t) src_di, sq_ov);
-                            uint8_t* const ik_src = seq_ik_ptr(sidx, (size_t) src_di, sq_ov);
-                            Xfer x;
-                            if (ng > 0 && ckv_dst != nullptr && ckv_src != nullptr) {
-                                x.src[x.n] = ckv_src + (size_t) (g_first - pfx_r) * ckv_rb();
-                                x.dst[x.n] = ckv_dst + (size_t) (g_first - pfx_r) * ckv_rb();
-                                x.bytes[x.n++] = (size_t) ng * ckv_rb();
-                            }
-                            if (ng > 0 && ik_dst != nullptr && ik_src != nullptr) {
-                                x.src[x.n] = ik_src + (size_t) (g_first - pfx_r) * ik_rb();
-                                x.dst[x.n] = ik_dst + (size_t) (g_first - pfx_r) * ik_rb();
-                                x.bytes[x.n++] = (size_t) ng * ik_rb();
-                            }
-                            if (x.n > 0 && !s17_stage_warmed && !s17_host_wait(sr.c_flag[0], wp.win, err)) return false;
-                            if (x.n > 0 &&
-                                !strata::ds4::sync_s17::xfer_get_peer_ce_memops(
-                                    x, d.id, src_id, s17_stage_warmed ? sr.c_flag[0] : nullptr, wp.win, nullptr, s)) {
-                                err = "s17 peer_kv get failed";
-                                return false;
-                            }
-                        } else if (stream_memops_active) {
-                            Xfer x;
-                            if (ng > 0 && ckv_dst != nullptr) {
-                                x.src[x.n] = sr.stage(sr_slot);
-                                x.dst[x.n] = ckv_dst + (size_t) (g_first - pfx_r) * ckv_rb();
-                                x.bytes[x.n++] = (size_t) ng * ckv_rb();
-                            }
-                            if (ng > 0 && ik_dst != nullptr) {
-                                x.src[x.n] = sr.stage(sr_slot) + x_cap() * ckv_rb();
-                                x.dst[x.n] = ik_dst + (size_t) (g_first - pfx_r) * ik_rb();
-                                x.bytes[x.n++] = (size_t) ng * ik_rb();
-                            }
-                            if (x.n > 0 && !s17_stage_warmed && !s17_host_wait(sr.flag(sr_slot), wp.win, err)) return false;
-                            if (!strata::ds4::sync_s17::xfer_get_ce_memops(
-                                    x, (x.n > 0 && s17_stage_warmed) ? sr.flag(sr_slot) : nullptr, wp.win,
-                                    sr.x_ack + ((size_t) sr_slot * devs.size() + di) * 32, s)) {
-                                err = "s17 kv xfer_get_ce_memops failed";
-                                return false;
-                            }
-                        } else
+                            if (peer_kv_active_for(sr, sq_k)) {
+                                const int src_di = L[(size_t) sr.layer].dev;
+                                const int src_id = devs[(size_t) src_di].id;
+                                uint8_t* const ckv_src = seq_ckv_ptr(sidx, (size_t) src_di, sq_ov);
+                                uint8_t* const ik_src = seq_ik_ptr(sidx, (size_t) src_di, sq_ov);
+                                Xfer x;
+                                if (ng > 0 && ckv_dst != nullptr && ckv_src != nullptr) {
+                                    x.src[x.n] = ckv_src + (size_t) (g_first - pfx_r) * ckv_rb();
+                                    x.dst[x.n] = ckv_dst + (size_t) (g_first - pfx_r) * ckv_rb();
+                                    x.bytes[x.n++] = (size_t) ng * ckv_rb();
+                                }
+                                if (ng > 0 && ik_dst != nullptr && ik_src != nullptr) {
+                                    x.src[x.n] = ik_src + (size_t) (g_first - pfx_r) * ik_rb();
+                                    x.dst[x.n] = ik_dst + (size_t) (g_first - pfx_r) * ik_rb();
+                                    x.bytes[x.n++] = (size_t) ng * ik_rb();
+                                }
+                                if (x.n > 0 && !s17_stage_warmed && !s17_host_wait(sr.c_flag[0], wp.win, err)) return false;
+                                if (x.n > 0 &&
+                                    !strata::ds4::sync_s17::xfer_get_peer_ce_memops(
+                                        x, d.id, src_id, s17_stage_warmed ? sr.c_flag[0] : nullptr, wp.win, nullptr, s)) {
+                                    err = "s17 peer_kv get failed";
+                                    return false;
+                                }
+                            } else if (stream_memops_active) {
+                                Xfer x;
+                                if (ng > 0 && ckv_dst != nullptr) {
+                                    x.src[x.n] = sr.stage(sr_slot);
+                                    x.dst[x.n] = ckv_dst + (size_t) (g_first - pfx_r) * ckv_rb();
+                                    x.bytes[x.n++] = (size_t) ng * ckv_rb();
+                                }
+                                if (ng > 0 && ik_dst != nullptr) {
+                                    x.src[x.n] = sr.stage(sr_slot) + x_cap() * ckv_rb();
+                                    x.dst[x.n] = ik_dst + (size_t) (g_first - pfx_r) * ik_rb();
+                                    x.bytes[x.n++] = (size_t) ng * ik_rb();
+                                }
+                                if (x.n > 0 && !s17_stage_warmed && !s17_host_wait(sr.flag(sr_slot), wp.win, err)) return false;
+                                if (!strata::ds4::sync_s17::xfer_get_ce_memops(
+                                        x, (x.n > 0 && s17_stage_warmed) ? sr.flag(sr_slot) : nullptr, wp.win,
+                                        sr.x_ack + ((size_t) sr_slot * devs.size() + di) * 32, s)) {
+                                    err = "s17 kv xfer_get_ce_memops failed";
+                                    return false;
+                                }
+                            } else
 #endif
-                        {
-                            Xfer x;
-                            if (ng > 0 && ckv_dst != nullptr) {
-                                x.src[x.n] = sr.stage(sr_slot);
-                                x.dst[x.n] = ckv_dst + (size_t) (g_first - pfx_r) * ckv_rb();
-                                x.bytes[x.n++] = (size_t) ng * ckv_rb();
+                            {
+                                Xfer x;
+                                if (ng > 0 && ckv_dst != nullptr) {
+                                    x.src[x.n] = sr.stage(sr_slot);
+                                    x.dst[x.n] = ckv_dst + (size_t) (g_first - pfx_r) * ckv_rb();
+                                    x.bytes[x.n++] = (size_t) ng * ckv_rb();
+                                }
+                                if (ng > 0 && ik_dst != nullptr) {
+                                    x.src[x.n] = sr.stage(sr_slot) + x_cap() * ckv_rb();
+                                    x.dst[x.n] = ik_dst + (size_t) (g_first - pfx_r) * ik_rb();
+                                    x.bytes[x.n++] = (size_t) ng * ik_rb();
+                                }
+                                if (x.n > 0) {
+                                    if (!s17_host_wait(sr.flag(sr_slot), wp.win, err)) return false;
+                                    xfer_get(x, sr.flag(sr_slot), wp.win, s);
+                                }
+                                set_flag(sr.x_ack + ((size_t) sr_slot * devs.size() + di) * 32, wp.win, s);   // (taken, or none)
                             }
-                            if (ng > 0 && ik_dst != nullptr) {
-                                x.src[x.n] = sr.stage(sr_slot) + x_cap() * ckv_rb();
-                                x.dst[x.n] = ik_dst + (size_t) (g_first - pfx_r) * ik_rb();
-                                x.bytes[x.n++] = (size_t) ng * ik_rb();
-                            }
-                            if (x.n > 0) {
-                                if (!s17_host_wait(sr.flag(sr_slot), wp.win, err)) return false;
-                                xfer_get(x, sr.flag(sr_slot), wp.win, s);
-                            }
-                            set_flag(sr.x_ack + ((size_t) sr_slot * devs.size() + di) * 32, wp.win, s);   // (taken, or none)
                         }
-                        if (yoco_defer[(size_t) sidx]) yoco_kd[(size_t) sidx] = k + 1;
                     }
                     if (kv_shared_grp(L0.grp)) {
                         // Lockstep zero-payload .sys fence so rank 1 sees rank 0's remote ckv unpack (incl. yoco_defer)
@@ -28182,12 +28202,19 @@ struct Model::Impl {
                 const Chunk& c = *im->chunks[(size_t) di];
                 const Dev& d = im->devs[(size_t) di];
                 if (!c.borrow || !c.flow || d.tail == nullptr) continue;
-                // If this device is the KV-TP-share owner for a slave rank, require NVLink P2P access to d.tail.
+                // If this device is the KV-TP-share owner for a slave rank, require NVLink P2P access to d.tail
+                // (including vmm_arena peer grant when d.tail could reside inside d.vmm_arena).
                 bool slave_needs_p2p = false;
+                bool arena_peer_ok = true;
                 if (!im->kv_vmm_slave((size_t) di) && d.grp >= 0 && (size_t) d.grp < im->groups.size()) {
-                    for (int m_di : im->groups[(size_t) d.grp].mem)
-                        if (im->kv_vmm_slave((size_t) m_di)) slave_needs_p2p = true;
-                    if (slave_needs_p2p && !im->groups[(size_t) d.grp].p2p_ok) continue;
+                    for (int m_di : im->groups[(size_t) d.grp].mem) {
+                        if (im->kv_vmm_slave((size_t) m_di)) {
+                            slave_needs_p2p = true;
+                            if (d.vmm_arena.enabled && d.vmm_arena.peer_id != im->devs[(size_t) m_di].id)
+                                arena_peer_ok = false;
+                        }
+                    }
+                    if (slave_needs_p2p && (!im->groups[(size_t) d.grp].p2p_ok || !arena_peer_ok)) continue;
                 }
                 base_need[(size_t) di] = align256(im->borrow_need(c, C));
                 t_bytes[(size_t) di] = d.tail_bytes;
@@ -29050,6 +29077,18 @@ struct Model::Impl {
         warm_after(total_took);
 
         // Unpark and finalize drafter seeding + feed_mark snapshots per completed sequence.
+        if (g.n_mtp > 0 && nt_mtp > 0) {
+            std::vector<char> tap_synced(devs.size(), 0);
+            for (int t_il : g.d_targets) {
+                if (t_il < 0 || (size_t) t_il >= L.size()) continue;
+                const int t_di = L[(size_t) t_il].dev;
+                if (t_di >= 0 && (size_t) t_di < devs.size() && !tap_synced[(size_t) t_di]) {
+                    cudaSetDevice(devs[(size_t) t_di].id);
+                    CK(cudaStreamSynchronize(devs[(size_t) t_di].st));
+                    tap_synced[(size_t) t_di] = 1;
+                }
+            }
+        }
         seq_unpark();
         unpark_guard_.p = nullptr;
         const int prev_bound = sq_bound;

@@ -243,7 +243,8 @@ inline bool should_use_2pass_wavefront(
     int hand_slots,
     bool layer_major,
     bool logits_all,
-    bool dump_active) {
+    bool dump_active,
+    bool has_pass1_engram = false) {
     return wf_enabled &&
            max_passes == 2 &&
            n_groups >= 2 &&
@@ -252,8 +253,10 @@ inline bool should_use_2pass_wavefront(
            hand_slots >= n_groups &&
            !layer_major &&
            !logits_all &&
-           !dump_active;
+           !dump_active &&
+           !has_pass1_engram;
 }
+
 
 // Generates the identical deterministic (k, pass) schedule executed by every GPU worker thread.
 // When depth > 0 (depth == n_groups <= hand_slots):
@@ -276,6 +279,36 @@ inline std::vector<WaveStep> build_2pass_wavefront_steps(int nk, int depth) {
         if (k + depth < nk) steps.push_back({k + depth, 0});
     }
     return steps;
+}
+
+// Verifies strict monotonicity and zero duplicate/re-drain for yoco_defer `yoco_kd`
+// under 2-pass wavefront across arbitrary mixed short+long batches (`runs_p1[k]`).
+inline bool verify_yoco_kd_monotonic(int W, int nk, const std::vector<bool>& runs_p1) {
+    if (W < 2 || nk <= 0 || (int) runs_p1.size() != nk) return false;
+    const auto steps = build_2pass_wavefront_steps(nk, W);
+    int yoco_kd = 0;
+    std::vector<int> drain_count((size_t) nk, 0);
+    auto drain_to = [&](int limit_k) {
+        if (limit_k < yoco_kd) return; // monotonic: never rewinds!
+        while (yoco_kd < limit_k && yoco_kd < nk) {
+            ++drain_count[(size_t) yoco_kd];
+            ++yoco_kd;
+        }
+    };
+    for (const auto& st : steps) {
+        const int prev_kd = yoco_kd;
+        if (st.pass == 0 && !runs_p1[(size_t) st.k]) {
+            drain_to(st.k + 1);
+        } else if (st.pass == 1 && runs_p1[(size_t) st.k]) {
+            drain_to(st.k + 1);
+        }
+        if (yoco_kd < prev_kd) return false;
+    }
+    drain_to(nk);
+    if (yoco_kd != nk) return false;
+    for (int c : drain_count)
+        if (c != 1) return false;
+    return true;
 }
 
 // Discrete-event deadlock & ordering verifier for the 2-pass wavefront protocol across W groups

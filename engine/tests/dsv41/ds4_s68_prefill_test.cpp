@@ -169,7 +169,8 @@ static void test_s68_a2a_2pass_wavefront_deadlock_freedom() {
     CHECK(!should_use_2pass_wavefront(true, 2, 4, 3, 2, false, false, false)); // hand_slots < W!
     CHECK(!should_use_2pass_wavefront(true, 2, 4, 3, 4, true, false, false));  // layer_major
     CHECK(!should_use_2pass_wavefront(true, 2, 4, 3, 4, false, true, false));  // logits_all
-    CHECK(!should_use_2pass_wavefront(true, 2, 4, 3, 4, false, false, true));  // dump
+    CHECK(!should_use_2pass_wavefront(true, 2, 4, 3, 4, false, false, true));        // dump
+    CHECK(!should_use_2pass_wavefront(true, 2, 4, 3, 4, false, false, false, true)); // pass-1 Engram
 
     // Verify exact schedule for nk=3, W=4 (fill 0,1,2 P0 then 0,1,2 P1)
     {
@@ -226,7 +227,15 @@ static void test_s68_a2a_2pass_wavefront_deadlock_freedom() {
                 p_rng[(size_t) k] = ((x >> 16) & 1u) != 0u;
             }
             CHECK(verify_2pass_wavefront_protocol(W, nk, W, p_rng));
+            // Monotonic yoco_kd check across all skip patterns (incl. mixed short+long batches!)
+            CHECK(verify_yoco_kd_monotonic(W, nk, std::vector<bool>((size_t) nk, true)));
+            CHECK(verify_yoco_kd_monotonic(W, nk, std::vector<bool>((size_t) nk, false)));
+            CHECK(verify_yoco_kd_monotonic(W, nk, p_tail));
+            CHECK(verify_yoco_kd_monotonic(W, nk, p_alt));
+            CHECK(verify_yoco_kd_monotonic(W, nk, p_rng));
         }
+        // Explicit verifier regression case: Item 0 runs P1 (k=0,1), Item 1 skips P1 (k=2,3) then runs P1 (k=4)
+        CHECK(verify_yoco_kd_monotonic(W, 5, {true, true, false, false, true}));
         // Negative check: insufficient hand_slots (< W) is rejected
         if (W > 2) {
             CHECK(!verify_2pass_wavefront_protocol(W, 8, 2, std::vector<bool>(8, true)));
