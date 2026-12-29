@@ -1859,6 +1859,50 @@ __global__ void __launch_bounds__(kThreads) swiglu_f16_kernel(
     h16[i] = __half_as_ushort(__float2half_rn(gv / (1.0f + expf(-gv)) * uv));
 }
 
+// Wave S50-A: Fused 128-bit float4 SwiGLU -> FP16 from row-interleaved gu[T][2*sff] (0-ULP exact!).
+__global__ void __launch_bounds__(kThreads) swiglu_interleaved_f16_f4_kernel(
+    const float* __restrict__ gu, int T, int sff4, float lim, uint16_t* __restrict__ h16) {
+    const int idx = (int) blockIdx.x * blockDim.x + (int) threadIdx.x;
+    const int tot = T * sff4;
+    if (idx >= tot) return;
+    const int t = idx / sff4;
+    const int c4 = idx - t * sff4;
+    const float4* row = reinterpret_cast<const float4*>(gu + (size_t) t * (size_t) (sff4 * 8));
+    float4 gv = __ldg(row + c4);
+    float4 uv = __ldg(row + sff4 + c4);
+    if (lim > 0.0f) {
+        gv.x = fminf(gv.x, lim); gv.y = fminf(gv.y, lim); gv.z = fminf(gv.z, lim); gv.w = fminf(gv.w, lim);
+        uv.x = fminf(fmaxf(uv.x, -lim), lim); uv.y = fminf(fmaxf(uv.y, -lim), lim);
+        uv.z = fminf(fmaxf(uv.z, -lim), lim); uv.w = fminf(fmaxf(uv.w, -lim), lim);
+    }
+    const float o0 = gv.x / (1.0f + expf(-gv.x)) * uv.x;
+    const float o1 = gv.y / (1.0f + expf(-gv.y)) * uv.y;
+    const float o2 = gv.z / (1.0f + expf(-gv.z)) * uv.z;
+    const float o3 = gv.w / (1.0f + expf(-gv.w)) * uv.w;
+    const __half2 h01 = __floats2half2_rn(o0, o1);
+    const __half2 h23 = __floats2half2_rn(o2, o3);
+    reinterpret_cast<uint2*>(h16)[idx] = make_uint2(*reinterpret_cast<const uint32_t*>(&h01),
+                                                    *reinterpret_cast<const uint32_t*>(&h23));
+}
+
+// Wave S50-C: 128-bit float4 row-wise 2-way column split src[T][n0+n1] -> dst0[T][ld0], dst1[T][ld1].
+__global__ void __launch_bounds__(kThreads) split_cols_2_f4_kernel(
+    const float* __restrict__ src, int T, int n0_4, int n1_4,
+    float* __restrict__ dst0, int ld0, float* __restrict__ dst1, int ld1) {
+    const int ntot4 = n0_4 + n1_4;
+    const int idx = (int) blockIdx.x * blockDim.x + (int) threadIdx.x;
+    const int tot = T * ntot4;
+    if (idx >= tot) return;
+    const int t = idx / ntot4;
+    const int c4 = idx - t * ntot4;
+    const float4 v = __ldg(reinterpret_cast<const float4*>(src) + idx);
+    if (c4 < n0_4) {
+        reinterpret_cast<float4*>(dst0 + (size_t) t * (size_t) ld0)[c4] = v;
+    } else {
+        reinterpret_cast<float4*>(dst1 + (size_t) t * (size_t) ld1)[c4 - n0_4] = v;
+    }
+}
+
 // ---------------------------------------------------------------- the compressor (ratio > 1), a window in order
 __global__ void __launch_bounds__(512) compress_kernel(const float* __restrict__ kv, const float* __restrict__ score,
                                                        float* kv_state, float* score_state, int ratio, int p0, int T,
@@ -5571,6 +5615,43 @@ __global__ void engram_dequant_tok_kernel(const uint8_t* __restrict__ src, size_
     }
 }
 
+// Wave S50-B: Direct FP16 Engram dequant (eliminates dead FP32 c.eg_x write + re-read + rows_f16 launch!).
+__global__ void __launch_bounds__(kThreads) engram_dequant_tok_f16_kernel(
+    const uint8_t* __restrict__ src, size_t per, int cols, int hd, uint16_t* __restrict__ out16, int fmt, size_t rs) {
+    const int r = blockIdx.x, t = r / cols, c = r - t * cols;
+    const uint8_t* rows = src + (size_t) t * per + (size_t) c * rs;
+    const uint8_t* scales = src + (size_t) t * per + (size_t) cols * rs + (size_t) c * (hd / 32);
+    uint16_t* dst = out16 + (size_t) r * (size_t) hd;
+    if (fmt == 4) {
+        const uint16_t* bp = reinterpret_cast<const uint16_t*>(rows);
+        for (int e = threadIdx.x; e < hd; e += blockDim.x)
+            dst[e] = __half_as_ushort(__float2half_rn(bf16f(bp[e])));
+        return;
+    }
+    if (fmt == 5) {
+        for (int e = threadIdx.x; e < hd; e += blockDim.x)
+            dst[e] = __half_as_ushort(__float2half_rn(q80_engram_value(rows + (size_t) (e / 32) * 34, e & 31)));
+        return;
+    }
+    if (fmt == 1) {
+        for (int e = threadIdx.x; e < hd; e += blockDim.x)
+            dst[e] = __half_as_ushort(__float2half_rn(q6k_value(rows + (size_t) (e / 256) * kQ6kBytes, e % 256)));
+        return;
+    }
+    if (fmt == 2) {
+        for (int e = threadIdx.x; e < hd; e += blockDim.x)
+            dst[e] = __half_as_ushort(__float2half_rn(iq4nl_value(rows + (size_t) (e / 32) * 18, e % 32)));
+        return;
+    }
+    for (int e = threadIdx.x; e < hd; e += blockDim.x) {
+        const float hv = e4m3_value(rows[e]);
+        const uint8_t sb = scales[e / 32];
+        const float s = sb == 0xffu ? __int_as_float(0x7fc00000) : (sb == 0 ? 5.877471754111438e-39f
+                                                                            : __uint_as_float((uint32_t) sb << 23));
+        dst[e] = __half_as_ushort(__float2half_rn(hv * s));
+    }
+}
+
 // a block a virtual slot: its picks counted (sort pass 1), or (fill) placed in token order by a block-wide scan
 template <bool FILL>
 __global__ void __launch_bounds__(kThreads) moe_sort_kernel(const int* __restrict__ idx, int T, int k,
@@ -6847,6 +6928,12 @@ void engram_dequant_tok(const uint8_t* src, size_t per, int cols, int T, int hd,
 #endif
     if (T > 0) strata_ds4_launch(engram_dequant_tok_kernel, T * cols, kThreads, 0, s, src, per, cols, hd, out, fmt, rs);
 }
+
+void engram_dequant_tok_f16(const uint8_t* src, size_t per, int cols, int T, int hd, uint16_t* out16, cudaStream_t s,
+                            int fmt, size_t row_stride) {
+    const size_t rs = row_stride ? row_stride : (size_t) hd;
+    if (T > 0) strata_ds4_launch(engram_dequant_tok_f16_kernel, T * cols, kThreads, 0, s, src, per, cols, hd, out16, fmt, rs);
+}
 bool init_moe_sort(cudaStream_t s, size_t* bytes_out) {
     if (bytes_out) *bytes_out = 0;
 #if defined(STRATA_METAL)
@@ -7079,6 +7166,19 @@ void swiglu_f16(const float* g, const float* u, int n, float lim, uint16_t* h16,
     }
 #endif
     strata_ds4_launch(swiglu_f16_kernel, cdiv(n, kThreads), kThreads, 0, s, g, u, n, lim, h16);
+}
+
+void swiglu_interleaved_f16(const float* gu, int T, int sff, float lim, uint16_t* h16, cudaStream_t s) {
+    if (T <= 0 || sff <= 0) return;
+    const int sff4 = sff >> 2;
+    strata_ds4_launch(swiglu_interleaved_f16_f4_kernel, cdiv(T * sff4, kThreads), kThreads, 0, s, gu, T, sff4, lim, h16);
+}
+
+void split_cols_2_f4(const float* src, int T, int n0, int n1, float* dst0, int ld0, float* dst1, int ld1, cudaStream_t s) {
+    if (T <= 0 || (n0 + n1) <= 0) return;
+    const int n0_4 = n0 >> 2, n1_4 = n1 >> 2;
+    strata_ds4_launch(split_cols_2_f4_kernel, cdiv(T * (n0_4 + n1_4), kThreads), kThreads, 0, s,
+                      src, T, n0_4, n1_4, dst0, ld0, dst1, ld1);
 }
 
 void compress_win(const float* kv, const float* score, float* kv_state, float* score_state, int ratio, int p0, int T,

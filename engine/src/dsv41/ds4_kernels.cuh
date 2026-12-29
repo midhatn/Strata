@@ -179,6 +179,10 @@ void route(const float* logits, const float* bias, int n, int k, int T, float ro
 void swiglu(const float* g, const float* u, int n, float lim, float* h, cudaStream_t s);
 /// Wave S48-B: Fused 128-bit float4 SwiGLU -> FP16 directly (eliminates intermediate FP32 write + read for shared expert).
 void swiglu_f16(const float* g, const float* u, int n, float lim, uint16_t* h16, cudaStream_t s);
+/// Wave S50-A: Fused 128-bit float4 SwiGLU -> FP16 from row-interleaved [T][2*sff] buffer gu (0-ULP exact!).
+void swiglu_interleaved_f16(const float* gu, int T, int sff, float lim, uint16_t* h16, cudaStream_t s);
+/// Wave S50-C: 128-bit float4 row-wise 2-way column split src[T][n0+n1] -> dst0[T][ld0] (n0 cols) & dst1[T][ld1] (n1 cols).
+void split_cols_2_f4(const float* src, int T, int n0, int n1, float* dst0, int ld0, float* dst1, int ld1, cudaStream_t s);
 
 /// The ratio-r compressor over a window: token t (position p0 + t) takes slot (p0 + t) % r of the state; each token that
 /// completes a group writes the group's pooled latent (softmax over the slots, per value, then rmsnorm(w)) to the next
@@ -352,6 +356,9 @@ void engram_dequant(const uint8_t* rows, const uint8_t* scales, int n, int hd, f
 /// then their scales, `per` bytes a token; T tokens -> out F32 [T * cols][hd].
 void engram_dequant_tok(const uint8_t* src, size_t per, int cols, int T, int hd, float* out, cudaStream_t s,
                         int fmt = 0, size_t row_stride = 0);
+/// Wave S50-B: Direct FP16 Engram dequant (eliminates dead FP32 c.eg_x write + re-read + rows_f16 launch!).
+void engram_dequant_tok_f16(const uint8_t* src, size_t per, int cols, int T, int hd, uint16_t* out16, cudaStream_t s,
+                            int fmt = 0, size_t row_stride = 0);
 /// h[t][k] += gate[t][k] * value[t] with the gate from the normalized dot of h[t][k] * w[k] * key[t][k]
 /// (kv[t] = [key hc x dim | value dim]).
 void engram_gate(float* h, const float* kv, const float* w, int hc, int dim, int T, float eps, cudaStream_t s);

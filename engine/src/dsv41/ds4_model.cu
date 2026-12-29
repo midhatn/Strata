@@ -42,6 +42,7 @@
 #include "ds4_s47_multiword.hpp"
 #include "ds4_s48_woa_batch.hpp"
 #include "ds4_s49_hbm_fusion.hpp"
+#include "ds4_s50_concat_gemm.hpp"
 #include "ds4_model.hpp"
 #include "ds4_lane_wave.hpp"
 #include "ds4_pctree.hpp"
@@ -23187,8 +23188,15 @@ struct Model::Impl {
 #endif
             for (int s0 = 0; s0 < T; s0 += 256) {
                 const int ns = std::min(256, T - s0);
-                engram_dequant_tok(c.eg_rows + (size_t) s0 * per, per, cols, ns, ehd, c.eg_x, s, (int) eg_fmt[(size_t) l.eg], eg_rb);
-                x3::rows_f16(c.eg_x, cols * ehd, nullptr, ns, cols * ehd, c.eg_x16, s);
+#if !defined(STRATA_METAL)
+                if (strata::ds4::s50::engram_f16_dequant_enabled()) {
+                    engram_dequant_tok_f16(c.eg_rows + (size_t) s0 * per, per, cols, ns, ehd, c.eg_x16, s, (int) eg_fmt[(size_t) l.eg], eg_rb);
+                } else
+#endif
+                {
+                    engram_dequant_tok(c.eg_rows + (size_t) s0 * per, per, cols, ns, ehd, c.eg_x, s, (int) eg_fmt[(size_t) l.eg], eg_rb);
+                    x3::rows_f16(c.eg_x, cols * ehd, nullptr, ns, cols * ehd, c.eg_x16, s);
+                }
                 if (l.eg_sharded) {
                     const int eg_cols = (H + 1) * D;
                     const float* peer_eg_kv = peer_c != nullptr ? peer_c->eg_kv : nullptr;
@@ -23397,8 +23405,29 @@ struct Model::Impl {
             if (!kv_only) {
                 const bool fused_qk = (nm == 2) && (l.wqa_sharded || l.wkv_sharded) && wqa_wkv_p2p_grp(l.grp);
                 if (fused_qk) {
-                    if (!gemm(d, c, l.wq_a, c.x16, D, T, l.wqa_sharded ? c.qr + l.wqa_off : c.qr, g.q_lora, 0.0f, err)) return false;
-                    if (!gemm(d, c, l.wkv, c.x16, D, T, l.wkv_sharded ? c.kvr + l.wkv_off : c.kvr, HD, 0.0f, err)) return false;
+                    bool qk_cat_done = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                    if (strata::ds4::s50::attn_proj_concat_enabled() &&
+                        l.wq_a.k == D && l.wkv.k == D &&
+                        ((l.wqa_sharded ? l.wqa_off : 0) & 3) == 0 && (g.q_lora & 3) == 0 &&
+                        ((l.wkv_sharded ? l.wkv_off : 0) & 3) == 0 && (HD & 3) == 0 &&
+                        strata::ds4::s50::can_concat_2mat(l.wq_a.n, l.wkv.n, D, T,
+                            c.attn_scratch_bytes, (uintptr_t) c.attn_scratch, c.y_bytes, (uintptr_t) c.y)) {
+                        uint16_t* w16 = reinterpret_cast<uint16_t*>(c.attn_scratch);
+                        dequant_mat_f16(l.wq_a, w16, s);
+                        dequant_mat_f16(l.wkv, w16 + (size_t) l.wq_a.n * (size_t) D, s);
+                        const int n_tot = l.wq_a.n + l.wkv.n;
+                        if (!gemm_f16_predecoded(d, c, w16, n_tot, D, c.x16, D, T, c.y, n_tot, 0.0f, err)) return false;
+                        split_cols_2_f4(c.y, T, l.wq_a.n, l.wkv.n,
+                                        l.wqa_sharded ? c.qr + l.wqa_off : c.qr, g.q_lora,
+                                        l.wkv_sharded ? c.kvr + l.wkv_off : c.kvr, HD, s);
+                        qk_cat_done = true;
+                    }
+#endif
+                    if (!qk_cat_done) {
+                        if (!gemm(d, c, l.wq_a, c.x16, D, T, l.wqa_sharded ? c.qr + l.wqa_off : c.qr, g.q_lora, 0.0f, err)) return false;
+                        if (!gemm(d, c, l.wkv, c.x16, D, T, l.wkv_sharded ? c.kvr + l.wkv_off : c.kvr, HD, 0.0f, err)) return false;
+                    }
                     s16_wqa_wkv_chunk_exchange(d, c, l, mi, T, s);
                 } else {
                     if (l.wqa_sharded) {
@@ -23437,8 +23466,25 @@ struct Model::Impl {
                     }
                 }
             }
-            if (do_comp_p && !gemm(d, c, l.c_wkv, c.x16, D, T, c.ckr, HD, 0.0f, err)) return false;
-            if (do_comp_p && l.ratio > 1 && !gemm(d, c, l.c_wgate, c.x16, D, T, c.cgr, HD, 0.0f, err)) return false;
+            bool comp_cat_done = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            if (do_comp_p && l.ratio > 1 && strata::ds4::s50::attn_proj_concat_enabled() &&
+                l.c_wkv.k == D && l.c_wgate.k == D && (HD & 3) == 0 &&
+                strata::ds4::s50::can_concat_2mat(l.c_wkv.n, l.c_wgate.n, D, T,
+                    c.attn_scratch_bytes, (uintptr_t) c.attn_scratch, c.y_bytes, (uintptr_t) c.y)) {
+                uint16_t* w16 = reinterpret_cast<uint16_t*>(c.attn_scratch);
+                dequant_mat_f16(l.c_wkv, w16, s);
+                dequant_mat_f16(l.c_wgate, w16 + (size_t) l.c_wkv.n * (size_t) D, s);
+                const int n_tot = l.c_wkv.n + l.c_wgate.n;
+                if (!gemm_f16_predecoded(d, c, w16, n_tot, D, c.x16, D, T, c.y, n_tot, 0.0f, err)) return false;
+                split_cols_2_f4(c.y, T, l.c_wkv.n, l.c_wgate.n, c.ckr, HD, c.cgr, HD, s);
+                comp_cat_done = true;
+            }
+#endif
+            if (!comp_cat_done) {
+                if (do_comp_p && !gemm(d, c, l.c_wkv, c.x16, D, T, c.ckr, HD, 0.0f, err)) return false;
+                if (do_comp_p && l.ratio > 1 && !gemm(d, c, l.c_wgate, c.x16, D, T, c.cgr, HD, 0.0f, err)) return false;
+            }
         }
 #endif
         prof_mark(d, 6);
@@ -24196,15 +24242,31 @@ struct Model::Impl {
         prof_mark(d, 10);
         // the shared expert into acc while the host waits for the bounds
         const int SFF = l.s1.n;
-        if (!gemm_with_scratch(d, c, l.s1, c.x16, D, T, c.sg, SFF, 0.0f, c.attn_scratch, c.attn_scratch_bytes, err) ||
-            !gemm_with_scratch(d, c, l.s3, c.x16, D, T, c.su, SFF, 0.0f, c.attn_scratch, c.attn_scratch_bytes, err))
-            return false;
-#if !defined(STRATA_METAL)
-        swiglu_f16(c.sg, c.su, T * SFF, g.lim, c.sh16, s);
-#else
-        swiglu(c.sg, c.su, T * SFF, g.lim, c.sg, s);
-        x3::rows_f16(c.sg, SFF, nullptr, T, SFF, c.sh16, s);
+        bool s13_cat_done = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if (strata::ds4::s50::s13_concat_enabled() && l.s1.n == SFF && l.s3.n == SFF &&
+            l.s1.k == D && l.s3.k == D && ((uintptr_t) c.sh16 & 7u) == 0u &&
+            strata::ds4::s50::can_concat_2mat(SFF, SFF, D, T,
+                c.attn_scratch_bytes, (uintptr_t) c.attn_scratch, c.y_bytes, (uintptr_t) c.y)) {
+            uint16_t* w16 = reinterpret_cast<uint16_t*>(c.attn_scratch);
+            dequant_mat_f16(l.s1, w16, s);
+            dequant_mat_f16(l.s3, w16 + (size_t) SFF * (size_t) D, s);
+            if (!gemm_f16_predecoded(d, c, w16, 2 * SFF, D, c.x16, D, T, c.y, 2 * SFF, 0.0f, err)) return false;
+            swiglu_interleaved_f16(c.y, T, SFF, g.lim, c.sh16, s);
+            s13_cat_done = true;
+        }
 #endif
+        if (!s13_cat_done) {
+            if (!gemm_with_scratch(d, c, l.s1, c.x16, D, T, c.sg, SFF, 0.0f, c.attn_scratch, c.attn_scratch_bytes, err) ||
+                !gemm_with_scratch(d, c, l.s3, c.x16, D, T, c.su, SFF, 0.0f, c.attn_scratch, c.attn_scratch_bytes, err))
+                return false;
+#if !defined(STRATA_METAL)
+            swiglu_f16(c.sg, c.su, T * SFF, g.lim, c.sh16, s);
+#else
+            swiglu(c.sg, c.su, T * SFF, g.lim, c.sg, s);
+            x3::rows_f16(c.sg, SFF, nullptr, T, SFF, c.sh16, s);
+#endif
+        }
         if (!gemm_with_scratch(d, c, l.s2, c.sh16, SFF, T, c.acc, D, 0.0f, c.attn_scratch, c.attn_scratch_bytes, err))
             return false;
         prof_mark(d, 2);
