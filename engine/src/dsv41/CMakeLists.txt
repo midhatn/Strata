@@ -702,6 +702,18 @@ if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s22_bsoa_iq_test.cpp")
 endif()
 
 # Host Wave S27 persistent NVMe L3 KV cache test (zero GPU required).
+if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s59_pair0_mtp_l39_test.cpp")
+  add_executable(ds4_s59_pair0_mtp_l39_test "${_dsv41_tests_dir}/ds4_s59_pair0_mtp_l39_test.cpp")
+  target_include_directories(ds4_s59_pair0_mtp_l39_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+  target_compile_features(ds4_s59_pair0_mtp_l39_test PRIVATE cxx_std_20)
+  if(MSVC)
+    target_compile_options(ds4_s59_pair0_mtp_l39_test PRIVATE /utf-8)
+  endif()
+  set_target_properties(ds4_s59_pair0_mtp_l39_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME ds4_s59_pair0_mtp_l39_test COMMAND ds4_s59_pair0_mtp_l39_test)
+endif()
 if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s58_pair0_asym_test.cpp")
   add_executable(ds4_s58_pair0_asym_test "${_dsv41_tests_dir}/ds4_s58_pair0_asym_test.cpp")
   target_include_directories(ds4_s58_pair0_asym_test PRIVATE

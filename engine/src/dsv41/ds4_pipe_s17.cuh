@@ -54,10 +54,30 @@ inline int pair0_asym_heads_mode() noexcept {
     return m;
 }
 
+// Wave S59-A: Reverse-asymmetry for Pair-0 DSpark (`l.mtp`) layers (`DS4_PAIR0_MTP_ON_RANK1=1`):
+// Shifts ~1.6 GB of DSpark weights from tight GPU0 into GPU1's ~3 GiB surplus VRAM so ALL 3,456/3,456
+// Pair-0 trunk experts fit 100% in VRAM with 0 streamed experts on CUDA0!
+inline bool pair0_mtp_on_rank1_from_env(const char* e) noexcept {
+    return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+}
+
+inline bool pair0_mtp_on_rank1() noexcept {
+    static const bool on = pair0_mtp_on_rank1_from_env(std::getenv("DS4_PAIR0_MTP_ON_RANK1"));
+    return on;
+}
+
 // Returns member-0 wo_a group count on Pair 0 (or -1 if asymmetric head split is inactive/ineligible).
-inline int pair0_asym_og0(int o_groups, int nm, int grp, bool is_mtp, int mode) noexcept {
-    if (mode <= 0 || grp != 0 || nm != 2 || is_mtp || o_groups < 4 || (o_groups & 1) != 0) return -1;
+inline int pair0_asym_og0(int o_groups, int nm, int grp, bool is_mtp, int mode,
+                          bool mtp_on_rank1 = false) noexcept {
+    if (mode <= 0 || grp != 0 || nm != 2 || o_groups < 4 || (o_groups & 1) != 0) return -1;
     const int half = o_groups / 2;
+    if (is_mtp) {
+        if (!mtp_on_rank1) return -1;
+        // Shift 2 wo_a groups (2:6 = 16/48 heads) onto GPU1's surplus VRAM for DSpark layers!
+        const int shift = std::min(2, half - 1);
+        const int og0 = half - shift;
+        return (og0 > 0 && og0 < half) ? og0 : -1;
+    }
     const int shift = std::min(mode, half - 1);
     const int og0 = half + shift;
     return (og0 > half && og0 < o_groups) ? og0 : -1;
@@ -66,17 +86,23 @@ inline int pair0_asym_og0(int o_groups, int nm, int grp, bool is_mtp, int mode) 
 // Compute exact QK_K-aligned FFN slice [off, off + n) for TP=2 member `m` in {0, 1}.
 // Mode 1: 5/9 (1280/1024 = 55.6%/44.4%); Mode 2: 6/9 (1536/768 = 66.7%/33.3%);
 // Mode 3 (Wave S58): VRAM-safe hybrid alternating 6/9 (even il) & 5/9 (odd il) -> 61.1%/38.9% avg!
-// Returns true if asymmetric split applied, false if caller should fall back to split_blk().
+// When `is_mtp && mtp_on_rank1`: reverses to 33.3%/66.7% (768/1536) so GPU1 absorbs DSpark VRAM!
 inline bool pair0_asym_ffn_slice(int whole, int nm, int grp, int m, int blk, int mode, int& off, int& n,
-                                 int layer_idx = 0) {
+                                 int layer_idx = 0, bool is_mtp = false, bool mtp_on_rank1 = false) {
     if (mode <= 0 || grp != 0 || nm != 2 || (m != 0 && m != 1) || blk <= 0 || whole % blk != 0) return false;
     const int nblk = whole / blk;
     if (nblk < 3) return false;
     int b0 = (nblk + 1) / 2;  // Mode 1: 5/9 for 2304/256 -> 1280 / 1024 (55.6% / 44.4%)
-    const bool use_heavy = (mode == 2) || (mode == 3 && (layer_idx & 1) == 0);
-    if (use_heavy && nblk >= 4) {
-        // 6/9 = 1536 / 768 for 2304/256, leaving >= 2 blocks on rank 1
-        b0 = std::min(nblk - 2, std::max(b0, (2 * nblk + 1) / 3));
+    if (is_mtp && mtp_on_rank1) {
+        // Put ~66.7% (or ceil 2/3) of DSpark FFN on rank 1 (GPU1) and ~33.3% on rank 0 (GPU0)!
+        const int b1_heavy = (nblk >= 4) ? std::min(nblk - 2, std::max(b0, (2 * nblk + 1) / 3)) : b0;
+        b0 = nblk - b1_heavy;
+    } else {
+        const bool use_heavy = (mode == 2) || (mode == 3 && (layer_idx & 1) == 0);
+        if (use_heavy && nblk >= 4) {
+            // 6/9 = 1536 / 768 for 2304/256, leaving >= 2 blocks on rank 1
+            b0 = std::min(nblk - 2, std::max(b0, (2 * nblk + 1) / 3));
+        }
     }
     const int b1 = nblk - b0;
     if (b0 <= 0 || b1 <= 0) return false;

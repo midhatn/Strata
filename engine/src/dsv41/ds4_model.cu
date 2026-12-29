@@ -47,6 +47,7 @@
 #include "ds4_s52_lt_fullwarm.hpp"
 #include "ds4_s54_big_runset.hpp"
 #include "ds4_s55_big_runset2.hpp"
+#include "ds4_s59_l39_slice.hpp"
 #include "ds4_model.hpp"
 #include "ds4_lane_wave.hpp"
 #include "ds4_pctree.hpp"
@@ -6144,9 +6145,11 @@ struct Model::Impl {
                     }
                     l.frot = best_rot;
                     l.s_frot = best_rot;
+                    const bool p0_mtp_r1 = strata::ds4::s17::pair0_mtp_on_rank1();
                     for (int m = 0; m < l.nm; ++m) {
                         int off_m = 0, n_m = 0;
-                        if (!strata::ds4::s17::pair0_asym_ffn_slice(g.ff, l.nm, (int) gi, m, gblk, p0_asym, off_m, n_m, l.il))
+                        if (!strata::ds4::s17::pair0_asym_ffn_slice(g.ff, l.nm, (int) gi, m, gblk, p0_asym, off_m, n_m,
+                                                                    l.il, l.mtp, p0_mtp_r1))
                             split_blk(g.ff, l.nm, m, gblk, off_m, n_m, best_rot);
                         load[(size_t) m] += tot_b * ((double) n_m / (double) g.ff);
                     }
@@ -6250,7 +6253,8 @@ struct Model::Impl {
         };
         for (Layer& l : L) {
             const int p0_og0 = strata::ds4::s17::pair0_asym_og0(
-                g.o_groups, l.nm, l.grp, l.mtp, strata::ds4::s17::pair0_asym_heads_mode());
+                g.o_groups, l.nm, l.grp, l.mtp, strata::ds4::s17::pair0_asym_heads_mode(),
+                strata::ds4::s17::pair0_mtp_on_rank1());
             const int bal_og0 = (p0_og0 > 0)
                                     ? p0_og0
                                     : ((bal_heads_on() && l.nm == 2 && !l.mtp && l.ogn > 0 && l.ogn < g.o_groups) ? l.ogn : -1);
@@ -6319,15 +6323,21 @@ struct Model::Impl {
                                         : (g.ff % 256 == 0 && g.ff / 256 >= tp_sub ? 256 : 128));
                     const int lm = (l.ep > 1) ? (m % tp_sub) : m;
                     const int lrot = (l.ep > 1) ? (frot % tp_sub) : frot;
-                    if (!strata::ds4::s17::pair0_asym_ffn_slice(g.ff, tp_sub, l.grp, lm, gblk, p0_asym, x.ff0, x.ffn, l.il))
+                    const bool p0_mtp_r1 = strata::ds4::s17::pair0_mtp_on_rank1();
+                    if (!strata::ds4::s17::pair0_asym_ffn_slice(g.ff, tp_sub, l.grp, lm, gblk, p0_asym, x.ff0, x.ffn,
+                                                                l.il, l.mtp, p0_mtp_r1))
                         split_blk(g.ff, tp_sub, lm, gblk, x.ff0, x.ffn, lrot);
                     const int sblk = (g.ff % 256 == 0 && g.ff / 256 >= l.nm) ? 256 : 128;
-                    if (!strata::ds4::s17::pair0_asym_ffn_slice(g.ff, l.nm, l.grp, m, sblk, p0_asym, x.s_ff0, x.s_ffn, l.il))
+                    if (!strata::ds4::s17::pair0_asym_ffn_slice(g.ff, l.nm, l.grp, m, sblk, p0_asym, x.s_ff0, x.s_ffn,
+                                                                l.il, l.mtp, p0_mtp_r1))
                         split_blk(g.ff, l.nm, m, sblk, x.s_ff0, x.s_ffn, x.s_frot);
                 } else {
-                    if (!strata::ds4::s17::pair0_asym_ffn_slice(g.ff, l.nm, l.grp, m, 128, p0_asym, x.ff0, x.ffn, l.il))
+                    const bool p0_mtp_r1 = strata::ds4::s17::pair0_mtp_on_rank1();
+                    if (!strata::ds4::s17::pair0_asym_ffn_slice(g.ff, l.nm, l.grp, m, 128, p0_asym, x.ff0, x.ffn,
+                                                                l.il, l.mtp, p0_mtp_r1))
                         split128(g.ff, l.nm, m, x.ff0, x.ffn, frot);   // (rot: the odd blocks go round the members)
-                    if (!strata::ds4::s17::pair0_asym_ffn_slice(g.ff, l.nm, l.grp, m, 128, p0_asym, x.s_ff0, x.s_ffn, l.il))
+                    if (!strata::ds4::s17::pair0_asym_ffn_slice(g.ff, l.nm, l.grp, m, 128, p0_asym, x.s_ff0, x.s_ffn,
+                                                                l.il, l.mtp, p0_mtp_r1))
                         split128(g.ff, l.nm, m, x.s_ff0, x.s_ffn, x.s_frot);
                 }
                 size_t off = 0;
@@ -24235,6 +24245,28 @@ struct Model::Impl {
         chunk_ar_hc_post(c.acc, peer_c != nullptr ? peer_c->acc : nullptr, c.h, c.a_post, c.a_comb, T);
         if (dump_l != nullptr && mi == 0) dump_layer(d, c.h, 1000 + l.il, p0, T);   // (after the attention, as the window path)
         prof_mark(d, 1);
+        // Wave S59-B (Item #6): 0-ULP Last-Layer (L39) FFN/MoE Tail-Row Slice!
+        // After L39 attention finishes updating the full SWA KV window across all T rows, only the trailing
+        // `keep` rows (128 for DSpark taps + lm_head, or 1 without DSpark) are ever read after L39!
+        struct L39PtrGuard {
+            Chunk& ch;
+            float* h0;
+            float* a_pre0;
+            float* pre0;
+            ~L39PtrGuard() { ch.h = h0; ch.a_pre = a_pre0; ch.pre = pre0; }
+        } l39_guard{c, c.h, c.a_pre, c.pre};
+        if (strata::ds4::s59::l39_ffn_slice_enabled() &&
+            dump_l == nullptr && dump_s == nullptr && dump_r == nullptr &&
+            pred_f == nullptr && xin_f == nullptr && trace_f == nullptr) {
+            const int T_keep = strata::ds4::s59::l39_ffn_keep_rows(l.il, g.nl, l.mtp, logits_all, g.n_mtp, T, 128);
+            if (T_keep < T) {
+                const int skip = T - T_keep;
+                c.h += (size_t) skip * (size_t) H * (size_t) D;
+                c.a_pre += (size_t) skip * 8u;
+                c.pre += (size_t) skip * 8u;
+                T = T_keep;
+            }
+        }
         // the MoE
 #if defined(STRATA_METAL)
         // the FFN half of the same fusion: mix and split in one dispatch
