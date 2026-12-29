@@ -49,6 +49,7 @@
 #include "ds4_s55_big_runset2.hpp"
 #include "ds4_s59_l39_slice.hpp"
 #include "ds4_s62_local_kv_and_mixed.hpp"
+#include "ds4_s65_engram_huge1g_budget.hpp"
 #include "ds4_model.hpp"
 #include "ds4_lane_wave.hpp"
 #include "ds4_pctree.hpp"
@@ -7061,13 +7062,21 @@ struct Model::Impl {
                     }
                     total_eg_bytes += tw->bytes + (ts != nullptr ? ts->bytes : 0ull);
                 }
+                // Wave S65 (DeepSeek-V4.1 1 GiB HugeTLB Engram): count pre-reserved free 1 GiB HugeTLB
+                // pages toward the DS4_ENGRAM_RAM=2 headroom check when DS4_ENGRAM_HUGE1G=1, while still
+                // enforcing >= margin_bytes of normal non-HugeTLB MemAvailable for OS/ExpertStore/KV!
+                const bool want_huge1g = (req_eg_ram == 2) && EgRamStore::engram_huge1g_enabled();
+                const uint64_t free_1g = want_huge1g ? EgRamStore::free_huge1g_pages() : 0ull;
+                const uint64_t eff_avail = strata::ds4::s65::effective_engram_ram_avail(avail, req_eg_ram, want_huge1g, free_1g);
                 if (!meta_ok) {
                     std::fprintf(stderr, "ds4: DS4_ENGRAM_RAM=%d skipped: missing Engram tensor metadata; falling back to pread + row cache\n",
                                  req_eg_ram);
-                } else if (avail == ~uint64_t{0} || avail <= margin_bytes || avail - margin_bytes < total_eg_bytes) {
-                    std::fprintf(stderr, "ds4: DS4_ENGRAM_RAM=%d skipped: Engram tables %.2f GiB + %.0f GiB margin exceed %.2f GiB available RAM; falling back to pread + row cache\n",
+                } else if (!strata::ds4::s65::engram_ram_budget_ok(avail, total_eg_bytes, margin_bytes, req_eg_ram, want_huge1g, free_1g)) {
+                    std::fprintf(stderr, "ds4: DS4_ENGRAM_RAM=%d skipped: Engram tables %.2f GiB + %.0f GiB margin exceed %.2f GiB effective RAM (MemAvailable %.2f GiB + %llu GiB free 1G HugeTLB); falling back to pread + row cache\n",
                                  req_eg_ram, (double) total_eg_bytes / (double) (1ull << 30), margin_gib,
-                                 avail == ~uint64_t{0} ? 0.0 : (double) avail / (double) (1ull << 30));
+                                 eff_avail == ~uint64_t{0} ? 0.0 : (double) eff_avail / (double) (1ull << 30),
+                                 avail == ~uint64_t{0} ? 0.0 : (double) avail / (double) (1ull << 30),
+                                 (unsigned long long) free_1g);
                 } else {
                     std::string ram_err, lock_warn;
                     bool map_ok = true;
@@ -7128,9 +7137,15 @@ struct Model::Impl {
                             std::fprintf(stderr, "ds4: DS4_ENGRAM_MLOCK=1 warning (%s); continuing unlocked in RAM\n",
                                          lock_warn.c_str());
                         }
-                        std::fprintf(stderr, "ds4: Engram RAM active (DS4_ENGRAM_RAM=2 anon mbind-interleave+THP, %.2f GiB across %zu ranges loaded in %.2fs @ %.2f GiB/s, numa_interleave=%d, thp=%s, mlock=%s, avail %.1f GiB, margin %.0f GiB, row cache bypassed)\n",
-                                     gib, eg_ram.range_count(), sec, gib / sec, anon_numa, anon_thp ? "on" : "off",
-                                     eg_ram_locked ? "on" : "off", (double) avail / (double) (1ull << 30), margin_gib);
+                        std::fprintf(stderr, "ds4: Engram RAM active (DS4_ENGRAM_RAM=2 anon mbind-interleave+%s, %.2f GiB across %zu ranges loaded in %.2fs @ %.2f GiB/s, numa_interleave=%d, huge1g=%zu/%zu (%.2f GiB), thp=%s, mlock=%s, avail %.1f GiB + %llu GiB 1G-pool, margin %.0f GiB, row cache bypassed)\n",
+                                     eg_ram.huge1g_ranges() > 0 ? "Huge1G" : "THP",
+                                     gib, eg_ram.range_count(), sec, gib / sec, anon_numa,
+                                     eg_ram.huge1g_ranges(), eg_ram.range_count(),
+                                     (double) eg_ram.huge1g_bytes() / (double) (1ull << 30),
+                                     anon_thp ? "on" : "off",
+                                     eg_ram_locked ? "on" : "off",
+                                     (double) avail / (double) (1ull << 30),
+                                     (unsigned long long) free_1g, margin_gib);
                     } else {
                         eg_ram_mode = req_eg_ram >= 3 ? 3 : 1;
                         if (eg_ram_mode >= 3 || want_mlock) {
