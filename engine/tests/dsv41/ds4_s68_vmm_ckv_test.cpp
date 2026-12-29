@@ -160,6 +160,17 @@ static void test_spill_gather_top_and_coalesce_t1_to_t64() {
         assert(pl.total_end_b <= scr_64);
     }
 
+    // Cross-track S68-C + S68-D2 check: compute_v8_part_bytes covers plan_v8_asym_split().max_splits
+    {
+        for (int h_asym : {40, 24}) {
+            for (int t_asym : {8, 16, 32}) {
+                const size_t pb = s68::compute_v8_part_bytes(h_asym, t_asym, 640, 80, scr_32, true, true, true, 4096, true);
+                const auto ap = s68::plan_v8_asym_split(h_asym, t_asym, 640, 80, scr_32 / sizeof(float), true, true, true, true, 4096, 4096, true);
+                const size_t want = ap.max_splits > 1 ? ((size_t) t_asym * (size_t) ap.max_splits * (size_t) h_asym * 514u * sizeof(float)) : 0u;
+                assert(pb == want);
+            }
+        }
+    }
     // Case 3: Offset invariance across asymmetric Pair-0 heads (CUDA0=40 vs CUDA1=24)!
     {
         const size_t p_h40 = s68::compute_v8_part_bytes(40, 16, 640, 80, scr_32, true, true, true, 4096);
@@ -310,4 +321,3 @@ int main() {
     std::printf("ALL ds4_s68_vmm_ckv_test TESTS PASSED (6/6 groups)\n");
     return 0;
 }
-

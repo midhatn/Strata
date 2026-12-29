@@ -9,6 +9,7 @@
 
 #include "ds4_idx_s25.hpp"
 #include "ds4_mla_s20.cuh"
+#include "ds4_s68_voltasm.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -22,28 +23,28 @@ namespace strata::ds4::s68 {
 // Signals rank-0 -> rank-1 completion of gather_spilled_fp4_ckv_kernel into d0.mscr.rows (+0 B VRAM).
 constexpr int kSpillGatherDoneFlagSlot = 14;
 
-inline bool parse_env_bool(const char* val, bool dflt) noexcept {
+inline bool parse_vmm_env_bool(const char* val, bool dflt) noexcept {
     if (val == nullptr || val[0] == '\0') return dflt;
     return std::atoi(val) != 0;
 }
 
 inline bool vmm_elastic_oom_fix_enabled() noexcept {
-    static const bool on = parse_env_bool(std::getenv("DS4_VMM_ELASTIC_OOM_FIX"), true);
+    static const bool on = parse_vmm_env_bool(std::getenv("DS4_VMM_ELASTIC_OOM_FIX"), true);
     return on;
 }
 
 inline bool spill_gather_yoco_cache_enabled() noexcept {
-    static const bool on = parse_env_bool(std::getenv("DS4_SPILL_GATHER_YOCO_CACHE"), true);
+    static const bool on = parse_vmm_env_bool(std::getenv("DS4_SPILL_GATHER_YOCO_CACHE"), true);
     return on;
 }
 
 inline bool spill_gather_tp_share_enabled() noexcept {
-    static const bool on = parse_env_bool(std::getenv("DS4_SPILL_GATHER_TP_SHARE"), true);
+    static const bool on = parse_vmm_env_bool(std::getenv("DS4_SPILL_GATHER_TP_SHARE"), true);
     return on;
 }
 
 inline bool spill_gather_coalesce_h32_enabled() noexcept {
-    static const bool on = parse_env_bool(
+    static const bool on = parse_vmm_env_bool(
         std::getenv("DS4_SPILL_GATHER_COALESCE_H32"),
         spill_gather_yoco_cache_enabled());
     return on;
@@ -189,7 +190,8 @@ inline bool should_use_spill_gather(int hb, int n_splits, bool allow_single_use)
 inline size_t compute_v8_part_bytes(int heads, int T, int explicit_total_max, int sm_cnt,
                                     size_t scr_bytes, bool has_done_buf,
                                     bool h8_dec_on, bool fused_reduce_on,
-                                    int64_t h8_min_ctx_t1) noexcept {
+                                    int64_t h8_min_ctx_t1,
+                                    bool asym_enabled = v8_asym_split_enabled()) noexcept {
     if (heads <= 0 || (heads % 8) != 0 || T < 1 || T > 64) return 0u;
     int64_t ctx_est = 0;
     int total_eff = 0;
@@ -197,11 +199,11 @@ inline size_t compute_v8_part_bytes(int heads, int T, int explicit_total_max, in
         false, 0, 0, 0, 0, T, explicit_total_max, ctx_est, total_eff);
     const bool has_scr = (scr_bytes > 0u);
     const size_t avail_f = scr_bytes / sizeof(float);
-    const auto plan = strata::ds4::mla_s20::plan_v8_dispatch(
+    const auto aplan = plan_v8_asym_split(
         heads, T, total_eff, sm_cnt, avail_f, has_scr, has_done_buf,
-        h8_dec_on, fused_reduce_on, ctx_est, h8_min_ctx_t1);
-    if (plan.n_splits <= 1) return 0u;
-    return (size_t) T * (size_t) plan.n_splits * (size_t) heads * (size_t) (512 + 2) * sizeof(float);
+        h8_dec_on, fused_reduce_on, ctx_est, h8_min_ctx_t1, asym_enabled);
+    if (aplan.max_splits <= 1) return 0u;
+    return (size_t) T * (size_t) aplan.max_splits * (size_t) heads * (size_t) (512 + 2) * sizeof(float);
 }
 
 // Plan a 256-byte-aligned spill-gather region anchored at the HIGH END [ckv_off, scr_bytes) of AttnScratch::rows.
@@ -330,4 +332,3 @@ struct SpillYocoCache {
 };
 
 }  // namespace strata::ds4::s68
-
