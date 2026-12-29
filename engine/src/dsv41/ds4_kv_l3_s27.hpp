@@ -426,8 +426,9 @@ public:
         }
         std::sort(found_cuts.begin(), found_cuts.end(),
                   [](const FoundCut& a, const FoundCut& b) { return a.mtime < b.mtime; });
+        std::unordered_set<s67::Hash32, s67::Hash32Hasher> seen_cut_keys;
         for (auto& fc : found_cuts) {
-            if (cut_by_key_.find(fc.cp.leaf_key) != cut_by_key_.end()) {
+            if (!seen_cut_keys.insert(fc.cp.leaf_key).second) {
                 remove_path(fc.cp.path);
                 ++pruned;
                 continue;
@@ -578,9 +579,10 @@ public:
             }
         }
 
-        // 2. Always evaluate legacy monolithic entries (and any radix entries if floor < min_pt and no deep hit)
-        const uint32_t min_pt = active_page_tokens_.empty() ? page_tokens_ : active_page_tokens_.front();
-        const bool need_short_radix_scan = (best_len <= floor && floor < min_pt);
+        // 2. Always evaluate legacy monolithic entries (and any unchecked radix entries when
+        //    best_len < max_pt, e.g. mixed page_tokens where a larger-page entry has a checkpoint < max_pt)
+        const uint32_t max_pt = active_page_tokens_.empty() ? page_tokens_ : active_page_tokens_.back();
+        const bool need_short_radix_scan = (best_len < max_pt);
         for (const KvL3Entry& e : entries_) {
             if (!e.is_radix || (need_short_radix_scan && checked_handles.find(e.handle) == checked_handles.end())) {
                 eval_entry(e);
@@ -1272,101 +1274,120 @@ private:
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (enabled_) {
-                // Register new slabs BEFORE incrementing refcounts & BEFORE superseding earlier turns!
+                // Guard against concurrent save+evict ABA: verify every newly written slab not already
+                // tracked in slabs_ still exists on disk with exact size before mutating any state.
+                bool all_new_slabs_present = true;
                 for (const auto& ns : new_slabs) {
-                    const std::string spath = ns.final_path.string();
-                    deferred_unlinks_.erase(spath);   // cancel any stale deferred unlink for this content-addressed slab
-                    if (slabs_.find(ns.key) == slabs_.end()) {
-                        KvL3Slab sl;
-                        sl.key = ns.key;
-                        sl.path = spath;
-                        sl.file_bytes = ns.file_bytes;
-                        sl.payload_bytes = ns.payload_bytes;
-                        sl.payload_sha256 = ns.payload_sha256;
-                        sl.page_tokens = local_pt;
-                        sl.refcount = 0;
-                        sl.used = ++clock_;
-                        slabs_[sl.key] = std::move(sl);
+                    if (slabs_.find(ns.key) != slabs_.end()) continue;
+                    std::error_code cec;
+                    if (!std::filesystem::exists(ns.final_path, cec) || cec ||
+                        std::filesystem::file_size(ns.final_path, cec) != ns.file_bytes || cec) {
+                        all_new_slabs_present = false;
+                        break;
                     }
                 }
+                if (all_new_slabs_present) {
+                    // Register new slabs BEFORE incrementing refcounts & BEFORE superseding earlier turns!
+                    for (const auto& ns : new_slabs) {
+                        const std::string spath = ns.final_path.string();
+                        deferred_unlinks_.erase(spath);   // cancel any stale deferred unlink for this content-addressed slab
+                        if (slabs_.find(ns.key) == slabs_.end()) {
+                            KvL3Slab sl;
+                            sl.key = ns.key;
+                            sl.path = spath;
+                            sl.file_bytes = ns.file_bytes;
+                            sl.payload_bytes = ns.payload_bytes;
+                            sl.payload_sha256 = ns.payload_sha256;
+                            sl.page_tokens = local_pt;
+                            sl.refcount = 0;
+                            sl.used = ++clock_;
+                            slabs_[sl.key] = std::move(sl);
+                        }
+                    }
 
-                // Transfer pre-held slab refs + increment refcounts for newly created slabs FIRST
-                // so superseded turns never drop shared slabs.
-                const uint64_t now_tick = ++clock_;
-                for (const s67::Hash32& pk : page_keys) {
-                    auto it = slabs_.find(pk);
-                    if (it != slabs_.end()) {
-                        if (preheld_set.find(pk) == preheld_set.end()) {
+                    // Transfer pre-held slab refs + increment refcounts for newly created slabs FIRST
+                    // so superseded turns never drop shared slabs.
+                    const uint64_t now_tick = ++clock_;
+                    for (const s67::Hash32& pk : page_keys) {
+                        auto it = slabs_.find(pk);
+                        if (it != slabs_.end()) {
+                            if (preheld_set.find(pk) == preheld_set.end()) {
+                                if (it->second.refcount == 0) total_bytes_ += it->second.file_bytes;
+                                it->second.refcount++;
+                                it->second.entry_refcount++;
+                            }
+                            it->second.used = now_tick;
+                        }
+                    }
+                    preheld_guard.release();
+
+                    // Commit standalone cut-point snapshots (verifying file presence against save+evict ABA)
+                    std::unordered_set<s67::Hash32, s67::Hash32Hasher> keep_cuts;
+                    for (auto& wc : written_cuts) {
+                        const std::string cpath = wc.final_path.string();
+                        if (cut_by_key_.find(wc.leaf_key) != cut_by_key_.end() ||
+                            keep_cuts.find(wc.leaf_key) != keep_cuts.end()) {
+                            continue;
+                        }
+                        std::error_code cec;
+                        if (!std::filesystem::exists(wc.final_path, cec) || cec ||
+                            std::filesystem::file_size(wc.final_path, cec) != wc.file_bytes || cec) {
+                            continue;
+                        }
+                        deferred_unlinks_.erase(cpath);
+                        bool all_slabs = true;
+                        for (const s67::Hash32& pk : wc.page_keys) {
+                            if (slabs_.find(pk) == slabs_.end()) {
+                                all_slabs = false;
+                                break;
+                            }
+                        }
+                        if (!all_slabs) continue;
+                        KvL3Cutpoint cp;
+                        cp.handle = next_cut_handle_locked();
+                        cp.leaf_key = wc.leaf_key;
+                        cp.path = cpath;
+                        cp.file_bytes = wc.file_bytes;
+                        cp.full_slot_bytes = wc.full_slot_bytes;
+                        cp.cut_pos = wc.cut_pos;
+                        cp.page_tokens = local_pt;
+                        cp.used = now_tick;
+                        cp.page_keys = std::move(wc.page_keys);
+                        cp.tokens = std::move(wc.tokens);
+                        total_bytes_ += cp.file_bytes;
+                        for (const s67::Hash32& pk : cp.page_keys) {
+                            auto it = slabs_.find(pk);
                             if (it->second.refcount == 0) total_bytes_ += it->second.file_bytes;
                             it->second.refcount++;
-                            it->second.entry_refcount++;
+                            it->second.used = now_tick;
                         }
-                        it->second.used = now_tick;
+                        keep_cuts.insert(cp.leaf_key);
+                        cutpoints_.push_back(std::move(cp));
                     }
+
+                    // Supersede shorter prefixes of this same conversation (shared slabs stay refcount >= 1!)
+                    supersede_shorter_locked(tokens, pics);
+
+                    KvL3Entry ent;
+                    ent.handle = next_entry_handle_locked();
+                    ent.tokens = tokens;
+                    ent.pics = pics;
+                    ent.cks = cks;
+                    ent.bin_path = tp.string();
+                    ent.meta_path = mp.string();
+                    ent.bytes = tail_bytes.size();
+                    ent.full_bytes = lay.total_bytes;
+                    ent.used = now_tick;
+                    ent.is_radix = true;
+                    ent.page_tokens = local_pt;
+                    ent.page_keys = page_keys;
+                    total_bytes_ += ent.bytes;
+                    entries_.push_back(std::move(ent));
+
+                    rebuild_indexes_locked();
+                    trim_locked(tp.string(), keep_cuts.empty() ? nullptr : &keep_cuts);
+                    committed = true;
                 }
-                preheld_guard.release();
-
-                // Commit standalone cut-point snapshots
-                std::unordered_set<s67::Hash32, s67::Hash32Hasher> keep_cuts;
-                for (auto& wc : written_cuts) {
-                    const std::string cpath = wc.final_path.string();
-                    deferred_unlinks_.erase(cpath);
-                    if (cut_by_key_.find(wc.leaf_key) != cut_by_key_.end() ||
-                        keep_cuts.find(wc.leaf_key) != keep_cuts.end()) {
-                        continue;
-                    }
-                    bool all_slabs = true;
-                    for (const s67::Hash32& pk : wc.page_keys) {
-                        if (slabs_.find(pk) == slabs_.end()) {
-                            all_slabs = false;
-                            break;
-                        }
-                    }
-                    if (!all_slabs) continue;
-                    KvL3Cutpoint cp;
-                    cp.handle = next_cut_handle_locked();
-                    cp.leaf_key = wc.leaf_key;
-                    cp.path = cpath;
-                    cp.file_bytes = wc.file_bytes;
-                    cp.full_slot_bytes = wc.full_slot_bytes;
-                    cp.cut_pos = wc.cut_pos;
-                    cp.page_tokens = local_pt;
-                    cp.used = now_tick;
-                    cp.page_keys = std::move(wc.page_keys);
-                    cp.tokens = std::move(wc.tokens);
-                    total_bytes_ += cp.file_bytes;
-                    for (const s67::Hash32& pk : cp.page_keys) {
-                        auto it = slabs_.find(pk);
-                        if (it->second.refcount == 0) total_bytes_ += it->second.file_bytes;
-                        it->second.refcount++;
-                        it->second.used = now_tick;
-                    }
-                    keep_cuts.insert(cp.leaf_key);
-                    cutpoints_.push_back(std::move(cp));
-                }
-
-                // Supersede shorter prefixes of this same conversation (shared slabs stay refcount >= 1!)
-                supersede_shorter_locked(tokens, pics);
-
-                KvL3Entry ent;
-                ent.handle = next_entry_handle_locked();
-                ent.tokens = tokens;
-                ent.pics = pics;
-                ent.cks = cks;
-                ent.bin_path = tp.string();
-                ent.meta_path = mp.string();
-                ent.bytes = tail_bytes.size();
-                ent.full_bytes = lay.total_bytes;
-                ent.used = now_tick;
-                ent.is_radix = true;
-                ent.page_tokens = local_pt;
-                ent.page_keys = page_keys;
-                total_bytes_ += ent.bytes;
-                entries_.push_back(std::move(ent));
-
-                rebuild_indexes_locked();
-                trim_locked(tp.string(), keep_cuts.empty() ? nullptr : &keep_cuts);
-                committed = true;
             }
         }
         if (!committed) {

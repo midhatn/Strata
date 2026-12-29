@@ -1053,7 +1053,8 @@ inline bool parse_ds4_slot_blob(const uint8_t* data, size_t len, const std::stri
         return true;
     };
 
-    for (uint64_t cand_nc = 0; cand_nc <= 32u; ++cand_nc) {
+    const uint64_t max_nc = std::min<uint64_t>(256u, (srcs_and_cks - fixed_hdrs) / out.check_record_bytes);
+    for (uint64_t cand_nc = 0; cand_nc <= max_nc; ++cand_nc) {
         if (try_solution(cand_nc)) return true;
     }
     return false;

@@ -618,6 +618,110 @@ static void test_supersession_orphan_gc_and_concurrency(const std::filesystem::p
     }
 }
 
+static void test_mixed_page_tokens_high_nc_and_cutpoint_dedup(const std::filesystem::path& dir) {
+    const std::string id = make_test_identity();
+    s67::L3RuntimeConfig cfg128;
+    cfg128.use_odirect = true;
+    cfg128.read_threads = 2;
+    cfg128.radix_enabled = true;
+    cfg128.radix_page_tokens = 128;
+
+    s67::L3RuntimeConfig cfg64 = cfg128;
+    cfg64.radix_page_tokens = 64;
+
+    // 1. Mixed page_tokens short-checkpoint visibility:
+    //    Entry A uses page_tokens=128 (len=160, checkpoint at 96 < 128);
+    //    Entry B uses page_tokens=64  (len=64, sharing [0..64)).
+    //    Query sharing [0..100) must pick Entry A's checkpoint at 96 (not stop at Entry B's 64)!
+    std::vector<int32_t> tokA(160);
+    for (int i = 0; i < 160; ++i) tokA[(size_t) i] = 40000 + i;
+    std::vector<int32_t> tokB(tokA.begin(), tokA.begin() + 64);
+    const auto blobA = build_synthetic_ds4_slot(id, tokA, {}, {{0, 96, 0x33}}, 0x34);
+    const auto blobB = build_synthetic_ds4_slot(id, tokB, {}, {}, 0x35);
+
+    {
+        KvL3DiskCache c1;
+        CHECK(c1.configure_with_config(dir / "mixed", 64ULL << 20, id, cfg128, 0u), "cfg128");
+        CHECK(c1.save_bytes(tokA, {}, {96}, blobA.data(), blobA.size()), "save 128-page Entry A");
+    }
+    {
+        KvL3DiskCache c2;
+        CHECK(c2.configure_with_config(dir / "mixed", 64ULL << 20, id, cfg64, 0u), "reopen with cfg64");
+        CHECK(c2.save_bytes(tokB, {}, {}, blobB.data(), blobB.size()), "save 64-page Entry B");
+        CHECK(c2.entry_count() == 2u, "both mixed page_tokens entries live");
+
+        std::vector<int32_t> q(105);
+        for (int i = 0; i < 100; ++i) q[(size_t) i] = 40000 + i;
+        for (int i = 100; i < 105; ++i) q[(size_t) i] = 777000 + i;
+        size_t ml = 0, wl = 0;
+        uint64_t mb = 0;
+        const size_t h = c2.pick(q, {}, 1, ml, &mb, &wl);
+        CHECK(h != SIZE_MAX && ml == 96 && wl == 160 && mb == blobA.size(),
+              "mixed page_tokens pick finds 128-page entry checkpoint at 96 over 64-page entry at 64");
+        s67::AlignedBuf dst;
+        CHECK(dst.ensure(mb, s67::kDirectAlign), "alloc dst mixed");
+        uint64_t gb = 0;
+        size_t gw = 0;
+        CHECK(c2.load_into(h, dst.ptr, dst.cap, gb, gw) && gb == blobA.size() &&
+                  std::memcmp(dst.ptr, blobA.data(), gb) == 0,
+              "mixed page_tokens load_into bit-exact");
+    }
+
+    // 2. High checkpoint count (nc = 40 > 32, e.g. STRATA_DS4_RESTORE_POINTS > 29) parses & radix-saves cleanly!
+    std::vector<int32_t> tok_hi(256);
+    for (int i = 0; i < 256; ++i) tok_hi[(size_t) i] = 55000 + i;
+    std::vector<SynthCkpt> hi_cks;
+    std::vector<int64_t> hi_mcks;
+    for (int k = 1; k <= 40; ++k) {
+        hi_cks.push_back({0, k * 6, (uint8_t) (0x40 + k)});
+        hi_mcks.push_back(k * 6);
+    }
+    const auto blob_hi = build_synthetic_ds4_slot(id, tok_hi, {}, hi_cks, 0x77);
+    {
+        KvL3DiskCache c_hi;
+        CHECK(c_hi.configure_with_config(dir / "high_nc", 64ULL << 20, id, cfg64, 0u), "cfg high_nc");
+        CHECK(c_hi.save_bytes(tok_hi, {}, hi_mcks, blob_hi.data(), blob_hi.size()), "save nc=40 radix");
+        CHECK(c_hi.slab_count() == 4u && c_hi.cutpoint_count() >= 1u, "nc=40 used radix path (not monolithic)");
+
+        // 3. Duplicate rcut-*.snap pruning on startup (Pass 4 seen_cut_keys dedup)
+        std::filesystem::path first_cut;
+        std::error_code ec;
+        for (const auto& de : std::filesystem::directory_iterator(dir / "high_nc", ec)) {
+            const std::string fn = de.path().filename().string();
+            if (fn.rfind("rcut-", 0) == 0 && fn.size() > 10 && fn.compare(fn.size() - 5, 5, ".snap") == 0) {
+                first_cut = de.path();
+                break;
+            }
+        }
+        CHECK(!first_cut.empty(), "found rcut-*.snap for dup test");
+        if (!first_cut.empty()) {
+            std::filesystem::copy_file(first_cut, dir / "high_nc" / "rcut-duplicate-copy.snap",
+                                       std::filesystem::copy_options::overwrite_existing, ec);
+        }
+        const size_t expect_cuts = c_hi.cutpoint_count();
+        KvL3DiskCache c_reopen;
+        size_t loaded = 0, pruned = 0;
+        CHECK(c_reopen.configure_with_config(dir / "high_nc", 64ULL << 20, id, cfg64, 0u, &loaded, &pruned),
+              "reopen high_nc with dup rcut");
+        CHECK(loaded == 1u && pruned == 1u && c_reopen.cutpoint_count() == expect_cuts,
+              "Pass 4 deduplicated duplicate rcut-*.snap cleanly");
+
+        auto pr = tok_hi;
+        pr.push_back(999999);
+        size_t ml = 0, wl = 0;
+        uint64_t mb = 0;
+        const size_t h = c_reopen.pick(pr, {}, 1, ml, &mb, &wl);
+        s67::AlignedBuf dst;
+        CHECK(h != SIZE_MAX && dst.ensure(mb, s67::kDirectAlign), "pick high_nc");
+        uint64_t gb = 0;
+        size_t gw = 0;
+        KvL3LoadInfo info;
+        CHECK(c_reopen.load_into(h, dst.ptr, dst.cap, gb, gw, &info) && info.is_radix &&
+                  gb == blob_hi.size() && std::memcmp(dst.ptr, blob_hi.data(), gb) == 0,
+              "nc=40 radix restore 0-ULP bit-exact");
+    }
+}
+
 int main() {
     const auto base = std::filesystem::temp_directory_path() / "ds4_s67_l3_radix_test_tmp";
     std::error_code ec;
@@ -629,6 +733,7 @@ int main() {
     test_fleet_dedup_slab_cache_and_cutpoint_synthesis(base / "fleet");
     test_multimodal_safety_and_legacy_coexistence(base / "mm");
     test_supersession_orphan_gc_and_concurrency(base / "conc");
+    test_mixed_page_tokens_high_nc_and_cutpoint_dedup(base / "edge");
 
     std::filesystem::remove_all(base, ec);
     if (g_fail == 0) {
