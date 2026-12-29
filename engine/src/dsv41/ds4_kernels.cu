@@ -4,6 +4,7 @@
 // angles, the softmaxes and the roundings follow the reference's F32 arithmetic.  A window's token is blockIdx.y.
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_kernels.cuh"
+#include "ds4_s53_vec4_kernels.hpp"
 #include "ds4_ar_s34.hpp"
 #include "ds4_p2p_fence_s38.hpp"
 #include "ds4_vec_s39.hpp"
@@ -4878,6 +4879,47 @@ __global__ void __launch_bounds__(1024) engram_gate_kernel(float* __restrict__ h
     const float* key = kvt + (size_t) k * dim;
     const float* val = kvt + (size_t) hc * dim;
     const float* wk = w + (size_t) k * dim;
+    const int dim4 = dim >> 2;
+    if ((dim & 3) == 0 && dim4 <= 2048 &&
+        (((uintptr_t) hk | (uintptr_t) key | (uintptr_t) val | (uintptr_t) wk) & 15u) == 0u) {
+        // Wave S53-C: 128-bit float4 + register-resident hv4[2] eliminates 100% of second hk HBM2 read!
+        float4* hk4 = reinterpret_cast<float4*>(hk);
+        const float4* key4 = reinterpret_cast<const float4*>(key);
+        const float4* val4 = reinterpret_cast<const float4*>(val);
+        const float4* wk4 = reinterpret_cast<const float4*>(wk);
+        float4 hv_reg[2];
+        float sh = 0.0f, sk = 0.0f, sd = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int e4 = (int) threadIdx.x + j * 1024;
+            if (e4 < dim4) {
+                const float4 hv = hk4[e4];
+                const float4 kvv = __ldg(key4 + e4);
+                const float4 wv = __ldg(wk4 + e4);
+                hv_reg[j] = hv;
+                sh += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
+                sk += kvv.x * kvv.x + kvv.y * kvv.y + kvv.z * kvv.z + kvv.w * kvv.w;
+                sd += hv.x * wv.x * kvv.x + hv.y * wv.y * kvv.y + hv.z * wv.z * kvv.z + hv.w * wv.w * kvv.w;
+            }
+        }
+        sh = block_sum(sh);
+        sk = block_sum(sk);
+        sd = block_sum(sd);
+        const float rstd = rsqrtf(sh / (float) dim + eps) * rsqrtf(sk / (float) dim + eps);
+        const float dot = sd * rstd * rsqrtf((float) dim);
+        const float sq = copysignf(sqrtf(fmaxf(fabsf(dot), 1e-6f)), dot);
+        const float gate = 1.0f / (1.0f + expf(-sq));
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int e4 = (int) threadIdx.x + j * 1024;
+            if (e4 < dim4) {
+                const float4 vv = __ldg(val4 + e4);
+                const float4 hv = hv_reg[j];
+                hk4[e4] = make_float4(hv.x + gate * vv.x, hv.y + gate * vv.y, hv.z + gate * vv.z, hv.w + gate * vv.w);
+            }
+        }
+        return;
+    }
     float sh = 0.0f, sk = 0.0f, sd = 0.0f;
     for (int e = threadIdx.x; e < dim; e += blockDim.x) {
         const float hv = hk[e], kv_ = key[e];
@@ -4899,6 +4941,18 @@ __global__ void gather_kernel(const float* __restrict__ x, Gather g, int cols, f
     const int r = blockIdx.y;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c < cols) out[(size_t) r * cols + c] = x[(size_t) g.src[r] * cols + c];
+}
+
+// Wave S53-D: 128-bit float4 gather_rows kernel (4x wider memory bus, 0-ULP exact!).
+__global__ void __launch_bounds__(kThreads) gather_f4_kernel(const float* __restrict__ x, Gather g, int cols4,
+                                                             float* __restrict__ out) {
+    const int r = blockIdx.y;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c < cols4) {
+        const float4* src4 = reinterpret_cast<const float4*>(x + (size_t) g.src[r] * (size_t) (cols4 * 4));
+        float4* dst4 = reinterpret_cast<float4*>(out + (size_t) r * (size_t) (cols4 * 4));
+        dst4[c] = __ldg(src4 + c);
+    }
 }
 
 constexpr int kCombineChunk = 32;
@@ -5519,6 +5573,101 @@ __global__ void __launch_bounds__(1024) hc_chunk_scale_split_prenorm_kernel(
     uint16_t* x16t = x16 != nullptr ? (x16 + (size_t) t * (size_t) dim) : nullptr;
 
     const float m0 = mpre[0], m1 = mpre[1], m2 = mpre[2], m3 = mpre[3];
+    __shared__ float sh_ss[32];
+    __shared__ float sh_sq[32];
+    __shared__ float smx[32];
+
+    const int dim4 = dim >> 2;
+    const bool use_f4 = ((dim & 3) == 0) && dim4 <= 2048 &&
+                        (((uintptr_t) ht & 15u) == 0u) &&
+                        (norm_w == nullptr || (((uintptr_t) norm_w & 15u) == 0u)) &&
+                        (((uintptr_t) xt & 15u) == 0u) &&
+                        (x16t == nullptr || (((uintptr_t) x16t & 7u) == 0u));
+    if (use_f4) {
+        // Wave S53-A: 128-bit float4 ld_cs_f4 loads + float4 xt stores + uint2 x16t stores (4x fewer mem ops!)
+        const float4* h0p = reinterpret_cast<const float4*>(ht);
+        const float4* h1p = reinterpret_cast<const float4*>(ht + (size_t) dim);
+        const float4* h2p = reinterpret_cast<const float4*>(ht + (size_t) 2 * dim);
+        const float4* h3p = reinterpret_cast<const float4*>(ht + (size_t) 3 * dim);
+        float4 r4[2];
+        float ss_x = 0.0f, sq_h = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int e4 = tid + j * 1024;
+            if (e4 < dim4) {
+                const float4 a0 = ld_cs_f4(h0p + e4);
+                const float4 a1 = ld_cs_f4(h1p + e4);
+                const float4 a2 = ld_cs_f4(h2p + e4);
+                const float4 a3 = ld_cs_f4(h3p + e4);
+                if (do_scale) {
+                    sq_h += (a0.x * a0.x + a1.x * a1.x + a2.x * a2.x + a3.x * a3.x) +
+                            (a0.y * a0.y + a1.y * a1.y + a2.y * a2.y + a3.y * a3.y) +
+                            (a0.z * a0.z + a1.z * a1.z + a2.z * a2.z + a3.z * a3.z) +
+                            (a0.w * a0.w + a1.w * a1.w + a2.w * a2.w + a3.w * a3.w);
+                }
+                const float4 c = make_float4(
+                    m0 * a0.x + m1 * a1.x + m2 * a2.x + m3 * a3.x,
+                    m0 * a0.y + m1 * a1.y + m2 * a2.y + m3 * a3.y,
+                    m0 * a0.z + m1 * a1.z + m2 * a2.z + m3 * a3.z,
+                    m0 * a0.w + m1 * a1.w + m2 * a2.w + m3 * a3.w);
+                r4[j] = c;
+                ss_x += c.x * c.x + c.y * c.y + c.z * c.z + c.w * c.w;
+            }
+        }
+        ss_x = warp_sum(ss_x);
+        if (lane == 0) sh_ss[wid] = ss_x;
+        if (do_scale) {
+            sq_h = warp_sum(sq_h);
+            if (lane == 0) sh_sq[wid] = sq_h;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            const float tot_ss = warp_sum(sh_ss[lane]);
+            if (lane == 0) sh_ss[0] = rsqrtf(fast_div_pos(tot_ss, (float) dim) + eps);
+            if (do_scale || do_split) {
+                float mv = (lane < n_mix) ? mixes[(size_t) t * 32 + lane] : 0.0f;
+                if (do_scale) {
+                    const float tot_sq = warp_sum(sh_sq[lane]);
+                    const float inv_h = rsqrtf(fast_div_pos(tot_sq, (float) (4 * dim)) + eps);
+                    mv *= inv_h;
+                    if (lane < n_mix) mixes[(size_t) t * 32 + lane] = mv;
+                }
+                if (do_split) {
+                    smx[lane] = mv;
+                    __syncwarp();
+                    hc_split_body<true>(smx, t, lane, scale, base, 4, iters, hc_eps, out_pre, out_post, out_comb);
+                }
+            }
+        }
+        __syncthreads();
+        const float inv_x = sh_ss[0];
+        const float4* nw4 = norm_w != nullptr ? reinterpret_cast<const float4*>(norm_w) : nullptr;
+        float4* xt4 = reinterpret_cast<float4*>(xt);
+        uint2* x16t2 = x16t != nullptr ? reinterpret_cast<uint2*>(x16t) : nullptr;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int e4 = tid + j * 1024;
+            if (e4 < dim4) {
+                float4 o = r4[j];
+                if (nw4 != nullptr) {
+                    const float4 wv = __ldg(nw4 + e4);
+                    o.x = o.x * inv_x * wv.x;
+                    o.y = o.y * inv_x * wv.y;
+                    o.z = o.z * inv_x * wv.z;
+                    o.w = o.w * inv_x * wv.w;
+                }
+                xt4[e4] = o;
+                if (x16t2 != nullptr) {
+                    const __half2 h01 = __floats2half2_rn(o.x, o.y);
+                    const __half2 h23 = __floats2half2_rn(o.z, o.w);
+                    x16t2[e4] = make_uint2(*reinterpret_cast<const uint32_t*>(&h01),
+                                           *reinterpret_cast<const uint32_t*>(&h23));
+                }
+            }
+        }
+        return;
+    }
+
     float r[8];
     float ss_x = 0.0f;
     float sq_h = 0.0f;
@@ -5537,9 +5686,6 @@ __global__ void __launch_bounds__(1024) hc_chunk_scale_split_prenorm_kernel(
         }
     }
 
-    __shared__ float sh_ss[32];
-    __shared__ float sh_sq[32];
-    __shared__ float smx[32];
     ss_x = warp_sum(ss_x);
     if (lane == 0) sh_ss[wid] = ss_x;
     if (do_scale) {
@@ -6479,6 +6625,52 @@ __global__ void __launch_bounds__(1024) hc_msn_kernel(const HcMsn a) {
         const float* h = f.h + t * (size_t) hcdim;
         float* x = f.x + t * (size_t) dim;
         float ss = 0.0f;
+        const int dim4 = dim >> 2;
+        if (hc == 4 && (dim & 3) == 0 && dim4 <= 2 * (int) blockDim.x &&
+            (((uintptr_t) h & 15u) == 0u) && (((uintptr_t) x & 15u) == 0u) &&
+            (f.w == nullptr || (((uintptr_t) f.w & 15u) == 0u))) {
+            // Wave S53-B: 128-bit float4 ld_cs_f4 decode mHC pre-norm (80x/decode step: 48 -> 12 mem ops/thread!)
+            const float m0 = mix[0], m1 = mix[1], m2 = mix[2], m3 = mix[3];
+            const float4* h0 = reinterpret_cast<const float4*>(h);
+            const float4* h1 = reinterpret_cast<const float4*>(h + (size_t) dim);
+            const float4* h2 = reinterpret_cast<const float4*>(h + (size_t) 2 * dim);
+            const float4* h3 = reinterpret_cast<const float4*>(h + (size_t) 3 * dim);
+            const float4* w4 = f.w != nullptr ? reinterpret_cast<const float4*>(f.w) : nullptr;
+            float4 r4[2], wn4[2];
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                const int e4 = (int) threadIdx.x + u * (int) blockDim.x;
+                if (e4 < dim4) {
+                    const float4 a0 = ld_cs_f4(h0 + e4);
+                    const float4 a1 = ld_cs_f4(h1 + e4);
+                    const float4 a2 = ld_cs_f4(h2 + e4);
+                    const float4 a3 = ld_cs_f4(h3 + e4);
+                    const float4 c = make_float4(
+                        m0 * a0.x + m1 * a1.x + m2 * a2.x + m3 * a3.x,
+                        m0 * a0.y + m1 * a1.y + m2 * a2.y + m3 * a3.y,
+                        m0 * a0.z + m1 * a1.z + m2 * a2.z + m3 * a3.z,
+                        m0 * a0.w + m1 * a1.w + m2 * a2.w + m3 * a3.w);
+                    r4[u] = c;
+                    if (w4 != nullptr) wn4[u] = __ldg(w4 + e4);
+                    ss += c.x * c.x + c.y * c.y + c.z * c.z + c.w * c.w;
+                }
+            }
+            const float inv = rsqrtf(fast_div_pos(block_sum(ss), (float) dim) + f.eps);
+            float4* x4 = reinterpret_cast<float4*>(x);
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                const int e4 = (int) threadIdx.x + u * (int) blockDim.x;
+                if (e4 < dim4) {
+                    if (w4 != nullptr) {
+                        x4[e4] = make_float4(r4[u].x * inv * wn4[u].x, r4[u].y * inv * wn4[u].y,
+                                             r4[u].z * inv * wn4[u].z, r4[u].w * inv * wn4[u].w);
+                    } else {
+                        x4[e4] = r4[u];
+                    }
+                }
+            }
+            return;
+        }
         const bool four = hc == 4 && dim <= 8 * (int) blockDim.x;
         if (four) {
             float r[8], wn[8];
@@ -12588,6 +12780,13 @@ void gather_rows(const float* x, const Gather& g, int n, int cols, float* out, c
 #if defined(STRATA_METAL)
     // gather_kernel on the Metal dispatch; the launch below is the fallback
     if (strata::dsv41::metal_host::gather_rows(x, &g, n, cols, out)) return;
+#endif
+#if !defined(STRATA_METAL)
+    if (n > 0 && strata::ds4::s53::gather_f4_ok(cols, (uintptr_t) x, (uintptr_t) out)) {
+        const int cols4 = cols >> 2;
+        strata_ds4_launch(gather_f4_kernel, dim3(cdiv(cols4, kThreads), n), kThreads, 0, s, x, g, cols4, out);
+        return;
+    }
 #endif
     if (n > 0) strata_ds4_launch(gather_kernel, dim3(cdiv(cols, kThreads), n), kThreads, 0, s, x, g, cols, out);
 }
