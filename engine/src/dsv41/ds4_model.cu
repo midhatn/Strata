@@ -46,6 +46,7 @@
 #include "ds4_s51_lt_prewarm.hpp"
 #include "ds4_s52_lt_fullwarm.hpp"
 #include "ds4_s54_big_runset.hpp"
+#include "ds4_s55_big_runset2.hpp"
 #include "ds4_model.hpp"
 #include "ds4_lane_wave.hpp"
 #include "ds4_pctree.hpp"
@@ -7971,12 +7972,13 @@ struct Model::Impl {
                 put(c.oa16, A * OG * g.o_lora);
                 if (base != nullptr) { c.attn_scratch = base + attn_beg; c.attn_scratch_bytes = off - attn_beg; }
                 put(c.iq, AI * g.ix_heads * g.ix_hd), put(c.scores, AI * ss);
+                if (base != nullptr) c.scores_bytes = AI * ss * sizeof(float);
+                put(c.bm, AI * bm_stride());
                 if (base != nullptr) {
-                    c.scores_bytes = AI * ss * sizeof(float);
                     c.ffn_runset_scratch = base + attn_beg;
-                    c.ffn_runset_bytes = off - attn_beg;
+                    c.ffn_runset_bytes = off - attn_beg;   // covers dead c.q .. c.bm, strictly before c.bounds/c.w16!
                 }
-                put(c.bm, AI * bm_stride()), put(c.bounds, 2048), put(c.w16, c.w16_elems);
+                put(c.bounds, 2048), put(c.w16, c.w16_elems);
                 if (c.has_eg) put(c.eg_x, ES * cols * ehd), put(c.eg_x16, ES * cols * ehd), put(c.eg_kv, ES * (H + 1) * D);
             } else {
                 // DS4_CHUNK_ALIAS=1: mutually-exclusive per-phase scratch in part 1 (Engram | Indexer | Attention slabs)
@@ -9766,8 +9768,17 @@ struct Model::Impl {
             c.n_comp = i1;
             if (!flow_pump(c, err)) return false;
             const int v_to = (int) ((int64_t) L0.pv_n * (int64_t) (c.n_comp - lb) / (int64_t) std::max<size_t>(1, n_lay));
-            if (!run_vram(d, c, L0, vx, vx, b.data(), v_done, v_to, T, err)) return false;
-            v_done = v_to;
+            const int pend_rows = (v_to > v_done) ? (b[(size_t) v_to] - b[(size_t) v_done]) : 0;
+            const int eff_cap = (strata::ds4::s54::runset_big_batch_enabled() && c.ffn_runset_scratch != nullptr)
+                                    ? strata::ds4::s55::plan_split_runset(
+                                          c.C, g.dim, vx.ffn, 64, c.ffn_runset_bytes,
+                                          (uintptr_t) c.ffn_runset_scratch, c.y_bytes, (uintptr_t) c.y).row_cap
+                                    : c.C;
+            if (!strata::ds4::s55::flow_vram_coalesce_enabled() ||
+                strata::ds4::s55::should_flush_vram_slice(pend_rows, eff_cap)) {
+                if (!run_vram(d, c, L0, vx, vx, b.data(), v_done, v_to, T, err)) return false;
+                v_done = v_to;
+            }
         }
         if (!run_vram(d, c, L0, vx, vx, b.data(), v_done, L0.pv_n, T, err)) return false;
         while (c.base < c.n_comp && c.items.size() > 4096) {   // (done with: read, copied and used)
@@ -9792,19 +9803,22 @@ struct Model::Impl {
     bool run_set(Dev& d, Chunk& c, const Layer& l, const uint8_t* wbase, int wb0, size_t stride, const int* d_bounds,
                  const int* b, int i0, int i1, int T, std::string& err) {
         const int D = g.dim, FF = l.ffn;
-        // Wave S54-A: Expand run_set row cap from c.C (2048) to ~7,000+ rows using dead part-1 slab (0 B extra VRAM!).
+        // Wave S55-A: Split-buffer 8,192-row big-batch run_set() (y_use in dead part-1 slab, h16_use in dead c.y ->
+        // 16,384 expert rows execute in 2 batches instead of 3, 0 B extra VRAM, 0-ULP exact!).
         int row_cap = c.C;
         uint16_t* h16_use = c.h16;
         float* y_use = c.y;
 #if !defined(STRATA_METAL)
         if (strata::ds4::s54::runset_big_batch_enabled() && c.ffn_runset_scratch != nullptr &&
             (b[i1] - b[i0]) > c.C) {
-            const auto bp = strata::ds4::s54::plan_runset_big_batch(
-                c.C, D, FF, 64, c.ffn_runset_bytes, (uintptr_t) c.ffn_runset_scratch);
-            if (bp.active) {
-                row_cap = bp.row_cap;
-                y_use = reinterpret_cast<float*>(c.ffn_runset_scratch + bp.y_off);
-                h16_use = reinterpret_cast<uint16_t*>(c.ffn_runset_scratch + bp.h16_off);
+            const auto sp = strata::ds4::s55::plan_split_runset(
+                c.C, D, FF, 64, c.ffn_runset_bytes, (uintptr_t) c.ffn_runset_scratch,
+                c.y_bytes, (uintptr_t) c.y);
+            if (sp.active) {
+                row_cap = sp.row_cap;
+                y_use = reinterpret_cast<float*>(c.ffn_runset_scratch + sp.y_off);
+                h16_use = sp.h16_in_cy ? reinterpret_cast<uint16_t*>(c.y)
+                                       : reinterpret_cast<uint16_t*>(c.ffn_runset_scratch + sp.h16_off);
             }
         }
 #endif
