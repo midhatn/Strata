@@ -216,14 +216,15 @@ struct YocoCone {
     int total_n = 0;
     int base_skip = 0;         // minimum skip applied at yoco layer (0 -> disabled unless short_prompt=true)
     bool short_prompt = false; // Wave S44-B: enable 0-ULP triangular cone on 256..2,668-tok prompts (a == 0)
+    int extra_tail = 0;        // Wave S60-A: extra trailing rows (n - first_inner_rel) so tail restore points stay 0-ULP exact!
 
     bool active() const { return yoco >= 0 && (base_skip > 0 || short_prompt) && nl > yoco && win > 1; }
 
-    // Number of trailing tokens layer `il` must evaluate to be 0-ULP bit-exact for the final 128 rows.
+    // Number of trailing tokens layer `il` must evaluate to be 0-ULP bit-exact for the final 128 rows (+ any tail mark).
     int keep_rows(int il) const {
         if (!active() || il < yoco) return total_n;
         const int layers_left = std::max(1, nl - il);
-        return layers_left * (win - 1) + win;
+        return layers_left * (win - 1) + win + std::max(0, extra_tail);
     }
 
     // First global token index in [0 .. total_n) that layer `il` must run (rows < cut_pos are skipped!).

@@ -27170,25 +27170,32 @@ struct Model::Impl {
             const char* e = std::getenv("DS4_YOCO_CONE_SHORT");
             return e == nullptr || *e == '\0' || std::atoi(e) != 0;
         }();
+        int inner_tail = 0;
+        bool inner_cone_ok = (inner == nullptr || inner->empty());
+        if (!inner_cone_ok) {
+            const int64_t first_rel = inner->front().first - pos;
+            if (first_rel > 0 && first_rel < n && (n - first_rel) <= 2048) {
+                inner_tail = (int) (n - first_rel);
+                inner_cone_ok = true;
+            }
+        }
         if (a > 0) {
             run.yoco = yl;
             run.cut_k = a / per;
             run.cut_r = a - run.cut_k * per;
             run.per = per;
-            if (strata::ds4::s16::yoco_cone_setting() && yoco_mode() == 1 && after == 0 &&
-                (inner == nullptr || inner->empty())) {
-                run.cone = {yl, g.nl, g.win, n, a, false};
+            if (strata::ds4::s16::yoco_cone_setting() && yoco_mode() == 1 && after == 0 && inner_cone_ok) {
+                run.cone = {yl, g.nl, g.win, n, a, false, inner_tail};
             }
         } else if (yoco_cone_short_on && yl > 0 && strata::ds4::s16::yoco_cone_setting() && yoco_mode() == 1 &&
-                   after == 0 && (inner == nullptr || inner->empty()) && n > (g.win - 1) + g.win) {
-            // Wave S44-B: 0-ULP triangular YocoCone on short/medium prompts (256..2,668 tokens, a == 0):
-            // L0..L20 run all n tokens (cut_k=0, cut_r=0, zero kv_only); L21..L39 trim leading rows to
-            // keep_rows(il) = (nl - il)*(win - 1) + win, cutting L21..L39 compute -47.2% at n=2645!
+                   after == 0 && inner_cone_ok && n > (g.win - 1) + g.win + inner_tail) {
+            // Wave S44-B + S60-A: 0-ULP triangular YocoCone on short/medium prompts (256..2,668 tokens, a == 0),
+            // including prompts with a trailing tail restore mark (`inner_tail <= 2048`).
             run.yoco = yl;
             run.cut_k = 0;
             run.cut_r = 0;
             run.per = per;
-            run.cone = {yl, g.nl, g.win, n, 0, true};
+            run.cone = {yl, g.nl, g.win, n, 0, true, inner_tail};
         }
         logits_all = logits_rows > kWin;
         if (logits_all) chunk_logits.resize((size_t) n * g.vocab);

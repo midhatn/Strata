@@ -335,6 +335,25 @@ inline bool allow_inner_marks_merge(size_t rest_toks,
     return rest_toks < static_cast<size_t>(interleave_min_rem);
 }
 
+// Wave S60-B: Allow merging a tail-only restore mark (`total - first_cut <= 2048`, e.g., `r.tail = total - 512`)
+// into a single chunked `feed_marks()` call when no other request is queued (`!yield_now`), eliminating
+// the ~780ms `borrow_end()` + `feed_windows(512)` split penalty while keeping the spare SWA checkpoint!
+inline bool merge_tail_mark_from_env(const char* e) noexcept {
+    return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+}
+
+inline bool merge_tail_mark_enabled() noexcept {
+    static const bool on = merge_tail_mark_from_env(std::getenv("DS4_MERGE_TAIL_MARK"));
+    return on;
+}
+
+inline bool allow_tail_mark_merge(int64_t first_cut_pos, size_t total, bool yield_pending) noexcept {
+    if (!merge_tail_mark_enabled() || yield_pending || first_cut_pos <= 0 || (size_t) first_cut_pos >= total) {
+        return false;
+    }
+    return (total - (size_t) first_cut_pos) <= 2048u;
+}
+
 struct ReadTurnPlan {
     size_t piece = 0;
     bool yield = false;

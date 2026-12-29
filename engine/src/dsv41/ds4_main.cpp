@@ -1867,10 +1867,13 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const bool keep_start = !start_stop && prefix_max > 0 && from == 0 && next_cut == 0 && next_cut < cuts.size() &&
                                     cuts[0].shared && (size_t) cuts[0].pos >= prefix_min;
             const auto& il_cfg = strata::ds4::s19::InterleaveCfg::get();
+            const bool tail_only_merge = (next_cut < cuts.size()) &&
+                                         strata::ds4::s20::allow_tail_mark_merge(
+                                             cuts[next_cut].pos, total, static_cast<bool>(yield_fn) && yield_fn());
             if (next_cut < cuts.size() && !last_window && !start_kept && piece >= rest && rest <= (size_t) m.feed_unit() &&
                 (size_t) m.pos() == done &&
-                strata::ds4::s20::allow_inner_marks_merge(rest, static_cast<bool>(yield_fn),
-                                                          il_cfg.enabled(), il_cfg.min_rem)) {
+                (tail_only_merge || strata::ds4::s20::allow_inner_marks_merge(rest, static_cast<bool>(yield_fn),
+                                                                              il_cfg.enabled(), il_cfg.min_rem))) {
                 std::vector<int64_t> rel;
                 std::vector<std::pair<int64_t, bool>> cand_inner;
                 int64_t prev_pos = (int64_t) done;
