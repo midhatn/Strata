@@ -1280,6 +1280,21 @@ if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s67_l3_radix_test.cpp"
   add_test(NAME ds4_s67_l3_radix_test COMMAND ds4_s67_l3_radix_test)
 endif()
 
+# Host Wave S68 Track D (voltasm-inspired) batched attn_sel, asymmetric V8 head split & P2P watchdog test (zero GPU required).
+if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s68_voltasm_test.cpp")
+  add_executable(ds4_s68_voltasm_test "${_dsv41_tests_dir}/ds4_s68_voltasm_test.cpp")
+  target_include_directories(ds4_s68_voltasm_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${_dsv41_engine_root}/include"
+  )
+  target_compile_features(ds4_s68_voltasm_test PRIVATE cxx_std_20)
+  if(MSVC)
+    target_compile_options(ds4_s68_voltasm_test PRIVATE /utf-8)
+  endif()
+  set_target_properties(ds4_s68_voltasm_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME ds4_s68_voltasm_test COMMAND ds4_s68_voltasm_test)
+endif()
+
 # Host Wave S26 zero-disk-wait TP=2 ExpertStore & tail_bak coverage test (zero GPU required).
 if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s26_store_tail_test.cpp")
   add_executable(ds4_s26_store_tail_test "${_dsv41_tests_dir}/ds4_s26_store_tail_test.cpp")

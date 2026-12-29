@@ -189,6 +189,20 @@ void split_cols_2_f4(const float* src, int T, int n0, int n1, float* dst0, int l
 /// row of latent. Optional pos_ptr overrides p0 on the device for predicated CUDA-graph replay.
 void compress_win(const float* kv, const float* score, float* kv_state, float* score_state, int ratio, int p0, int T,
                   int d, const float* w, float eps, float* latent, cudaStream_t s, const int* pos_ptr = nullptr);
+/// Wave S68-D1 (DS4_ATTN_SEL_BATCH): batched multi-run compressor across mp.nrun runs in 1 launch (0-ULP).
+struct CompressRuns {
+    float* c_kv[kWin] = {};
+    float* c_score[kWin] = {};
+    int r0[kWin] = {};
+    int T[kWin] = {};
+    int p0[kWin] = {};
+    int g_off[kWin] = {};
+    float* snap_base = nullptr;
+    float* rows_base = nullptr;
+    int runs = 0;
+};
+void compress_win_runs(const float* ckr, const float* cgr, const CompressRuns& r, int ratio, int d,
+                       const float* w, float eps, float* latent, cudaStream_t s);
 
 /// Per-query sizes, by value - or (gen > 0, a chunk of any length) made on the device from the query's position: query
 /// t at position p0 + t has nn = (p0 + t + 1) / R compressed positions and cb = min(ccap, ceil(nn / blk)) candidate
@@ -361,6 +375,26 @@ struct FinishRows {
     const int* pos_ptr = nullptr;   // optional device [T] positions for CUDA-graph-dynamic multi-slot MTP
 };
 bool finish_rows(float* x, int n_vec, int len, long long stride, const Finish& f, const FinishRows& r, cudaStream_t s);
+/// Wave S68-D1 (DS4_ATTN_SEL_BATCH): batched FP4/FP4p finish to per-slot pdst (+ optional fused d.mstage mirror).
+struct FinishScatter {
+    uint8_t* pdst[kWin] = {};
+    int pos[kWin] = {};
+    uint8_t* stage_dst = nullptr;
+    long long stage_stride = 0;
+    int n = 0;
+};
+bool finish_rows_scatter(const float* x, int len, long long stride, const Finish& f, const FinishScatter& sc,
+                         cudaStream_t s);
+/// Wave S68-D1 (DS4_ATTN_SEL_BATCH): 1-launch 128-bit scatter/gather between contiguous d.mstage and per-slot KV rows.
+struct KvRowXfer {
+    uint8_t* ckv[kWin] = {};
+    uint8_t* ik[kWin] = {};
+    int n = 0;
+};
+void scatter_kv_rows(const uint8_t* stage, size_t ckv_rb, size_t ik_rb, size_t ik_stage_off,
+                     const KvRowXfer& dst, cudaStream_t s);
+void gather_kv_rows(uint8_t* stage, size_t ckv_rb, size_t ik_rb, size_t ik_stage_off,
+                    const KvRowXfer& src, cudaStream_t s);
 struct IotaRows {
     int base[kWin] = {}, n[kWin] = {};
 };
@@ -515,6 +549,10 @@ void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s)
 /// set_flag: *flag = v after a system fence (a reader's acknowledgement).
 void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s);
 void set_flag(unsigned* flag, unsigned v, cudaStream_t s);
+/// Wave S68-D3 (DS4_P2P_WATCHDOG_MS): bounded globaltimer + host-mapped abort flag for P2P/xfer spin-waits.
+bool init_p2p_watchdog();
+void p2p_watchdog_trigger_abort();
+uint32_t p2p_watchdog_status();
 /// tab_set: n (address, value) pairs, *pairs[2i] = pairs[2i + 1], in one launch (the expert cache's table entries).
 void tab_set(const unsigned long long* pairs, int n, cudaStream_t s);
 /// A tensor-parallel group's all-reduce: host-mapped rows data[member][slot] (stride floats), flags[member][slot]

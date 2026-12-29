@@ -56,6 +56,7 @@
 #include "ds4_s68_cpu_spec.hpp"
 #include "ds4_s68_prefill.hpp"
 #include "ds4_s68_vmm_ckv.hpp"
+#include "ds4_s68_voltasm.hpp"
 #include "ds4_model.hpp"
 #include "ds4_lane_wave.hpp"
 #include "ds4_pctree.hpp"
@@ -3497,6 +3498,7 @@ struct Model::Impl {
 
     ~Impl() {
         quit.store(true);
+        p2p_watchdog_trigger_abort();
         if (warm_bg.joinable()) warm_bg.join();   // (the warm-up uses the BLAS handles destroyed below)
         warm_end();
         eg_io.stop();   // (its threads write into h_eg and read eg_ram)
@@ -7367,6 +7369,7 @@ struct Model::Impl {
         for (size_t di = 0; di < devs.size(); ++di) {
             Dev& d = devs[di];
             cudaSetDevice(d.id);
+            (void) init_p2p_watchdog();
             if (chunk > 0) {
                 size_t ms_b = 0;
                 if (init_moe_sort(d.st, &ms_b) && ms_b > 0) d.scratch += ms_b;
@@ -30852,7 +30855,8 @@ struct Model::Impl {
     }
 
     // (DS4_MULTI_ATTN) Batched multi-conversation attention replacing the per-slot attn_core loop.
-    bool attn_multi(Layer& L0, int mi, const MaPlan& mp, const WinPlan& wp, std::string& err) {
+    bool attn_multi(Layer& L0, int mi, const MaPlan& mp, const WinPlan& wp, std::string& err,
+                    bool* mstage_ready = nullptr) {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
         cudaStream_t s = d.st;
@@ -30936,16 +30940,140 @@ struct Model::Impl {
                 lim_n, T, l.uses_cand, g.cand_blk, g.cand_topk, strata::ds4::s66::sel_multi_part_enabled());
             sel_multi = sel_plan.use_sel_multi;
         }
-        for (int k = 0; k < mp.nrun; ++k) {
-            const MaRun& u = mp.run[k];
-            const void* c = nullptr;
-            const AttnSeq A = attn_seq(L0, mi, u.seq);
-            if (!attn_sel(l, mi, d, u.p0, u.n, u.r0, wp, A, err, k, ar.nsel + u.r0, c, sel_multi))
-                return false;
-            for (int i = 0; i < u.n; ++i) {
-                ck.ckv[u.r0 + i] = c;
-                ck.pfx[u.r0 + i] = A.pfx_ckv;
-                ck.pfx_n[u.r0 + i] = (int) A.pfx_ckv_n;
+        const bool run_comp = l.kv_src && (!tp_comp0_grp(l.grp) || (mi & 1) == 0);
+        const bool batch_elig = l.ratio > 0 && sel_multi && wp.par &&
+                                (!l.kv_src || run_comp || kv_vmm_slave((size_t) l.dev)) &&
+                                (l.kv_src || !(l.ix_src && l.owns_k));
+        const auto bp = strata::ds4::s68::plan_attn_sel_batch(
+            mp, l.ratio, strata::ds4::s68::attn_sel_batch_enabled(), batch_elig);
+        if (bp.active) {
+            const int R = l.ratio;
+            const bool idx0_s = wp.par && tp_idx0_grp(l.grp);
+            const bool is_slave = kv_vmm_slave((size_t) l.dev);
+            const bool want_stage = !is_slave && wp.nrow > 0 && mi == 0 && l.kv_src && l.src >= 0 &&
+                                    srcs[(size_t) l.src].remote && d.mstage != nullptr;
+            const bool with_ik = l.owns_k && l.ik_src >= 0 && srcs[(size_t) l.ik_src].ik[(size_t) l.dev] != nullptr;
+            AttnSeq run_seq[kMaRows];
+            CompressRuns cr{};
+            cr.runs = mp.nrun;
+            if (R > 1 && spec_win && l.c_snap != nullptr && l.c_rows != nullptr) {
+                cr.snap_base = l.c_snap;
+                cr.rows_base = l.c_rows;
+            }
+            bool pfx_ckv_match = true;
+            bool pfx_ik_match = true;
+            for (int k = 0; k < mp.nrun; ++k) {
+                const MaRun& u = mp.run[k];
+                const AttnSeq A = attn_seq(L0, mi, u.seq);
+                run_seq[k] = A;
+                cr.c_kv[k] = A.c_kv;
+                cr.c_score[k] = A.c_score;
+                cr.r0[k] = u.r0;
+                cr.T[k] = u.n;
+                cr.p0[k] = (int) u.p0;
+                cr.g_off[k] = bp.run_g_off[k];
+                const void* c = A.ckv != nullptr ? (*A.ckv)[(size_t) l.dev] : nullptr;
+                for (int i = 0; i < u.n; ++i) {
+                    const int lim_n = (int) ((u.p0 + i + 1) / R);
+                    ar.nsel[u.r0 + i] = lim_n > 0 ? wp.topk[l.il][u.r0 + i] : 0;
+                    ck.ckv[u.r0 + i] = c;
+                    ck.pfx[u.r0 + i] = A.pfx_ckv;
+                    ck.pfx_n[u.r0 + i] = (int) A.pfx_ckv_n;
+                }
+                if (bp.run_ng[k] > 0) {
+                    const int64_t pfx_r = seq_pfx_rows(u.seq, R);
+                    if (A.pfx_ckv_n != pfx_r) pfx_ckv_match = false;
+                    if (with_ik && A.pfx_ik_n != pfx_r) pfx_ik_match = false;
+                }
+            }
+            if (run_comp) {
+                compress_win_runs(d.ckr, d.cgr, cr, R, HD, l.c_norm, g.eps, d.latent, s);
+            }
+            bool ik_staged = false;
+            bool ckv_staged = false;
+            if (bp.ng_tot > 0 && !is_slave) {
+                if (l.ix_src && l.owns_k && (!idx0_s || mi == 0)) {
+                    FinishScatter sci{};
+                    sci.n = bp.ng_tot;
+                    bool any_ik = false;
+                    bool all_ik = true;
+                    for (int j = 0; j < bp.ng_tot; ++j) {
+                        const AttnSeq& A = run_seq[bp.row_run[j]];
+                        uint8_t* base = (A.ik != nullptr) ? (*A.ik)[(size_t) l.dev] : nullptr;
+                        if (base != nullptr) {
+                            sci.pdst[j] = base + (size_t) (bp.row_g_idx[j] - A.pfx_ik_n) * ik_rb();
+                            any_ik = true;
+                        } else {
+                            all_ik = false;
+                        }
+                        sci.pos[j] = bp.row_pos[j];
+                    }
+                    if (any_ik) {
+                        if (!mv(d, {job(l.i_wk, d.latent, d.ikr, bp.ng_tot, HD, g.ix_hd)}, err)) return false;
+                        Finish fi;
+                        fi.w = l.ik_norm;
+                        fi.eps = g.eps;
+                        fi.rd = g.rd;
+                        fi.freqs = freqs;
+                        fi.quant = 3;
+                        if (want_stage && with_ik && all_ik && pfx_ckv_match && pfx_ik_match) {
+                            sci.stage_dst = d.mstage + (size_t) kWin * ckv_rb();
+                            sci.stage_stride = (long long) ik_rb();
+                            ik_staged = true;
+                        }
+                        if (!finish_rows_scatter(d.ikr, g.ix_hd, g.ix_hd, fi, sci, s)) {
+                            err = "DS4_ATTN_SEL_BATCH: ik finish_rows_scatter refused";
+                            return false;
+                        }
+                    }
+                }
+                if (l.kv_src) {
+                    FinishScatter scc{};
+                    scc.n = bp.ng_tot;
+                    bool all_ckv = true;
+                    for (int j = 0; j < bp.ng_tot; ++j) {
+                        const AttnSeq& A = run_seq[bp.row_run[j]];
+                        uint8_t* base = (A.ckv != nullptr) ? (*A.ckv)[(size_t) l.dev] : nullptr;
+                        if (base != nullptr) {
+                            scc.pdst[j] = base + (size_t) (bp.row_g_idx[j] - A.pfx_ckv_n) * ckv_rb();
+                        } else {
+                            all_ckv = false;
+                        }
+                        scc.pos[j] = bp.row_pos[j];
+                    }
+                    Finish fc;
+                    fc.rd = g.rd;
+                    fc.freqs = freqs;
+                    fc.quant = 2;
+                    if (want_stage && all_ckv && pfx_ckv_match && (!with_ik || ik_staged)) {
+                        scc.stage_dst = d.mstage;
+                        scc.stage_stride = (long long) ckv_rb();
+                        ckv_staged = true;
+                    }
+                    if (!finish_rows_scatter(d.latent, HD, HD, fc, scc, s)) {
+                        err = "DS4_ATTN_SEL_BATCH: ckv finish_rows_scatter refused";
+                        return false;
+                    }
+                }
+            }
+            if (mstage_ready != nullptr &&
+                strata::ds4::s68::can_fuse_multi_put_stage(
+                    bp, wp.par, wp.nrow, mi, l.kv_src, R, l.src >= 0 && srcs[(size_t) l.src].remote,
+                    is_slave, with_ik, ik_staged, ckv_staged && pfx_ckv_match && (!with_ik || pfx_ik_match))) {
+                *mstage_ready = true;
+            }
+        } else {
+            for (int k = 0; k < mp.nrun; ++k) {
+                const MaRun& u = mp.run[k];
+                const void* c = nullptr;
+                const AttnSeq A = attn_seq(L0, mi, u.seq);
+                if (!attn_sel(l, mi, d, u.p0, u.n, u.r0, wp, A, err, k, ar.nsel + u.r0, c, sel_multi))
+                    return false;
+                for (int i = 0; i < u.n; ++i) {
+                    ck.ckv[u.r0 + i] = c;
+                    ck.pfx[u.r0 + i] = A.pfx_ckv;
+                    ck.pfx_n[u.r0 + i] = (int) A.pfx_ckv_n;
+                }
             }
         }
         bool any_ng_m = false;
@@ -30986,9 +31114,12 @@ struct Model::Impl {
             iota_rows_at(d.topk, T, io, ts, s);
             sparse_attn(d.q, d.mext, d.mext, d.topk, ts, ar, l.sink, NHL, HD, T, scale, d.o, s, kKvBf16, 0, &d.attn_scr);
         } else {
+            const bool v8_act = attn_v8_active();
+            const bool v8_unify = strata::ds4::s68::v8_unify_ma_spans_enabled();
             int cls[kMaRows];
             for (int k = 0; k < mp.nrun; ++k)
-                cls[k] = attn_few(mp.run[k].n, ts, &d.attn_scr) ? (mp.run[k].n == 1 ? 1 : 2) : 0;
+                cls[k] = strata::ds4::s68::classify_ma_run(
+                    mp.run[k].n, attn_few(mp.run[k].n, ts, &d.attn_scr), v8_act, v8_unify);
             MaSpan sp[kMaRows];
             const int ns = ma_spans(mp, cls, d.mscr.max_t, sp);
             if (ns != 1) d.spill_cache.invalidate();
@@ -31144,7 +31275,7 @@ struct Model::Impl {
     }
     // a multi step's new compressed rows (each row's own conversation's, a group its position completed) to the other
     // groups' readers: gathered in d.mstage, one hand-off - what a window's source puts in one piece (layer())
-    bool multi_put(const Layer& l, int mi, Dev& d, const WinPlan& wp, std::string& err) {
+    bool multi_put(const Layer& l, int mi, Dev& d, const WinPlan& wp, std::string& err, bool mstage_ready = false) {
         (void) err;
         if (!wp.par || wp.nrow == 0 || mi != 0 || !l.kv_src || l.ratio <= 0 || l.src < 0) return true;
         Src& sr = srcs[(size_t) l.src];
@@ -31152,23 +31283,36 @@ struct Model::Impl {
         cudaStream_t s = d.st;
         const int R = l.ratio;
         const bool with_ik = l.owns_k && l.ik_src >= 0 && srcs[(size_t) l.ik_src].ik[(size_t) l.dev] != nullptr;
-        int j = 0;
-        for (int t = 0; t < wp.nrow; ++t) {
-            const int64_t p = wp.rpos[t];
-            if ((p + 1) / R == p / R) continue;   // (no group completed at this row)
-            const int sq = wp.rseq[t];
-            const SeqState& q = sqs[(size_t) sq];
-            const int64_t sfx_row = (p / R) - seq_pfx_rows(sq, R);
-            CK(cudaMemcpyAsync(d.mstage + (size_t) j * ckv_rb(),
-                               q.ckv[(size_t) l.src][(size_t) l.dev] + (size_t) sfx_row * ckv_rb(), ckv_rb(),
-                               cudaMemcpyDeviceToDevice, s));
-            if (with_ik)
-                CK(cudaMemcpyAsync(d.mstage + (size_t) kWin * ckv_rb() + (size_t) j * ik_rb(),
-                                   q.ik[(size_t) l.ik_src][(size_t) l.dev] + (size_t) sfx_row * ik_rb(), ik_rb(),
-                                   cudaMemcpyDeviceToDevice, s));
-            ++j;
-        }
+        const auto xp = strata::ds4::s68::plan_kv_xfer_rows(wp.rseq, wp.rpos, wp.nrow, R);
+        const int j = xp.n_rows;
         if (j == 0) return true;
+        if (!mstage_ready) {
+            if (strata::ds4::s68::attn_sel_batch_enabled()) {
+                KvRowXfer src{};
+                src.n = j;
+                for (int r = 0; r < j; ++r) {
+                    const int sq = xp.row_seq[r];
+                    const SeqState& q = sqs[(size_t) sq];
+                    const int64_t sfx_row = xp.row_g_idx[r] - seq_pfx_rows(sq, R);
+                    src.ckv[r] = q.ckv[(size_t) l.src][(size_t) l.dev] + (size_t) sfx_row * ckv_rb();
+                    if (with_ik) src.ik[r] = q.ik[(size_t) l.ik_src][(size_t) l.dev] + (size_t) sfx_row * ik_rb();
+                }
+                gather_kv_rows(d.mstage, ckv_rb(), with_ik ? ik_rb() : 0u, (size_t) kWin * ckv_rb(), src, s);
+            } else {
+                for (int r = 0; r < j; ++r) {
+                    const int sq = xp.row_seq[r];
+                    const SeqState& q = sqs[(size_t) sq];
+                    const int64_t sfx_row = xp.row_g_idx[r] - seq_pfx_rows(sq, R);
+                    CK(cudaMemcpyAsync(d.mstage + (size_t) r * ckv_rb(),
+                                       q.ckv[(size_t) l.src][(size_t) l.dev] + (size_t) sfx_row * ckv_rb(), ckv_rb(),
+                                       cudaMemcpyDeviceToDevice, s));
+                    if (with_ik)
+                        CK(cudaMemcpyAsync(d.mstage + (size_t) kWin * ckv_rb() + (size_t) r * ik_rb(),
+                                           q.ik[(size_t) l.ik_src][(size_t) l.dev] + (size_t) sfx_row * ik_rb(), ik_rb(),
+                                           cudaMemcpyDeviceToDevice, s));
+                }
+            }
+        }
         Xfer x;
         x.src[0] = d.mstage;
         x.dst[0] = sr.x_stage;
@@ -31190,37 +31334,49 @@ struct Model::Impl {
         Dev& d = devs[(size_t) di];
         cudaStream_t s = d.st;
         const int R = sr.ratio;
-        int j = 0;
-        for (int t = 0; t < wp.nrow; ++t) j += (wp.rpos[t] + 1) / R != wp.rpos[t] / R;
+        const auto xp = strata::ds4::s68::plan_kv_xfer_rows(wp.rseq, wp.rpos, wp.nrow, R);
+        const int j = xp.n_rows;
         if (j == 0) return true;
+        const bool want_ckv = sr.ckv[(size_t) di] != nullptr;
+        const bool want_ik = sr.ik[(size_t) di] != nullptr;
         Xfer x;
-        if (sr.ckv[(size_t) di] != nullptr) {
+        if (want_ckv) {
             x.src[x.n] = sr.x_stage;
             x.dst[x.n] = d.mstage;
             x.bytes[x.n++] = (size_t) j * ckv_rb();
         }
-        if (sr.ik[(size_t) di] != nullptr) {
+        if (want_ik) {
             x.src[x.n] = sr.x_stage + x_cap() * ckv_rb();
             x.dst[x.n] = d.mstage + (size_t) kWin * ckv_rb();
             x.bytes[x.n++] = (size_t) j * ik_rb();
         }
         if (x.n == 0) return true;
         xfer_get(x, sr.x_flag, wp.win, s);
-        j = 0;
-        for (int t = 0; t < wp.nrow; ++t) {
-            const int64_t p = wp.rpos[t];
-            if ((p + 1) / R == p / R) continue;
-            const int sq = wp.rseq[t];
-            const SeqState& q = sqs[(size_t) sq];
-            const int64_t sfx_row = (p / R) - seq_pfx_rows(sq, R);
-            if (sr.ckv[(size_t) di] != nullptr)
-                CK(cudaMemcpyAsync(q.ckv[(size_t) sidx][(size_t) di] + (size_t) sfx_row * ckv_rb(),
-                                   d.mstage + (size_t) j * ckv_rb(), ckv_rb(), cudaMemcpyDeviceToDevice, s));
-            if (sr.ik[(size_t) di] != nullptr)
-                CK(cudaMemcpyAsync(q.ik[(size_t) sidx][(size_t) di] + (size_t) sfx_row * ik_rb(),
-                                   d.mstage + (size_t) kWin * ckv_rb() + (size_t) j * ik_rb(), ik_rb(),
-                                   cudaMemcpyDeviceToDevice, s));
-            ++j;
+        if (strata::ds4::s68::attn_sel_batch_enabled()) {
+            KvRowXfer dst{};
+            dst.n = j;
+            for (int r = 0; r < j; ++r) {
+                const int sq = xp.row_seq[r];
+                const SeqState& q = sqs[(size_t) sq];
+                const int64_t sfx_row = xp.row_g_idx[r] - seq_pfx_rows(sq, R);
+                if (want_ckv) dst.ckv[r] = q.ckv[(size_t) sidx][(size_t) di] + (size_t) sfx_row * ckv_rb();
+                if (want_ik) dst.ik[r] = q.ik[(size_t) sidx][(size_t) di] + (size_t) sfx_row * ik_rb();
+            }
+            scatter_kv_rows(d.mstage, want_ckv ? ckv_rb() : 0u, want_ik ? ik_rb() : 0u,
+                            (size_t) kWin * ckv_rb(), dst, s);
+        } else {
+            for (int r = 0; r < j; ++r) {
+                const int sq = xp.row_seq[r];
+                const SeqState& q = sqs[(size_t) sq];
+                const int64_t sfx_row = xp.row_g_idx[r] - seq_pfx_rows(sq, R);
+                if (want_ckv)
+                    CK(cudaMemcpyAsync(q.ckv[(size_t) sidx][(size_t) di] + (size_t) sfx_row * ckv_rb(),
+                                       d.mstage + (size_t) r * ckv_rb(), ckv_rb(), cudaMemcpyDeviceToDevice, s));
+                if (want_ik)
+                    CK(cudaMemcpyAsync(q.ik[(size_t) sidx][(size_t) di] + (size_t) sfx_row * ik_rb(),
+                                       d.mstage + (size_t) kWin * ckv_rb() + (size_t) r * ik_rb(), ik_rb(),
+                                       cudaMemcpyDeviceToDevice, s));
+            }
         }
         return true;
     }
@@ -31442,8 +31598,9 @@ struct Model::Impl {
         if (wp.nrow == 0) {
             if (!attn_core(l, mi, d, p0, T, 0, wp, attn_bound(l), err, 0, q_folded ? &fr_fold : nullptr)) return false;
         } else if (ma) {
-            if (!attn_multi(L0, mi, d.mplan, wp, err)) return false;
-            if (!multi_put(l, mi, d, wp, err)) return false;
+            bool mstage_ready = false;
+            if (!attn_multi(L0, mi, d.mplan, wp, err, &mstage_ready)) return false;
+            if (!multi_put(l, mi, d, wp, err, mstage_ready)) return false;
         } else {   // (--parallel: each row its own conversation's attention, then its new rows to the other groups -
                    //  a conversation's run of rows, a verify window's, as that window: the k-th run's snapshot k)
             for (int t = 0, k = 0; t < T; ++k) {
