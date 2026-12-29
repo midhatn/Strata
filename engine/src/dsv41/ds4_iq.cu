@@ -11,6 +11,7 @@
 #include "ds4_s48_woa_batch.hpp"
 #include "ds4_s52_lt_fullwarm.hpp"
 #include "ds4_s57_pigeonhole_grid.hpp"
+#include "ds4_s63_bsoa_4cta.hpp"
 #include "ds4_sample_s36.hpp"
 #if defined(STRATA_METAL)
 #include <ds4_metal_host.h>
@@ -4278,7 +4279,7 @@ iq_bsoa_regdirect_kernel(const SetArgs a, const int2* __restrict__ tiles, int ch
 
     const uint8_t* mat_base = a.wbase + (size_t) e * a.stride + a.tr[role];
     const size_t nblk_tot = (size_t) nb * (size_t) N_mat;
-    const size_t row_step16 = (size_t) N_mat * 16u;
+    const uint32_t row_step16 = (uint32_t) N_mat * 16u;
     const uint8_t*  p_qs = mat_base + (size_t) nr * 16u;
     const uint8_t*  p_qh = kIsIq1 ? (mat_base + nblk_tot * 32u + (size_t) nr * 16u)
                                   : ((TY == kIQ2_S) ? (mat_base + nblk_tot * 64u + (size_t) nr * 16u) : nullptr);
@@ -4379,9 +4380,11 @@ iq_bsoa_regdirect_kernel(const SetArgs a, const int2* __restrict__ tiles, int ch
     const bool cache_w = (total_r > BM);
     if (nb > 0) {
         if constexpr (TY == kIQ1_S) {
+            constexpr bool EARLY_COMMIT = DOUBLE_BUF && (BM == 64) && (OCC >= 4);
             uint16_t d_u16 = bsoa_ld_u16(p_d, cache_w); p_d += N_mat;
-            uint4 qs0 = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16;
-            uint4 qs1 = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16;
+            uint4 qs_cur = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16;
+            uint4 qs1 = EARLY_COMMIT ? make_uint4(0u, 0u, 0u, 0u) : bsoa_ld_v4(p_qs, cache_w);
+            if constexpr (!EARLY_COMMIT) p_qs += row_step16;
             uint4 qh4 = bsoa_ld_v4(p_qh, cache_w); p_qh += row_step16;
 #pragma unroll 1
             for (int ibs = 0; ibs < nb; ++ibs) {
@@ -4392,16 +4395,30 @@ iq_bsoa_regdirect_kernel(const SetArgs a, const int2* __restrict__ tiles, int ch
                     const int k_base = ibs * 256 + ch * 64;
                     const int next_k = k_base + 64;
                     __half* sx_cur = DOUBLE_BUF ? (sx_all + buf * (BM * LDX)) : sx_all;
-                    if (next_k < K) issue_sx(next_k, sx_pf);
+                    if (next_k < K) {
+                        issue_sx(next_k, sx_pf);
+                        if constexpr (EARLY_COMMIT) commit_sx(sx_all + (buf ^ 1) * (BM * LDX), sx_pf);
+                    }
                     const uint32_t qh_pair = bsoa_u4_word(qh4, ch);
-                    const uint4 qs_half = (ch < 2) ? qs0 : qs1;
-                    // In-place 1-step weight lookahead into dead registers (0 extra regs)
-                    if (ch == 2 && has_nxt) {
-                        d_u16 = bsoa_ld_u16(p_d, cache_w); p_d += N_mat;
-                        qs0   = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16;
-                    } else if (ch == 3 && has_nxt) {
-                        qs1   = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16;
-                        qh4   = bsoa_ld_v4(p_qh, cache_w); p_qh += row_step16;
+                    if constexpr (EARLY_COMMIT) {
+                        if (ch == 2) { qs_cur = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16; }
+                    }
+                    const uint4 qs_half = EARLY_COMMIT ? qs_cur : ((ch < 2) ? qs_cur : qs1);
+                    if constexpr (EARLY_COMMIT) {
+                        if (ch == 3 && has_nxt) {
+                            d_u16  = bsoa_ld_u16(p_d, cache_w); p_d += N_mat;
+                            qs_cur = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16;
+                            qh4    = bsoa_ld_v4(p_qh, cache_w); p_qh += row_step16;
+                        }
+                    } else {
+                        // In-place 1-step weight lookahead into dead registers (0 extra regs)
+                        if (ch == 2 && has_nxt) {
+                            d_u16  = bsoa_ld_u16(p_d, cache_w); p_d += N_mat;
+                            qs_cur = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16;
+                        } else if (ch == 3 && has_nxt) {
+                            qs1    = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16;
+                            qh4    = bsoa_ld_v4(p_qh, cache_w); p_qh += row_step16;
+                        }
                     }
 #pragma unroll
                     for (int sub = 0; sub < 2; ++sub) {
@@ -4424,7 +4441,7 @@ iq_bsoa_regdirect_kernel(const SetArgs a, const int2* __restrict__ tiles, int ch
                     if (next_k < K) {
                         if constexpr (DOUBLE_BUF) {
                             buf ^= 1;
-                            commit_sx(sx_all + buf * (BM * LDX), sx_pf);
+                            if constexpr (!EARLY_COMMIT) commit_sx(sx_all + buf * (BM * LDX), sx_pf);
                             __syncthreads();
                         } else {
                             __syncthreads();
@@ -4435,9 +4452,11 @@ iq_bsoa_regdirect_kernel(const SetArgs a, const int2* __restrict__ tiles, int ch
                 }
             }
         } else if constexpr (TY == kIQ1_M) {   // kIQ1_M: single-copy 4 KiB u16 LUT + 1x u2 sc/d + 1-step weight lookahead
+            constexpr bool EARLY_COMMIT = DOUBLE_BUF && (BM == 64) && (OCC >= 4);
             uint2 sw  = bsoa_ld_u2(p_sc, cache_w); p_sc += N_mat;
-            uint4 qs0 = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16;
-            uint4 qs1 = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16;
+            uint4 qs_cur = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16;
+            uint4 qs1 = EARLY_COMMIT ? make_uint4(0u, 0u, 0u, 0u) : bsoa_ld_v4(p_qs, cache_w);
+            if constexpr (!EARLY_COMMIT) p_qs += row_step16;
             uint4 qh4 = bsoa_ld_v4(p_qh, cache_w); p_qh += row_step16;
 #pragma unroll 1
             for (int ibs = 0; ibs < nb; ++ibs) {
@@ -4448,17 +4467,31 @@ iq_bsoa_regdirect_kernel(const SetArgs a, const int2* __restrict__ tiles, int ch
                     const int k_base = ibs * 256 + ch * 64;
                     const int next_k = k_base + 64;
                     __half* sx_cur = DOUBLE_BUF ? (sx_all + buf * (BM * LDX)) : sx_all;
-                    if (next_k < K) issue_sx(next_k, sx_pf);
+                    if (next_k < K) {
+                        issue_sx(next_k, sx_pf);
+                        if constexpr (EARLY_COMMIT) commit_sx(sx_all + (buf ^ 1) * (BM * LDX), sx_pf);
+                    }
                     const uint32_t qh_pair = bsoa_u4_word(qh4, ch);
-                    const uint4 qs_half = (ch < 2) ? qs0 : qs1;
+                    if constexpr (EARLY_COMMIT) {
+                        if (ch == 2) { qs_cur = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16; }
+                    }
+                    const uint4 qs_half = EARLY_COMMIT ? qs_cur : ((ch < 2) ? qs_cur : qs1);
                     const uint32_t sc_w = (ch < 2) ? sw.x : sw.y;
                     const uint32_t sc_ch = (ch & 1) ? (sc_w >> 16) : sc_w;
-                    if (ch == 2 && has_nxt) {
-                        qs0 = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16;
-                    } else if (ch == 3 && has_nxt) {
-                        sw  = bsoa_ld_u2(p_sc, cache_w); p_sc += N_mat;
-                        qs1 = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16;
-                        qh4 = bsoa_ld_v4(p_qh, cache_w); p_qh += row_step16;
+                    if constexpr (EARLY_COMMIT) {
+                        if (ch == 3 && has_nxt) {
+                            sw     = bsoa_ld_u2(p_sc, cache_w); p_sc += N_mat;
+                            qs_cur = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16;
+                            qh4    = bsoa_ld_v4(p_qh, cache_w); p_qh += row_step16;
+                        }
+                    } else {
+                        if (ch == 2 && has_nxt) {
+                            qs_cur = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16;
+                        } else if (ch == 3 && has_nxt) {
+                            sw  = bsoa_ld_u2(p_sc, cache_w); p_sc += N_mat;
+                            qs1 = bsoa_ld_v4(p_qs, cache_w); p_qs += row_step16;
+                            qh4 = bsoa_ld_v4(p_qh, cache_w); p_qh += row_step16;
+                        }
                     }
 #pragma unroll
                     for (int sub = 0; sub < 2; ++sub) {
@@ -4483,7 +4516,7 @@ iq_bsoa_regdirect_kernel(const SetArgs a, const int2* __restrict__ tiles, int ch
                     if (next_k < K) {
                         if constexpr (DOUBLE_BUF) {
                             buf ^= 1;
-                            commit_sx(sx_all + buf * (BM * LDX), sx_pf);
+                            if constexpr (!EARLY_COMMIT) commit_sx(sx_all + buf * (BM * LDX), sx_pf);
                             __syncthreads();
                         } else {
                             __syncthreads();
@@ -5767,8 +5800,16 @@ static bool dispatch_bsoa_set(const SetArgs& a, cudaStream_t s, int dev, const i
                 strata_ds4_launch(iq_bsoa_regdirect_kernel<TY, GU, 16, 4>, dim3((unsigned) gx, (unsigned) n16), 128, 0, s, a, dt + n8, 1);
             if (n32 > 0)
                 strata_ds4_launch(iq_bsoa_regdirect_kernel<TY, GU, 32, 4>, dim3((unsigned) gx, (unsigned) n32), 128, 0, s, a, dt + n8 + n16, 1);
-            if (n64 > 0)
-                strata_ds4_launch(iq_bsoa_regdirect_kernel<TY, GU, 64, 3>, dim3((unsigned) gx, (unsigned) n64), 128, 0, s, a, dt + n8 + n16 + n32, 1);
+            if (n64 > 0) {
+                if constexpr (TY == kIQ1_S || TY == kIQ1_M) {
+                    if (strata::ds4::s63::bsoa_bm64_4cta_enabled())
+                        strata_ds4_launch(iq_bsoa_regdirect_kernel<TY, GU, 64, 4>, dim3((unsigned) gx, (unsigned) n64), 128, 0, s, a, dt + n8 + n16 + n32, 1);
+                    else
+                        strata_ds4_launch(iq_bsoa_regdirect_kernel<TY, GU, 64, 3>, dim3((unsigned) gx, (unsigned) n64), 128, 0, s, a, dt + n8 + n16 + n32, 1);
+                } else {
+                    strata_ds4_launch(iq_bsoa_regdirect_kernel<TY, GU, 64, 3>, dim3((unsigned) gx, (unsigned) n64), 128, 0, s, a, dt + n8 + n16 + n32, 1);
+                }
+            }
             return true;
         }
     }
@@ -5781,7 +5822,14 @@ static bool dispatch_bsoa_set(const SetArgs& a, cudaStream_t s, int dev, const i
         strata_ds4_launch(iq_bsoa_regdirect_kernel<TY, GU, 32, 4>, dim3((unsigned) gx, (unsigned) (a.n_exp * ch)), 128, 0, s, a, nullptr, ch);
     } else {
         const int ch = (a.max_rows + 63) >> 6;
-        strata_ds4_launch(iq_bsoa_regdirect_kernel<TY, GU, 64, 3>, dim3((unsigned) gx, (unsigned) (a.n_exp * ch)), 128, 0, s, a, nullptr, ch);
+        if constexpr (TY == kIQ1_S || TY == kIQ1_M) {
+            if (strata::ds4::s63::bsoa_bm64_4cta_enabled())
+                strata_ds4_launch(iq_bsoa_regdirect_kernel<TY, GU, 64, 4>, dim3((unsigned) gx, (unsigned) (a.n_exp * ch)), 128, 0, s, a, nullptr, ch);
+            else
+                strata_ds4_launch(iq_bsoa_regdirect_kernel<TY, GU, 64, 3>, dim3((unsigned) gx, (unsigned) (a.n_exp * ch)), 128, 0, s, a, nullptr, ch);
+        } else {
+            strata_ds4_launch(iq_bsoa_regdirect_kernel<TY, GU, 64, 3>, dim3((unsigned) gx, (unsigned) (a.n_exp * ch)), 128, 0, s, a, nullptr, ch);
+        }
     }
     return true;
 }
