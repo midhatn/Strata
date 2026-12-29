@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
+#include "ds4_s62_local_kv_and_mixed.hpp"
 
 namespace strata::ds4::s20 {
 
@@ -396,6 +397,9 @@ inline ReadTurnPlan plan_read_turn(size_t prompt_len,
             promoted_yoco = true;
         }
     }
+    // Wave S62-B (Item #10): Bound non-alone >=64K prefill burst to <=4096 tok (~220ms) so concurrent
+    // DSH decode agents never stall behind ultra-long ingests (solo `alone==true` returns early above!).
+    p.piece = strata::ds4::s62::apply_mixed_long_cap(p.piece, rem_toks, alone);
     const bool multi_chunk = prompt_chunk > 0 && p.piece > static_cast<size_t>(prompt_chunk);
     const bool long_rem = interleave_enabled && interleave_min_rem > 0 &&
                           rem_toks >= static_cast<size_t>(interleave_min_rem);

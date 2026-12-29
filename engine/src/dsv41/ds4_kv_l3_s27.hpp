@@ -24,6 +24,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace strata::ds4::s27 {
 
@@ -286,6 +290,20 @@ public:
             std::filesystem::remove(bp_tmp, ec);
             return false;
         }
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+        // Wave S62-C (Item #14): Avoid polluting Linux page cache with cold NVMe L3 KV checkpoints!
+        {
+            static const bool drop_pc = std::getenv("DS4_KV_L3_DONTNEED") == nullptr ||
+                                        std::atoi(std::getenv("DS4_KV_L3_DONTNEED")) != 0;
+            if (drop_pc) {
+                const int l3fd = ::open(bp.c_str(), O_RDONLY);
+                if (l3fd >= 0) {
+                    (void) ::posix_fadvise(l3fd, 0, 0, POSIX_FADV_DONTNEED);
+                    (void) ::close(l3fd);
+                }
+            }
+        }
+#endif
         if (!write_meta(mp_tmp.string(), identity, tokens, pics, cks, len)) {
             std::filesystem::remove(mp_tmp, ec);
             std::filesystem::remove(bp, ec);

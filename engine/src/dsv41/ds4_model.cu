@@ -48,6 +48,7 @@
 #include "ds4_s54_big_runset.hpp"
 #include "ds4_s55_big_runset2.hpp"
 #include "ds4_s59_l39_slice.hpp"
+#include "ds4_s62_local_kv_and_mixed.hpp"
 #include "ds4_model.hpp"
 #include "ds4_lane_wave.hpp"
 #include "ds4_pctree.hpp"
@@ -13026,6 +13027,22 @@ struct Model::Impl {
         if (di >= kv_vmm_devs.size()) return 0;
         KvVmmDevPool& dp = kv_vmm_devs[di];
         if (!dp.free_chunks.empty()) {
+            // Wave S62-A: Prefer local 900 GB/s HBM2 chunk over 150 GB/s NV6 peer chunk when both are free!
+            if (strata::ds4::s62::kv_local_first_enabled() && !dp.chunk_loc.empty() && di < devs.size()) {
+                const int local_id = devs[di].id;
+                const auto it_back = dp.chunk_loc.find(dp.free_chunks.back());
+                if (it_back != dp.chunk_loc.end() && it_back->second != local_id) {
+                    for (size_t idx = dp.free_chunks.size(); idx-- > 0;) {
+                        const auto it = dp.chunk_loc.find(dp.free_chunks[idx]);
+                        if (it != dp.chunk_loc.end() && it->second == local_id) {
+                            out_h = dp.free_chunks[idx];
+                            dp.free_chunks[idx] = dp.free_chunks.back();
+                            dp.free_chunks.pop_back();
+                            return 1;
+                        }
+                    }
+                }
+            }
             out_h = dp.free_chunks.back();
             dp.free_chunks.pop_back();
             return 1;
@@ -14576,7 +14593,10 @@ struct Model::Impl {
                     const double slack0 = (double) fr0 - (double) dev_reserve(di) - want0 - post0;
                     const double slack1 = (double) fr1 - (double) dev_reserve((size_t) peer_i) - want1;
                     strata::ds4::compute_twin_vmm_split(total_chunks, gran, slack0, slack1, n0, n1);
-                    const std::vector<uint8_t> ord = strata::ds4::build_interleaved_twin_order(n0, n1);
+                    const std::vector<uint8_t> ord =
+                        strata::ds4::s62::kv_local_first_enabled()
+                            ? strata::ds4::s62::build_local_first_twin_order(n0, n1)
+                            : strata::ds4::build_interleaved_twin_order(n0, n1);
                     for (size_t ci = 0; ci < total_chunks; ++ci) {
                         const int loc_id = (ord[ci] == 0u) ? d.id : dp.id;
                         CUmemAllocationProp cprop = prop;
