@@ -688,23 +688,39 @@ def _compile_char_class_re(marks: dict[str, str], *, include_esc: bool = False):
 
 class _MarkPlan:
     """Compiled first-char-grouped scan/replace + PUA unmark plan for a literal-tag map."""
-    __slots__ = ("tags", "order", "matcher", "sentinels", "marks_disjoint", "longest_first",
-                 "rev_marks", "unmark_re", "unmark_esc_re", "own_plan")
+    __slots__ = ("tags", "order", "matcher", "sentinels", "no_empty_keys", "marks_disjoint",
+                 "groups_overlap_free", "rev_marks", "unmark_re", "unmark_esc_re", "own_plan")
 
     def __init__(self, tags: dict[str, str]):
         self.tags = tags
         items = [(k, v) for k, v in tags.items() if k]
         self.order = {k: i for i, (k, _) in enumerate(items)}
-        self.longest_first = all(len(items[i][0]) >= len(items[i + 1][0]) for i in range(len(items) - 1))
+        self.no_empty_keys = len(items) == len(tags)
         self.matcher = _tag_matcher(tags)
         vals = list(tags.values())
         self.sentinels = frozenset(vals)
-        key_chars = set("".join(k for k, _ in items)) if all(len(m) == 1 for m in vals) else None
-        if key_chars is not None:
-            self.marks_disjoint = not any(m and m in key_chars for m in vals)
+        if all(len(m) == 1 for m in vals):
+            key_chars = set("".join(k for k, _ in items))
+            self.marks_disjoint = not any(m in key_chars for m in vals)
         else:
-            joined = "\x00".join(k for k, _ in items)
-            self.marks_disjoint = not any(m and m in joined for m in vals)
+            self.marks_disjoint = False
+        by_ch: dict[str, list[str]] = {}
+        for k, _ in items:
+            by_ch.setdefault(k[0], []).append(k)
+        groups_ok = True
+        for ch, grp in by_ch.items():
+            if len(grp) <= 2:
+                continue
+            if any(ch in k[1:] for k in grp):
+                groups_ok = False
+                break
+            # Reject strict prefix pairs in a multi-tag group: an earlier longer tag from another
+            # group could consume the tail of the longer tag and expose its shorter prefix.
+            grp_sorted = sorted(grp)
+            if any(grp_sorted[i + 1].startswith(grp_sorted[i]) for i in range(len(grp_sorted) - 1)):
+                groups_ok = False
+                break
+        self.groups_overlap_free = groups_ok
         self.rev_marks = THINK_MARKS if tags is LITERAL_TAGS else {v: k for k, v in tags.items()}
         self.unmark_re = _compile_char_class_re(self.rev_marks, include_esc=False)
         self.unmark_esc_re = _compile_char_class_re(self.rev_marks, include_esc=True)
@@ -820,7 +836,7 @@ def _mark_str(text: str, plan: _MarkPlan, sentinels: frozenset[str] | None = Non
         text = _escape_sentinels(text, sentinels, sentinel_re)
     if not plan.tags:
         return text
-    if not _s69_serve_fast() or not plan.marks_disjoint or not plan.longest_first:
+    if not _s69_serve_fast() or not plan.no_empty_keys or not plan.marks_disjoint or not plan.groups_overlap_free:
         for tag, mark in plan.tags.items():
             text = text.replace(tag, mark)
         return text

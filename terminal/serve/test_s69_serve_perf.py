@@ -169,6 +169,58 @@ class TestS69MarkUnmarkParity(unittest.TestCase):
             for sample in ("abc", "<ab> <a", "<xy> <x"):
                 self.assertEqual(frontend._mark(sample, custom), _legacy_mark(sample, custom), (custom, sample))
 
+    def test_overlapping_group_tags_prefix_pairs_and_empty_marks_match_legacy(self):
+        # 1. Real DS4.1-like 1,242-tag set and LITERAL_TAGS keep the fast path enabled.
+        for fast_tags in (frontend.LITERAL_TAGS, _build_1242_dsv41_like_tags()):
+            plan = frontend._mark_plan(fast_tags)
+            self.assertTrue(plan.no_empty_keys)
+            self.assertTrue(plan.marks_disjoint)
+            self.assertTrue(plan.groups_overlap_free)
+
+        # 2. Multi-tag group (>=3) with inner first-char (`ch in k[1:]`, e.g. `|foo|bar_long|`):
+        #    pat.finditer would consume the inner `|` inside `|foo|` and miss `|bar_long|`.
+        inner_items = [("|bar_long|", "\ue001"), ("|foo|", "\ue002")] + [
+            (f"|t{i:02d}|", chr(0xE010 + i)) for i in range(20)
+        ]
+        inner_tags = dict(sorted(inner_items, key=lambda kv: -len(kv[0])))
+        self.assertFalse(frontend._mark_plan(inner_tags).groups_overlap_free)
+        text_inner = "|foo|bar_long|"
+        with mock.patch.dict(os.environ, {"STRATA_S69_SERVE_FAST": "1"}):
+            fast_inner = frontend._mark(text_inner, inner_tags)
+        with mock.patch.dict(os.environ, {"STRATA_S69_SERVE_FAST": "0"}):
+            leg_inner = frontend._mark(text_inner, inner_tags)
+        self.assertEqual(fast_inner, "|foo\ue001")
+        self.assertEqual(fast_inner, leg_inner)
+        self.assertEqual(frontend.unmark_think_literals(fast_inner, inner_tags)[0], text_inner)
+
+        # 3. Multi-tag group (>=3) with strict prefix pair exposed by another group's longer tag.
+        prefix_items = [
+            ("XYZ_SUPER_LONG", "\ue001"),
+            ("<abcXYZ", "\ue002"),
+            ("<p0>", "\ue003"),
+            ("<p1>", "\ue004"),
+            ("<ab", "\ue005"),
+        ]
+        prefix_tags = dict(sorted(prefix_items, key=lambda kv: -len(kv[0])))
+        self.assertFalse(frontend._mark_plan(prefix_tags).groups_overlap_free)
+        text_prefix = "<abcXYZ_SUPER_LONG"
+        with mock.patch.dict(os.environ, {"STRATA_S69_SERVE_FAST": "1"}):
+            fast_prefix = frontend._mark(text_prefix, prefix_tags)
+        with mock.patch.dict(os.environ, {"STRATA_S69_SERVE_FAST": "0"}):
+            leg_prefix = frontend._mark(text_prefix, prefix_tags)
+        self.assertEqual(fast_prefix, "\ue005c\ue001")
+        self.assertEqual(fast_prefix, leg_prefix)
+
+        # 4. Empty mark replacement can concatenate surrounding text into another tag.
+        empty_mark_tags = {"<ab>": "", "<xy>": "\ue001", "<p0>": "\ue002", "<p1>": "\ue003"}
+        self.assertFalse(frontend._mark_plan(empty_mark_tags).marks_disjoint)
+        with mock.patch.dict(os.environ, {"STRATA_S69_SERVE_FAST": "1"}):
+            fast_empty = frontend._mark("<x<ab>y>", empty_mark_tags)
+        with mock.patch.dict(os.environ, {"STRATA_S69_SERVE_FAST": "0"}):
+            leg_empty = frontend._mark("<x<ab>y>", empty_mark_tags)
+        self.assertEqual(fast_empty, "\ue001")
+        self.assertEqual(fast_empty, leg_empty)
+
 
 class TestS69HistoryToolsLazy(unittest.TestCase):
     """Bit-exact parity and lazy deferral in `_history_call_names` / `with_history_tools`."""
