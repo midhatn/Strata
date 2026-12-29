@@ -22,7 +22,7 @@ int main() {
     CHECK(prewarm_shape_fits(1280, 256, 6144, 6144, 25600), "sliced eg_wkv slab fits (15.7 MiB w, 26.2 MiB y)");
     CHECK(!prewarm_shape_fits(25600, 256, 6144, 6144, 25600), "unsliced 314 MiB full eg_wkv rejected (prevents 6/8-GPU OOM!)");
 
-    CHECK(q5k_swiglu_wmma_min_from_env(nullptr) == 32, "DS4_Q5K_SWIGLU_WMMA_MIN default=32");
+    CHECK(q5k_swiglu_wmma_min_from_env(nullptr) == 48, "DS4_Q5K_SWIGLU_WMMA_MIN default=48");
     CHECK(q5k_swiglu_wmma_min_from_env("48") == 48, "DS4_Q5K_SWIGLU_WMMA_MIN=48");
 
     if (g_fail == 0) {

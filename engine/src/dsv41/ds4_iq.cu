@@ -10,6 +10,7 @@
 #include "ds4_s47_multiword.hpp"
 #include "ds4_s48_woa_batch.hpp"
 #include "ds4_s52_lt_fullwarm.hpp"
+#include "ds4_s57_pigeonhole_grid.hpp"
 #include "ds4_sample_s36.hpp"
 #if defined(STRATA_METAL)
 #include <ds4_metal_host.h>
@@ -6500,7 +6501,9 @@ static void dispatch_bsoa_decode_t(const Args& a, int groups, int ne_max, int de
         }
         const FastDiv gx_div = make_fast_div(gx);
         if (!has_q8 || ne_max >= 4) {
-            const int gr_m8 = std::min(GU ? 320 : 400, std::max(1, max_g * gx));
+            // Wave S57-B: Pigeonhole upper bound on active groups with r>=4 (eliminates empty CTA dispatches at T=4..8!)
+            const int max_b2 = strata::ds4::s57::max_groups_with_min_rows(max_g, ne_max, 4, has_q8);
+            const int gr_m8 = std::min(GU ? 320 : 400, std::max(1, max_b2 * gx));
             if (a.h16_io)
                 strata_ds4_launch(iq_bsoa_skinny_m8_win_kernel<TY, GU, true>, (unsigned) gr_m8, 128, 0, s,
                                   a, bkt_list, buf + 2, buf + 6, max_g, gx_div);
@@ -6509,7 +6512,8 @@ static void dispatch_bsoa_decode_t(const Args& a, int groups, int ne_max, int de
                                   a, bkt_list, buf + 2, buf + 6, max_g, gx_div);
         }
         if (use_m16) {
-            const int gr_m16 = std::min(GU ? 240 : 320, std::max(1, max_g * gx));
+            const int max_b3 = strata::ds4::s57::max_groups_with_min_rows(max_g, ne_max, 9, has_q8);
+            const int gr_m16 = std::min(GU ? 240 : 320, std::max(1, max_b3 * gx));
             if (a.h16_io)
                 strata_ds4_launch(iq_bsoa_regdirect_win_kernel<TY, GU, true>, (unsigned) gr_m16, 128, 0, s,
                                   a, bkt_list, buf + 3, buf + 7, max_g, gx_div);
@@ -9306,8 +9310,8 @@ bool gemm_q5k_mma884(const uint8_t* w, size_t ld, int k, int n, int ncol,
     if (w == nullptr || xf == nullptr || xh_scratch == nullptr || y == nullptr) return false;
     if (k < 256 || (k & 255) != 0 || n <= 0 || ncol < mma884_min_m()) return false;
     if (((uintptr_t) w & 15u) != 0 || (ld & 15u) != 0 || ((uintptr_t) xh_scratch & 15u) != 0) return false;
-    // Wave S56-A: Honor DS4_Q5K_WMMA_MIN_T (24) instead of hardcoded ncol > 32!
-    if (ncol >= q5k_wmma_min_t() && q5k_wmma_enabled()) {
+    // Un-shadow bk128 WMMA strictly for ncol > 32 (T=24..32 is +8.5% faster on mma884 without 50%-empty BM=64 tiles!)
+    if (ncol > 32 && q5k_wmma_enabled()) {
         if (gemm_q5k_wmma(w, ld, k, n, ncol, xf, xf_cs, xh_scratch, xh_bytes, y, ycs, bias, alpha, reuse_xh, s))
             return true;
     }
@@ -9382,7 +9386,7 @@ bool gemm_q5k_batch(const Q5kBatchJob* jobs, int nj, int k, int ncol,
 
     // Align each slot to 16 bytes (8 halfs; k is a multiple of 256 so (size_t)nc*k is always multiple of 256 halfs!)
     const size_t xh_stride_all = (size_t) ncol * (size_t) k;
-    if (ncol >= q5k_wmma_min_t() && q5k_wmma_enabled() && (size_t) nu * xh_stride_all * sizeof(uint16_t) <= xh_bytes) {
+    if (ncol > 32 && q5k_wmma_enabled() && (size_t) nu * xh_stride_all * sizeof(uint16_t) <= xh_bytes) {
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && q5k_wmma::dev_ready(dev)) {
             __half* xh_base = reinterpret_cast<__half*>(xh_scratch);
@@ -9525,8 +9529,8 @@ bool gemm_q8_0_mma884(const uint8_t* w, size_t ld, int k, int n, int ncol,
     if (w == nullptr || xf == nullptr || xh_scratch == nullptr || y == nullptr) return false;
     if (k < 64 || (k & 63) != 0 || n <= 0 || ncol < mma884_min_m()) return false;
     if (((uintptr_t) w & 1u) != 0 || (ld & 1u) != 0 || ((uintptr_t) xh_scratch & 15u) != 0) return false;
-    // Wave S56-A: Honor DS4_Q5K_WMMA_MIN_T (24) for BM=64 BN=64 BK=128 Q8_0 WMMA (w/ sm70 Split-K!)
-    if (ncol >= q5k_wmma_min_t() && q5k_wmma_enabled() && (k & 127) == 0 && ((uintptr_t) w & 3u) == 0 && (ld & 3u) == 0 &&
+    // T > 32: single-pass BM=64 BN=64 BK=128 Q8_0 WMMA (T<=32 stays on faster mma884!)
+    if (ncol > 32 && q5k_wmma_enabled() && (k & 127) == 0 && ((uintptr_t) w & 3u) == 0 && (ld & 3u) == 0 &&
         (size_t) ncol * (size_t) k * sizeof(uint16_t) <= xh_bytes) {
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && q5k_wmma::dev_ready(dev)) {

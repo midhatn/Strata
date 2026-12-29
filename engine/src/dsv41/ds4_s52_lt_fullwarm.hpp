@@ -26,7 +26,7 @@ inline bool prewarm_shape_fits(int n, int rows, int k, int ldx, int ldy) noexcep
 }
 
 inline int q5k_swiglu_wmma_min_from_env(const char* env) noexcept {
-    if (env == nullptr || *env == '\0') return 32;   // Wave S56-A: proven +62.7 tok/s on 128-agent swarm!
+    if (env == nullptr || *env == '\0') return 48;   // Wave S57-A: optimal T=49..64 (2 full BM=32 waves, +62.7 tok/s!)
     const int v = std::atoi(env);
     return (v < 16) ? 16 : v;
 }
