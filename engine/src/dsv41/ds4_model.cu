@@ -57,6 +57,7 @@
 #include "ds4_s68_prefill.hpp"
 #include "ds4_s68_vmm_ckv.hpp"
 #include "ds4_s68_voltasm.hpp"
+#include "ds4_s69_shortdelta.hpp"
 #include "ds4_model.hpp"
 #include "ds4_lane_wave.hpp"
 #include "ds4_pctree.hpp"
@@ -16376,11 +16377,11 @@ struct Model::Impl {
     }
     // the state at pos as a restore point a request asked for (shared: the end of a shared start, given up last); one
     // at this position already is kept (it holds the same state), else the one mark_victim() picks makes room
-    void mark(bool shared) {
-        if (Check* c = mark_room(pos, shared)) snap_into(*c);
+    void mark(bool shared, bool preserve_shared = false) {
+        if (Check* c = mark_room(pos, shared, preserve_shared)) snap_into(*c);
     }
     // the restore point at position `at` to fill (nullptr: none kept, or one there already - in use again)
-    Check* mark_room(int64_t at, bool shared) {
+    Check* mark_room(int64_t at, bool shared, bool preserve_shared = false) {
         if (marks_cap() <= 0 || at <= 0) return nullptr;
         for (Check& x : mk)
             if (x.pos == at) {
@@ -16392,7 +16393,9 @@ struct Model::Impl {
         if ((int) k >= marks_cap()) {
             std::vector<MarkUse> u;
             for (const Check& x : mk) u.push_back({x.pos, x.shared, x.used});
-            k = (size_t) mark_victim(u);
+            const int vi = mark_victim(u, preserve_shared);
+            if (vi < 0) return nullptr;
+            k = (size_t) vi;
         } else
             mk.emplace_back();
         Check& c = mk[k];   // (one given up: its buffers taken over)
@@ -27735,6 +27738,20 @@ struct Model::Impl {
                 return true;
             }
         }
+        // Wave S69-J3: decompose short follow-up deltas (n <= 60) into warmed decode graph sizes {16, 8, 4, 1}
+        // when DS4_SHORT_DELTA_CHUNK=1 (default 0 for A/B; 0-ULP lossless, +0 B VRAM).
+        const auto sd_plan = strata::ds4::s69::plan_short_delta_chunks(
+            n, logits_rows, kWin, strata::ds4::s69::short_delta_max_n(),
+            strata::ds4::s69::short_delta_chunk_enabled(), !imgs.empty());
+        if (sd_plan.n_chunks > 0) {
+            int off = 0;
+            for (int ci = 0; ci < sd_plan.n_chunks; ++ci) {
+                const int T = sd_plan.lens[ci];
+                if (!forward(tokens + off, T, (off + T == n) ? logits_rows : 0, err)) return false;
+                off += T;
+            }
+            return true;
+        }
         for (int a = 0; a < n; a += kWin) {
             const int T = std::min(kWin, n - a);
             if (!forward(tokens + a, T, a + T == n ? logits_rows : 0, err)) return false;
@@ -35601,6 +35618,7 @@ int Model::verify_max() const { return p_->win_max(); }
 void Model::reset() { p_->reset(); }
 void Model::checkpoint(int slot) { p_->checkpoint(slot); }
 void Model::mark(bool shared) { p_->mark(shared); }
+void Model::mark_prompt_start() { p_->mark(false, /*preserve_shared=*/true); }
 int Model::marks_cap() const { return Impl::marks_cap(); }
 size_t Model::check_bytes() const { return p_->check_bytes(); }
 bool Model::restore(int64_t limit) { return p_->restore(limit); }

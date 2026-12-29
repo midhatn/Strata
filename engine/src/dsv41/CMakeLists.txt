@@ -794,6 +794,20 @@ if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s68_prefill_test.cpp")
   add_test(NAME ds4_s68_prefill_test COMMAND ds4_s68_prefill_test)
 endif()
 
+# Host Wave S69-C2/J3/E REST AdaptK, Short-Delta Chunking & O(N) LineFramer/Marks test (zero GPU required).
+if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s69_rest_shortdelta_test.cpp")
+  add_executable(ds4_s69_rest_shortdelta_test "${_dsv41_tests_dir}/ds4_s69_rest_shortdelta_test.cpp")
+  target_include_directories(ds4_s69_rest_shortdelta_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+  )
+  target_compile_features(ds4_s69_rest_shortdelta_test PRIVATE cxx_std_20)
+  if(MSVC)
+    target_compile_options(ds4_s69_rest_shortdelta_test PRIVATE /utf-8)
+  endif()
+  set_target_properties(ds4_s69_rest_shortdelta_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME ds4_s69_rest_shortdelta_test COMMAND ds4_s69_rest_shortdelta_test)
+endif()
+
 if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s65_engram_huge1g_budget_test.cpp")
   add_executable(ds4_s65_engram_huge1g_budget_test "${_dsv41_tests_dir}/ds4_s65_engram_huge1g_budget_test.cpp")
   target_include_directories(ds4_s65_engram_huge1g_budget_test PRIVATE

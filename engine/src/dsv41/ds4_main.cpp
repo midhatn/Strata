@@ -44,6 +44,7 @@
 #include "ds4_s68_prefill.hpp"
 #include "ds4_pipe_s17.cuh"
 #include "ds4_rest_sa.hpp"
+#include "ds4_s69_shortdelta.hpp"
 #include "ds4_experts_rule.hpp"
 #include "ds4_os.hpp"
 #include "strata/platform/io_priority.hpp"
@@ -168,29 +169,20 @@ struct Lines {
     }
     void start() {
         std::thread([this] {
-            std::string l, buf;
-            char chunk[4096];
+            std::string l;
+            strata::ds4::s69::LineFramer framer;
+            std::vector<char> chunk(65536);
             auto getline_fd = [&](std::string& out) -> bool {
                 for (;;) {
-                    const size_t nlpos = buf.find('\n');
-                    if (nlpos != std::string::npos) {
-                        out.assign(buf, 0, nlpos);
-                        buf.erase(0, nlpos + 1);
-                        return true;
-                    }
+                    if (framer.pop_line(out)) return true;
 #if defined(_WIN32)
-                    const int n = _read(0, chunk, (unsigned) sizeof chunk);
+                    const int n = _read(0, chunk.data(), (unsigned) chunk.size());
 #else
-                    const ssize_t n = ::read(0, chunk, sizeof chunk);
+                    const ssize_t n = ::read(0, chunk.data(), chunk.size());
                     if (n < 0 && errno == EINTR) continue;
 #endif
-                    if (n <= 0) {
-                        if (buf.empty()) return false;
-                        out.swap(buf);
-                        buf.clear();
-                        return true;
-                    }
-                    buf.append(chunk, (size_t) n);
+                    if (n <= 0) return framer.flush_eof(out);
+                    framer.append(chunk.data(), (size_t) n);
                 }
             };
             while (getline_fd(l)) {
@@ -1722,6 +1714,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             else m.reset();
         }
         if ((took && !restored_with_pics) || from == 0) held.clear();
+        else held.erase(std::remove_if(held.begin(), held.end(),
+                                       [from](const Pic& q) { return (size_t) q.start + q.len > from; }),
+                        held.end());
         if (took || !continued || from == 0) g_suffix.reset_seq(m.seq_count() > 0 ? m.seq_bound() : 0);
         std::string err;
         bool ok = true;
@@ -1821,6 +1816,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // conversation up to it
         if (from > 0 && from < total) m.checkpoint(1);
         if (!cuts.empty() && cuts[0].pos == (int64_t) from) m.mark(cuts[next_cut++].shared);   // (the state as it is)
+        else if (from > 0 && from < total && m.marks_cap() > 0) m.mark_prompt_start();
         P.from = from;
         P.done = from;
         P.next_pp = from + 64;
@@ -2443,6 +2439,32 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                         }
                     } else if (hin[(size_t) i].want_spec && hin[(size_t) i].raw_room > 1) {
                         ++a_s35.steps_since_spec;
+                    }
+                }
+                // Wave S69-C2: Short-match HiPrec-B/C REST fallback (m=4..9 -> K=1..2) strictly on non-DSpark
+                // slots (never preempts DSpark at B=1..8), bounded by remaining verify row budget.
+                if (g_rest.cfg.enabled && g_rest.cfg.adapt_k > 0) {
+                    int used_rows = 0;
+                    for (int i = 0; i < nn; ++i) {
+                        if (rest_hit[(size_t) i]) used_rows += 1 + (int) pg.drafts[(size_t) i].size();
+                        else if (pg.tried[(size_t) i]) used_rows += 1 + k_cap[(size_t) i];
+                        else used_rows += 1;
+                    }
+                    int rem_budget = std::max(0, hres.eff_budget - used_rows);
+                    for (int i = 0; i < nn && rem_budget > 0; ++i) {
+                        if (!hin[(size_t) i].want_spec || hin[(size_t) i].raw_room <= 1) continue;
+                        if (rest_hit[(size_t) i] || pg.tried[(size_t) i] || k_cap[(size_t) i] > 0) continue;
+                        if (!rest_only_batch && hres.use_dspark[(size_t) i]) continue;
+                        const int rmax_s = std::min({hin[(size_t) i].raw_room, 1 + rem_budget, vmax});
+                        if (rmax_s < 2) continue;
+                        Act& a_fb = *pg.acts[(size_t) i];
+                        if (g_rest.propose_non_dspark(m.seq_tokens(a_fb.seq), a_fb.tok, rmax_s, pg.drafts[(size_t) i]) > 0) {
+                            const int dk = (int) pg.drafts[(size_t) i].size();
+                            rest_hit[(size_t) i] = 1;
+                            k_cap[(size_t) i] = dk;
+                            rooms[(size_t) i] = 1 + dk;
+                            rem_budget -= dk;
+                        }
                     }
                 }
             } else if ((spipe_adapt || sp_s17.fixed_k > 0 || rest_only_batch) && !group_nospec) {

@@ -125,9 +125,9 @@ struct MarkUse {
 };
 
 // the restore point that gives way to a new one when a conversation holds its cap: the least recently used of those
-// that are not a shared start, else the least recently used; -1: none held
-inline int mark_victim(const std::vector<MarkUse>& v) {
-    for (int pass = 0; pass < 2; ++pass) {
+// that are not a shared start, else the least recently used (unless preserve_shared=true); -1: none held/evictable
+inline int mark_victim(const std::vector<MarkUse>& v, bool preserve_shared = false) {
+    for (int pass = 0; pass < (preserve_shared ? 1 : 2); ++pass) {
         int b = -1;
         for (size_t i = 0; i < v.size(); ++i)
             if ((pass == 1 || !v[i].shared) && (b < 0 || v[i].used < v[(size_t) b].used)) b = (int) i;

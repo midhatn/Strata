@@ -30,6 +30,7 @@ struct RestConfig {
     bool copy_window = false;       // DS4_REST_COPY_WINDOW (opt-in 0 default; 1 widens single-slot K on long matches)
     int copy_window_min_match = 32; // DS4_REST_COPY_WINDOW_MIN_MATCH (>= 32-tok suffix match triggers wide copy window)
     int copy_window_max = 48;       // DS4_REST_COPY_WINDOW_MAX (bounded by room-1 and verify_max()-1)
+    int adapt_k = 0;                // DS4_REST_ADAPT_K (0=legacy off, 1=HiPrec-B, 2=HiPrec-C)
     std::string corpus_path;   // Optional binary int32 token corpus path (DS4_REST_CORPUS)
 
     static RestConfig from_env() {
@@ -49,6 +50,7 @@ struct RestConfig {
         c.copy_window = env_int("DS4_REST_COPY_WINDOW", 0) != 0;
         c.copy_window_min_match = std::clamp(env_int("DS4_REST_COPY_WINDOW_MIN_MATCH", 32), c.min_match, 64);
         c.copy_window_max = std::clamp(env_int("DS4_REST_COPY_WINDOW_MAX", 48), c.max_draft, 63);
+        c.adapt_k = std::clamp(env_int("DS4_REST_ADAPT_K", 0), 0, 2);
         if (const char* p = std::getenv("DS4_REST_CORPUS"); p != nullptr && *p) {
             c.corpus_path = p;
             if (std::getenv("DS4_REST") == nullptr) c.enabled = true;
@@ -56,6 +58,39 @@ struct RestConfig {
         return c;
     }
 };
+
+// Cleanroom Wave S69-C2: Match-length-adaptive K(match_len) policy (DS4_REST_ADAPT_K=0|1|2).
+//   mode 0: legacy fixed base_cap (or cw_cap when copy_window triggers).
+//   mode 1 (HiPrec-B): m=6..9 -> 2, m=10..15 -> 3, m=16..31 -> 6, m>=32 -> base_cap (or cw_cap).
+//   mode 2 (HiPrec-C): m=4..5 -> 1, m=6..9 -> 2, m=10..15 -> 4, m=16..31 -> 8, m>=32 -> base_cap (or cw_cap).
+inline int rest_short_min_match(int adapt_k) noexcept {
+    if (adapt_k == 1) return 6;
+    if (adapt_k == 2) return 4;
+    return 0;
+}
+
+inline int rest_adapt_k_limit(int match_len, int base_cap, int cw_cap, bool cw_active,
+                              int cw_min_match, int adapt_k) noexcept {
+    if (base_cap <= 0) return 0;
+    if (adapt_k <= 0) {
+        return (cw_active && match_len >= cw_min_match) ? cw_cap : base_cap;
+    }
+    if (match_len >= 32) {
+        return (cw_active && match_len >= cw_min_match) ? cw_cap : base_cap;
+    }
+    if (adapt_k == 1) {
+        if (match_len >= 16) return std::min(base_cap, 6);
+        if (match_len >= 10) return std::min(base_cap, 3);
+        if (match_len >= 6) return std::min(base_cap, 2);
+        return 0;
+    }
+    // adapt_k == 2 (HiPrec-C)
+    if (match_len >= 16) return std::min(base_cap, 8);
+    if (match_len >= 10) return std::min(base_cap, 4);
+    if (match_len >= 6) return std::min(base_cap, 2);
+    if (match_len >= 4) return std::min(base_cap, 1);
+    return 0;
+}
 
 // Reversed-suffix array over a static workspace token corpus for O(log N) longest-suffix matching.
 // Each SA entry stores position `p` in `toks` ordered lexicographically by the REVERSED prefix
@@ -208,9 +243,14 @@ public:
         const size_t avail = toks_.size() - (size_t) best_p - 1;
         const int take = (int) std::min<size_t>((size_t) max_draft, avail);
         if (take < 1) return 0;
-        out.resize((size_t) take);
-        for (int i = 0; i < take; ++i) out[(size_t) i] = (int) toks_[best_p + 1u + (uint32_t) i];
-        return best_m;
+        out.clear();
+        out.reserve((size_t) take);
+        for (int i = 0; i < take; ++i) {
+            const int32_t nt = toks_[best_p + 1u + (uint32_t) i];
+            if (nt < 0) break;  // stop at corpus file-break sentinel
+            out.push_back((int) nt);
+        }
+        return out.empty() ? 0 : best_m;
     }
 
 private:
@@ -341,8 +381,8 @@ public:
         cross_pool.init((size_t) cfg.ring_cap);
         if (!cfg.corpus_path.empty()) {
             if (static_sa.load_binary_file(cfg.corpus_path, (size_t) cfg.max_corpus)) {
-                std::fprintf(stderr, "ds4: DS4_REST=1 loaded Tier-1 workspace SA (%zu tokens, %.1f MB RAM)\n",
-                             static_sa.size(), (double) static_sa.size() * 8.0 / 1e6);
+                std::fprintf(stderr, "ds4: DS4_REST=1 loaded Tier-1 workspace SA (%zu tokens, %.1f MB RAM, adapt_k=%d)\n",
+                             static_sa.size(), (double) static_sa.size() * 8.0 / 1e6, cfg.adapt_k);
             } else {
                 std::fprintf(stderr, "ds4: DS4_REST: failed to load corpus '%s'\n", cfg.corpus_path.c_str());
             }
@@ -374,15 +414,43 @@ public:
     }
 
     // Propose lossless continuation drafts for conversation ending at (hist, last_tok).
-    // Returns matched tier (1, 2, or 3) and populates `out` (>= min_draft tokens), or 0 on miss.
+    // Returns matched tier (1, 2, or 3) and populates `out`, or 0 on miss.
+    // Primary call enforces cfg.min_match (never preempts DSpark on short m=4..9 matches).
     int propose(const std::vector<int32_t>& hist, int32_t last_tok, int room, std::vector<int>& out,
                 int* out_match_len = nullptr, bool allow_copy_window = false) {
+        const int base_cap = std::min(std::max(0, room - 1), cfg.max_draft);
+        const int eff_min_draft = (cfg.adapt_k > 0)
+            ? std::min(cfg.min_draft, std::max(1, rest_adapt_k_limit(cfg.min_match, base_cap, base_cap, false,
+                                                                     cfg.copy_window_min_match, cfg.adapt_k)))
+            : cfg.min_draft;
+        return propose_impl(hist, last_tok, room, out, out_match_len, allow_copy_window,
+                            cfg.min_match, eff_min_draft, /*count_query=*/true);
+    }
+
+    // Wave S69-C2: Short-match (m=6..9 mode 1 / m=4..9 mode 2 -> K=1..2) fallback strictly for
+    // non-DSpark slots (use_dspark == false) when DS4_REST_ADAPT_K=1|2.
+    int propose_non_dspark(const std::vector<int32_t>& hist, int32_t last_tok, int room, std::vector<int>& out,
+                           int* out_match_len = nullptr) {
         out.clear();
         if (out_match_len != nullptr) *out_match_len = 0;
-        if (!cfg.enabled || room <= 2 || hist.size() < (size_t) std::max(3, cfg.min_match - 1)) return 0;
-        ++queries;
+        if (!cfg.enabled || cfg.adapt_k <= 0 || room < 2) return 0;
+        const int short_mm = rest_short_min_match(cfg.adapt_k);
+        if (short_mm <= 0) return 0;
+        return propose_impl(hist, last_tok, room, out, out_match_len, /*allow_copy_window=*/false,
+                            short_mm, /*eff_min_draft=*/1, /*count_query=*/false);
+    }
+
+private:
+    int propose_impl(const std::vector<int32_t>& hist, int32_t last_tok, int room, std::vector<int>& out,
+                     int* out_match_len, bool allow_copy_window,
+                     int eff_min_match, int eff_min_draft, bool count_query) {
+        out.clear();
+        if (out_match_len != nullptr) *out_match_len = 0;
+        const int min_room = (cfg.adapt_k > 0) ? (1 + eff_min_draft) : 3;
+        if (!cfg.enabled || room < min_room || hist.size() < (size_t) std::max(3, eff_min_match - 1)) return 0;
+        if (count_query) ++queries;
         const int base_cap = std::min(room - 1, cfg.max_draft);
-        if (base_cap < cfg.min_draft) return 0;
+        if (base_cap < eff_min_draft) return 0;
         const bool cw_active = allow_copy_window && cfg.copy_window;
         const int cap = cw_active ? std::min(room - 1, std::max(cfg.max_draft, cfg.copy_window_max)) : base_cap;
         const int early_match = std::max(32, cw_active ? cfg.copy_window_min_match : 32);
@@ -392,7 +460,7 @@ public:
         std::vector<int> cand;
 
         // Tier 3: Per-conversation exact self-history longest suffix (fast reverse scan on tail <= 32K)
-        if (cfg.self_history && hist.size() >= (size_t) cfg.min_match + 4) {
+        if (cfg.self_history && hist.size() >= (size_t) eff_min_match + 4) {
             const size_t hlen = hist.size();
             const size_t scan_lo = hlen > 32768 ? (hlen - 32768) : 0;
             const int32_t p1 = hist[hlen - 1], p2 = hist[hlen - 2], p3 = hist[hlen - 3];
@@ -410,9 +478,9 @@ public:
                     }
                 }
             }
-            if (bm >= cfg.min_match) {
+            if (bm >= eff_min_match) {
                 const int avail = (int) std::min<size_t>((size_t) cap, hlen - 1 - bp);
-                if (avail >= cfg.min_draft) {
+                if (avail >= eff_min_draft) {
                     best_tier = 3;
                     best_match = bm;
                     out.resize((size_t) avail);
@@ -424,8 +492,8 @@ public:
         // Tier 2: Live Cross-Agent Rolling Pool
         if (cfg.cross_agent && best_match < early_match) {
             cand.clear();
-            const int m2 = cross_pool.query(hist.data(), hist.size(), last_tok, cfg.min_match, cap, cand);
-            if (m2 > best_match && (int) cand.size() >= cfg.min_draft) {
+            const int m2 = cross_pool.query(hist.data(), hist.size(), last_tok, eff_min_match, cap, cand);
+            if (m2 > best_match && (int) cand.size() >= eff_min_draft) {
                 best_tier = 2;
                 best_match = m2;
                 out = std::move(cand);
@@ -435,8 +503,8 @@ public:
         // Tier 1: Static Workspace Suffix Array
         if (!static_sa.empty() && best_match < early_match) {
             cand.clear();
-            const int m1 = static_sa.query(hist.data(), hist.size(), last_tok, cfg.min_match, cap, cand);
-            if (m1 > best_match && (int) cand.size() >= cfg.min_draft) {
+            const int m1 = static_sa.query(hist.data(), hist.size(), last_tok, eff_min_match, cap, cand);
+            if (m1 > best_match && (int) cand.size() >= eff_min_draft) {
                 best_tier = 1;
                 best_match = m1;
                 out = std::move(cand);
@@ -444,7 +512,12 @@ public:
         }
 
         if (best_tier > 0) {
-            const int eff_cap = (cw_active && best_match >= cfg.copy_window_min_match) ? cap : base_cap;
+            const int eff_cap = rest_adapt_k_limit(best_match, base_cap, cap, cw_active,
+                                                   cfg.copy_window_min_match, cfg.adapt_k);
+            if (eff_cap < eff_min_draft) {
+                out.clear();
+                return 0;
+            }
             if ((int) out.size() > eff_cap) out.resize((size_t) eff_cap);
         }
         if (best_tier == 1) ++hits_t1;
@@ -453,6 +526,8 @@ public:
         if (out_match_len != nullptr) *out_match_len = best_match;
         return best_tier;
     }
+
+public:
 
     void record(int off, int acc) {
         offered += (uint64_t) std::max(0, off);
