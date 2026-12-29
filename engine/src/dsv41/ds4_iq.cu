@@ -7,6 +7,7 @@
 #include "ds4_iq.cuh"
 #include "ds4_bsoa_s43.hpp"
 #include "ds4_s46_bsoa_shadow.hpp"
+#include "ds4_s47_multiword.hpp"
 #include "ds4_sample_s36.hpp"
 #if defined(STRATA_METAL)
 #include <ds4_metal_host.h>
@@ -4159,7 +4160,7 @@ __device__ __forceinline__ int fast_div_u32(int n_in, const FastDiv& f) {
 // Pure-VRAM tile builder for Block-SoA prefill: 4-bucket routing (BM=64 OCC=3 for r>32 when o64>=0, else BM=32 OCC=4;
 // remainder <=8 -> skinny_m8, 9..16 -> BM=16, 17..32 -> BM=32, 33..64 -> BM=64).
 __global__ void build_v100_bsoa_tiles_kernel(const int* __restrict__ bounds, int n_exp, int skip_le, int skip_ge,
-                                             int2* __restrict__ out, int o8, int o16, int o32, int o64) {
+                                             int2* __restrict__ out, int o8, int o16, int o32, int o64, int bm64_min) {
     if (threadIdx.x != 0) return;
     for (int e = 0; e < n_exp; ++e) {
         const int r = bounds[e + 1] - bounds[e];
@@ -4172,7 +4173,13 @@ __global__ void build_v100_bsoa_tiles_kernel(const int* __restrict__ bounds, int
                 if (rem <= 8) out[o8++] = make_int2(e, off);
                 else if (rem <= 16) out[o16++] = make_int2(e, off);
                 else if (rem <= 32) out[o32++] = make_int2(e, off);
-                else out[o64++] = make_int2(e, off);
+                else if (rem <= bm64_min) {
+                    out[o32++] = make_int2(e, off);
+                    const int r2 = rem - 32;
+                    if (r2 <= 8) out[o8++] = make_int2(e, off + 32);
+                    else if (r2 <= 16) out[o16++] = make_int2(e, off + 32);
+                    else out[o32++] = make_int2(e, off + 32);
+                } else out[o64++] = make_int2(e, off);
             }
         } else {
             for (; off + 32 <= r; off += 32) out[o32++] = make_int2(e, off);
@@ -5711,6 +5718,7 @@ static bool dispatch_bsoa_set(const SetArgs& a, cudaStream_t s, int dev, const i
     const int n_out = GU ? a.n_ff : a.n_embd;
     const int gx = (n_out + (GU ? 63 : 127)) / (GU ? 64 : 128);
     const bool use_bm64 = bsoa_bm64_enabled();
+    const int bm64_min = strata::ds4::s47::bsoa_bm64_min();
     if (h_bounds != nullptr) {
         int n8 = 0, n16 = 0, n32 = 0, n64 = 0;
         for (int e = 0; e < a.n_exp; ++e) {
@@ -5723,7 +5731,13 @@ static bool dispatch_bsoa_set(const SetArgs& a, cudaStream_t s, int dev, const i
                     if (rem <= 8) ++n8;
                     else if (rem <= 16) ++n16;
                     else if (rem <= 32) ++n32;
-                    else ++n64;
+                    else if (rem <= bm64_min) {
+                        ++n32;
+                        const int r2 = rem - 32;
+                        if (r2 <= 8) ++n8;
+                        else if (r2 <= 16) ++n16;
+                        else ++n32;
+                    } else ++n64;
                 }
             } else {
                 n32 += (r >> 5);
@@ -5743,7 +5757,7 @@ static bool dispatch_bsoa_set(const SetArgs& a, cudaStream_t s, int dev, const i
             int2* dt = ds.d_ring + (size_t) sl * kMaxTiles;
             strata_ds4_launch(build_v100_bsoa_tiles_kernel, dim3(1u), 32u, 0, s,
                               a.bounds, a.n_exp, a.skip_le, a.skip_ge, dt,
-                              0, n8, n8 + n16, use_bm64 ? (n8 + n16 + n32) : -1);
+                              0, n8, n8 + n16, use_bm64 ? (n8 + n16 + n32) : -1, bm64_min);
             if (n8 > 0)
                 strata_ds4_launch(iq_bsoa_skinny_m8_set_kernel<TY, GU>, dim3((unsigned) gx, (unsigned) n8), 128, 0, s, a, dt);
             if (n16 > 0)
@@ -8347,29 +8361,81 @@ q5k_mma884_kernel(const uint8_t* __restrict__ w, size_t ld, const __half* __rest
             const int sb = pair * 2 + sb_off;
             int isc, imn;
             q5k_hdr_sc_min(hdr, sb, isc, imn);
-            const __half2 hsf = __float2half2_rn(__fmul_rn(d, (float) isc));
-            const __half2 hmf = __float2half2_rn(-__fmul_rn(dmin, (float) imn));
             const uint4 qv = ld_cs_u4(reinterpret_cast<const uint4*>(qs + pair * 32));
             const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
             uint32_t wreg[8];
+            if constexpr (TG == 1) {
+                // Wave S47-B (Khattak & Mikaitis 2026 [3830409.pdf]): keep exact 5-bit int q in [0..31] unscaled
+                // in FP16 (0 __hfma2 in inner K-loop!), accumulate block-local c=0 in HMMA.884, then apply FP32
+                // sc=d*isc and -mn=-dmin*imn ONCE per 16-weight chunk via IEEE-754 RNE __fmaf_rn!
+                const float sc_own = __fmul_rn(d, (float) isc);
+                const float mn_own = -__fmul_rn(dmin, (float) imn);
+                const float sc0 = __shfl_sync(0xffffffffu, sc_own, strata::ds4::s46::mma884_scale_lane0(lane));
+                const float sc2 = __shfl_sync(0xffffffffu, sc_own, strata::ds4::s46::mma884_scale_lane2(lane));
+                const float mn0 = __shfl_sync(0xffffffffu, mn_own, strata::ds4::s46::mma884_scale_lane0(lane));
+                const float mn2 = __shfl_sync(0xffffffffu, mn_own, strata::ds4::s46::mma884_scale_lane2(lane));
 #pragma unroll
-            for (int g = 0; g < 4; ++g) {
-                const uint32_t q4 = ((qw[g] >> qsh) & 0x0f0f0f0fu) | (((hw[g] >> sb) & 0x01010101u) << 4);
-                const uint32_t u0 = __byte_perm(q4, c64, 0x5150u);
-                const uint32_t u1 = __byte_perm(q4, c64, 0x5352u);
-                const __half2 p0 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u0), h64), hsf, hmf);
-                const __half2 p1 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u1), h64), hsf, hmf);
-                wreg[2 * g + 0] = *reinterpret_cast<const uint32_t*>(&p0);
-                wreg[2 * g + 1] = *reinterpret_cast<const uint32_t*>(&p1);
-            }
+                for (int g = 0; g < 4; ++g) {
+                    const uint32_t q4 = ((qw[g] >> qsh) & 0x0f0f0f0fu) | (((hw[g] >> sb) & 0x01010101u) << 4);
+                    const uint32_t u0 = __byte_perm(q4, c64, 0x5150u);
+                    const uint32_t u1 = __byte_perm(q4, c64, 0x5352u);
+                    const __half2 p0 = __hsub2(*reinterpret_cast<const __half2*>(&u0), h64);
+                    const __half2 p1 = __hsub2(*reinterpret_cast<const __half2*>(&u1), h64);
+                    wreg[2 * g + 0] = *reinterpret_cast<const uint32_t*>(&p0);
+                    wreg[2 * g + 1] = *reinterpret_cast<const uint32_t*>(&p1);
+                }
+                const uint4 xa = __ldg(x_ptr[0] + 8 * win);
+                const uint4 xb = __ldg(x_ptr[0] + 8 * win + 1);
+                const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&xa.x));
+                const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&xa.y));
+                const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&xa.z));
+                const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&xa.w));
+                const float2 f4 = __half22float2(*reinterpret_cast<const __half2*>(&xb.x));
+                const float2 f5 = __half22float2(*reinterpret_cast<const __half2*>(&xb.y));
+                const float2 f6 = __half22float2(*reinterpret_cast<const __half2*>(&xb.z));
+                const float2 f7 = __half22float2(*reinterpret_cast<const __half2*>(&xb.w));
+                const float xsum_own = ((f0.x + f0.y) + (f1.x + f1.y)) + ((f2.x + f2.y) + (f3.x + f3.y)) +
+                                       ((f4.x + f4.y) + (f5.x + f5.y)) + ((f6.x + f6.y) + (f7.x + f7.y));
+                const float xs0 = __shfl_sync(0xffffffffu, xsum_own, strata::ds4::s47::mma884_tok_lane0(lane));
+                const float xs1 = __shfl_sync(0xffffffffu, xsum_own, strata::ds4::s47::mma884_tok_lane1(lane));
+                const float xs4 = __shfl_sync(0xffffffffu, xsum_own, strata::ds4::s47::mma884_tok_lane4(lane));
+                const float xs5 = __shfl_sync(0xffffffffu, xsum_own, strata::ds4::s47::mma884_tok_lane5(lane));
+                Acc8 bacc;
+                bacc.zero();
+                bacc.mma(wreg[0], wreg[1], xa.x, xa.y);
+                bacc.mma(wreg[2], wreg[3], xa.z, xa.w);
+                bacc.mma(wreg[4], wreg[5], xb.x, xb.y);
+                bacc.mma(wreg[6], wreg[7], xb.z, xb.w);
+                acc[0].v0 = __fmaf_rn(sc0, bacc.v0, __fmaf_rn(mn0, xs0, acc[0].v0));
+                acc[0].v1 = __fmaf_rn(sc0, bacc.v1, __fmaf_rn(mn0, xs1, acc[0].v1));
+                acc[0].v2 = __fmaf_rn(sc2, bacc.v2, __fmaf_rn(mn2, xs0, acc[0].v2));
+                acc[0].v3 = __fmaf_rn(sc2, bacc.v3, __fmaf_rn(mn2, xs1, acc[0].v3));
+                acc[0].v4 = __fmaf_rn(sc0, bacc.v4, __fmaf_rn(mn0, xs4, acc[0].v4));
+                acc[0].v5 = __fmaf_rn(sc0, bacc.v5, __fmaf_rn(mn0, xs5, acc[0].v5));
+                acc[0].v6 = __fmaf_rn(sc2, bacc.v6, __fmaf_rn(mn2, xs4, acc[0].v6));
+                acc[0].v7 = __fmaf_rn(sc2, bacc.v7, __fmaf_rn(mn2, xs5, acc[0].v7));
+            } else {
+                const __half2 hsf = __float2half2_rn(__fmul_rn(d, (float) isc));
+                const __half2 hmf = __float2half2_rn(-__fmul_rn(dmin, (float) imn));
 #pragma unroll
-            for (int tg = 0; tg < TG; ++tg) {
-                const uint4 xa = __ldg(x_ptr[tg] + 8 * win);
-                const uint4 xb = __ldg(x_ptr[tg] + 8 * win + 1);
-                acc[tg].mma(wreg[0], wreg[1], xa.x, xa.y);
-                acc[tg].mma(wreg[2], wreg[3], xa.z, xa.w);
-                acc[tg].mma(wreg[4], wreg[5], xb.x, xb.y);
-                acc[tg].mma(wreg[6], wreg[7], xb.z, xb.w);
+                for (int g = 0; g < 4; ++g) {
+                    const uint32_t q4 = ((qw[g] >> qsh) & 0x0f0f0f0fu) | (((hw[g] >> sb) & 0x01010101u) << 4);
+                    const uint32_t u0 = __byte_perm(q4, c64, 0x5150u);
+                    const uint32_t u1 = __byte_perm(q4, c64, 0x5352u);
+                    const __half2 p0 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u0), h64), hsf, hmf);
+                    const __half2 p1 = __hfma2(__hsub2(*reinterpret_cast<const __half2*>(&u1), h64), hsf, hmf);
+                    wreg[2 * g + 0] = *reinterpret_cast<const uint32_t*>(&p0);
+                    wreg[2 * g + 1] = *reinterpret_cast<const uint32_t*>(&p1);
+                }
+#pragma unroll
+                for (int tg = 0; tg < TG; ++tg) {
+                    const uint4 xa = __ldg(x_ptr[tg] + 8 * win);
+                    const uint4 xb = __ldg(x_ptr[tg] + 8 * win + 1);
+                    acc[tg].mma(wreg[0], wreg[1], xa.x, xa.y);
+                    acc[tg].mma(wreg[2], wreg[3], xa.z, xa.w);
+                    acc[tg].mma(wreg[4], wreg[5], xb.x, xb.y);
+                    acc[tg].mma(wreg[6], wreg[7], xb.z, xb.w);
+                }
             }
         }
     }

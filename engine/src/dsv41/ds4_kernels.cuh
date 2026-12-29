@@ -157,6 +157,12 @@ void gemv_f32(const float* W, const float* x, int n, int k, int T, float* y, int
 void gemv_bf16_f32(const uint16_t* W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s);
 /// Convert n BF16 elements (n % 4 == 0) to F32 (used to stage BF16 router weights into scratch for chunked cublasSgemm).
 void bf16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s);
+/// Wave S47-A: 128-bit vectorized BF16 -> FP16 conversion (mantissa-exact for all normal BF16 in [6.1e-5, 65504]).
+void bf16_to_f16(const uint16_t* src, uint16_t* dst, size_t n, cudaStream_t s);
+/// Wave S47-A: 128-bit float4 Mary & Mikaitis 2-word FP16 residual: x_lo[i] = fp16(x[i] - float(x_hi[i])).
+void f32_f16_residual_f4(const float* x, const uint16_t* x_hi, uint16_t* x_lo, size_t n, cudaStream_t s);
+/// Wave S47-A: 128-bit float4 Mary & Mikaitis 2-word FP16 split: hi = fp16(w), lo = fp16(w - float(hi)).
+void f32_split_2f16_f4(const float* w, uint16_t* w_hi, uint16_t* w_lo, size_t n, cudaStream_t s);
 
 /// The router, row t: scores = sqrt(softplus(logits[t])) (n experts, rows 1024 apart), the top `k` of scores + bias;
 /// weights from the unbiased scores, normalized to sum 1 (+1e-20) and times route_scale -> idx[t][i], w[t][i] (rows

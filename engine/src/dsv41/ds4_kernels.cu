@@ -1547,6 +1547,78 @@ __global__ void __launch_bounds__(kThreads) bf16_to_f32_kernel(const uint16_t* _
     }
 }
 
+// Wave S47-A: 128-bit vectorized BF16 -> FP16 (8 elements/thread via uint4 load/store).
+__global__ void __launch_bounds__(kThreads) bf16_to_f16_kernel(const uint16_t* __restrict__ src,
+                                                               uint16_t* __restrict__ dst, size_t n) {
+    const size_t n8 = n / 8;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n8; i += (size_t) gridDim.x * blockDim.x) {
+        const uint4 q = ((const uint4*) src)[i];
+        auto pack2 = [](uint32_t pair) -> uint32_t {
+            const float f0 = __uint_as_float(pair << 16);
+            const float f1 = __uint_as_float(pair & 0xffff0000u);
+            const __half2 h2 = __floats2half2_rn(f0, f1);
+            return *reinterpret_cast<const uint32_t*>(&h2);
+        };
+        ((uint4*) dst)[i] = make_uint4(pack2(q.x), pack2(q.y), pack2(q.z), pack2(q.w));
+    }
+    if (blockIdx.x == 0) {
+        const size_t base = n8 * 8 + threadIdx.x;
+        if (base < n) dst[base] = __half_as_ushort(__float2half_rn(__uint_as_float((uint32_t) src[base] << 16)));
+    }
+}
+
+// Wave S47-A: 128-bit float4 Mary & Mikaitis 2-word FP16 residual x_lo = fp16(x - float(x_hi)).
+__global__ void __launch_bounds__(kThreads) f32_f16_residual_f4_kernel(const float* __restrict__ x,
+                                                                       const uint16_t* __restrict__ x_hi,
+                                                                       uint16_t* __restrict__ x_lo, size_t n) {
+    const size_t n4 = n / 4;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (size_t) gridDim.x * blockDim.x) {
+        const float4 xv = ((const float4*) x)[i];
+        const uint2 hv = ((const uint2*) x_hi)[i];
+        const float2 h01 = __half22float2(*reinterpret_cast<const __half2*>(&hv.x));
+        const float2 h23 = __half22float2(*reinterpret_cast<const __half2*>(&hv.y));
+        const __half2 r01 = __floats2half2_rn(xv.x - h01.x, xv.y - h01.y);
+        const __half2 r23 = __floats2half2_rn(xv.z - h23.x, xv.w - h23.y);
+        ((uint2*) x_lo)[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&r01),
+                                        *reinterpret_cast<const uint32_t*>(&r23));
+    }
+    if (blockIdx.x == 0) {
+        const size_t base = n4 * 4 + threadIdx.x;
+        if (base < n) {
+            const float hi = __half2float(__ushort_as_half(x_hi[base]));
+            x_lo[base] = __half_as_ushort(__float2half_rn(x[base] - hi));
+        }
+    }
+}
+
+// Wave S47-A: 128-bit float4 Mary & Mikaitis 2-word FP16 split w -> (w_hi, w_lo).
+__global__ void __launch_bounds__(kThreads) f32_split_2f16_f4_kernel(const float* __restrict__ w,
+                                                                     uint16_t* __restrict__ w_hi,
+                                                                     uint16_t* __restrict__ w_lo, size_t n) {
+    const size_t n4 = n / 4;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (size_t) gridDim.x * blockDim.x) {
+        const float4 wv = ((const float4*) w)[i];
+        const __half2 hi01 = __floats2half2_rn(wv.x, wv.y);
+        const __half2 hi23 = __floats2half2_rn(wv.z, wv.w);
+        const float2 f01 = __half22float2(hi01);
+        const float2 f23 = __half22float2(hi23);
+        const __half2 lo01 = __floats2half2_rn(wv.x - f01.x, wv.y - f01.y);
+        const __half2 lo23 = __floats2half2_rn(wv.z - f23.x, wv.w - f23.y);
+        ((uint2*) w_hi)[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&hi01),
+                                        *reinterpret_cast<const uint32_t*>(&hi23));
+        ((uint2*) w_lo)[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&lo01),
+                                        *reinterpret_cast<const uint32_t*>(&lo23));
+    }
+    if (blockIdx.x == 0) {
+        const size_t base = n4 * 4 + threadIdx.x;
+        if (base < n) {
+            const __half h = __float2half_rn(w[base]);
+            w_hi[base] = __half_as_ushort(h);
+            w_lo[base] = __half_as_ushort(__float2half_rn(w[base] - __half2float(h)));
+        }
+    }
+}
+
 // ---------------------------------------------------------------- the router
 // A pick that never came out: every score left is NaN (the gate's input went non-finite), so nothing beat -FLT_MAX and the
 // index is still the 0x7fffffff it started as - and the next line read sc[0x7fffffff] (shared memory), then vram[0x7fffffff] /
@@ -6898,6 +6970,27 @@ void bf16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s) {
     const size_t n4 = n / 4;
     const int blocks = (int) std::max<size_t>(1, std::min<size_t>(4096, (n4 + kThreads - 1) / kThreads));
     strata_ds4_launch(bf16_to_f32_kernel, blocks, kThreads, 0, s, src, dst, n);
+}
+
+void bf16_to_f16(const uint16_t* src, uint16_t* dst, size_t n, cudaStream_t s) {
+    if (n == 0) return;
+    const size_t n8 = n / 8;
+    const int blocks = (int) std::max<size_t>(1, std::min<size_t>(4096, (n8 + kThreads - 1) / kThreads));
+    strata_ds4_launch(bf16_to_f16_kernel, blocks, kThreads, 0, s, src, dst, n);
+}
+
+void f32_f16_residual_f4(const float* x, const uint16_t* x_hi, uint16_t* x_lo, size_t n, cudaStream_t s) {
+    if (n == 0) return;
+    const size_t n4 = n / 4;
+    const int blocks = (int) std::max<size_t>(1, std::min<size_t>(4096, (n4 + kThreads - 1) / kThreads));
+    strata_ds4_launch(f32_f16_residual_f4_kernel, blocks, kThreads, 0, s, x, x_hi, x_lo, n);
+}
+
+void f32_split_2f16_f4(const float* w, uint16_t* w_hi, uint16_t* w_lo, size_t n, cudaStream_t s) {
+    if (n == 0) return;
+    const size_t n4 = n / 4;
+    const int blocks = (int) std::max<size_t>(1, std::min<size_t>(4096, (n4 + kThreads - 1) / kThreads));
+    strata_ds4_launch(f32_split_2f16_f4_kernel, blocks, kThreads, 0, s, w, w_hi, w_lo, n);
 }
 
 void route(const float* logits, const float* bias, int n, int k, int T, float route_scale, int* idx, float* w,

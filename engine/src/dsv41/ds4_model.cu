@@ -39,6 +39,7 @@
 #include "ds4_store_s26.hpp"
 #include "ds4_store_s45.hpp"
 #include "ds4_s46_bsoa_shadow.hpp"
+#include "ds4_s47_multiword.hpp"
 #include "ds4_model.hpp"
 #include "ds4_lane_wave.hpp"
 #include "ds4_pctree.hpp"
@@ -23979,7 +23980,57 @@ struct Model::Impl {
         const bool gate0_p = (nm == 2) && tp_gate0_grp(l.grp);
         if (!gate0_p || mi == 0) {
             static const bool router_cublas = std::getenv("DS4_ROUTER_CUBLAS") == nullptr || std::atoi(std::getenv("DS4_ROUTER_CUBLAS")) != 0;
-            if (router_cublas && T > 8 && c.blas != nullptr) {
+            const int rtc = strata::ds4::s47::router_tc_mode();
+            bool router_done = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            // Wave S47-A (Khattak & Mikaitis ACM TACO 2026 [3830409.pdf] Sec. 5 / Fig. 7):
+            // Mary & Mikaitis Double-Word FP16 on Volta HMMA.884 Tensor Cores (125/2 = 62.5 TFLOPS vs 15.7 TFLOPS FP32):
+            // BF16 weights have 8 mantissa bits -> 100% mantissa-exact in FP16; c.x16 already holds x_hi;
+            // dead c.y holds x_lo = fp16(x - x_hi) (0 B extra VRAM!) -> ~1e-7 FP32-grade exact top-8 routing!
+            if (router_cublas && rtc >= 1 && T > 8 && c.blas != nullptr && c.w16 != nullptr && c.x16 != nullptr) {
+                const size_t w_ne = (size_t) l.n_exp * (size_t) D;
+                const float one = 1.0f, zero = 0.0f;
+                if (l.gate_w_bf16 != nullptr && w_ne <= c.w16_elems) {
+                    bf16_to_f16(l.gate_w_bf16, c.w16, w_ne, s);
+                    if (cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, l.n_exp, T, D, &one,
+                                     c.w16, CUDA_R_16F, D, c.x16, CUDA_R_16F, D, &zero,
+                                     c.glog, CUDA_R_32F, 1024, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS) {
+                        if (rtc >= 2 && c.y != nullptr) {
+                            uint16_t* x_lo = reinterpret_cast<uint16_t*>(c.y);
+                            f32_f16_residual_f4(c.x, c.x16, x_lo, (size_t) T * (size_t) D, s);
+                            if (cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, l.n_exp, T, D, &one,
+                                             c.w16, CUDA_R_16F, D, x_lo, CUDA_R_16F, D, &one,
+                                             c.glog, CUDA_R_32F, 1024, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS)
+                                router_done = true;
+                        } else {
+                            router_done = true;
+                        }
+                    }
+                } else if (l.gate_w != nullptr && (rtc >= 2 ? (w_ne * 2 <= c.w16_elems) : (w_ne <= c.w16_elems))) {
+                    uint16_t* w_hi = c.w16;
+                    uint16_t* w_lo = c.w16 + w_ne;
+                    f32_split_2f16_f4(l.gate_w, w_hi, w_lo, w_ne, s);
+                    if (cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, l.n_exp, T, D, &one,
+                                     w_hi, CUDA_R_16F, D, c.x16, CUDA_R_16F, D, &zero,
+                                     c.glog, CUDA_R_32F, 1024, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS) {
+                        if (rtc >= 2 && c.y != nullptr) {
+                            uint16_t* x_lo = reinterpret_cast<uint16_t*>(c.y);
+                            f32_f16_residual_f4(c.x, c.x16, x_lo, (size_t) T * (size_t) D, s);
+                            if (cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, l.n_exp, T, D, &one,
+                                             w_hi, CUDA_R_16F, D, x_lo, CUDA_R_16F, D, &one,
+                                             c.glog, CUDA_R_32F, 1024, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS &&
+                                cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, l.n_exp, T, D, &one,
+                                             w_lo, CUDA_R_16F, D, c.x16, CUDA_R_16F, D, &one,
+                                             c.glog, CUDA_R_32F, 1024, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS)
+                                router_done = true;
+                        } else {
+                            router_done = true;
+                        }
+                    }
+                }
+            }
+#endif
+            if (!router_done && router_cublas && T > 8 && c.blas != nullptr) {
                 const float one = 1.0f, zero = 0.0f;
                 const float* gw = l.gate_w;
                 if (gw == nullptr && l.gate_w_bf16 != nullptr && c.w16 != nullptr && (size_t) l.n_exp * (size_t) D * 2 <= c.w16_elems) {
@@ -23989,7 +24040,7 @@ struct Model::Impl {
                 if (gw == nullptr ||
                     cublasSgemm(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, l.n_exp, T, D, &one, gw, D, c.x, D, &zero, c.glog, 1024) != CUBLAS_STATUS_SUCCESS)
                     run_gate(l, c.x, D, T, c.glog, s);
-            } else {
+            } else if (!router_done) {
                 run_gate(l, c.x, D, T, c.glog, s);   // (F32 x: the token path's bits)
             }
             for (int r0 = 0; r0 < T; r0 += kVlRows) {   // (route()'s image bits cover kVlRows rows a call)
