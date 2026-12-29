@@ -45,6 +45,7 @@
 #include "ds4_s50_concat_gemm.hpp"
 #include "ds4_s51_lt_prewarm.hpp"
 #include "ds4_s52_lt_fullwarm.hpp"
+#include "ds4_s54_big_runset.hpp"
 #include "ds4_model.hpp"
 #include "ds4_lane_wave.hpp"
 #include "ds4_pctree.hpp"
@@ -1050,6 +1051,8 @@ struct Chunk {
     size_t ffn_borrow_bytes = 0;
     uint8_t* attn_scratch = nullptr;
     size_t attn_scratch_bytes = 0, x_bytes = 0, y_bytes = 0, scores_bytes = 0;
+    uint8_t* ffn_runset_scratch = nullptr;   // Wave S54-A: dead part-1 slab (c.q .. c.scores) usable by run_set()!
+    size_t ffn_runset_bytes = 0;
     float *h = nullptr, *x = nullptr, *acc = nullptr, *qr = nullptr, *kvr = nullptr, *ckr = nullptr, *cgr = nullptr,
           *latent = nullptr, *ikr = nullptr, *q = nullptr, *o = nullptr, *oa = nullptr, *iq = nullptr, *iw = nullptr,
           *scores = nullptr, *bm = nullptr, *mix = nullptr, *a_pre = nullptr, *a_post = nullptr, *a_comb = nullptr,
@@ -7968,7 +7971,11 @@ struct Model::Impl {
                 put(c.oa16, A * OG * g.o_lora);
                 if (base != nullptr) { c.attn_scratch = base + attn_beg; c.attn_scratch_bytes = off - attn_beg; }
                 put(c.iq, AI * g.ix_heads * g.ix_hd), put(c.scores, AI * ss);
-                if (base != nullptr) c.scores_bytes = AI * ss * sizeof(float);
+                if (base != nullptr) {
+                    c.scores_bytes = AI * ss * sizeof(float);
+                    c.ffn_runset_scratch = base + attn_beg;
+                    c.ffn_runset_bytes = off - attn_beg;
+                }
                 put(c.bm, AI * bm_stride()), put(c.bounds, 2048), put(c.w16, c.w16_elems);
                 if (c.has_eg) put(c.eg_x, ES * cols * ehd), put(c.eg_x16, ES * cols * ehd), put(c.eg_kv, ES * (H + 1) * D);
             } else {
@@ -8857,7 +8864,8 @@ struct Model::Impl {
     }
     // h16[lr0 + r] = FP16 clamped SwiGLU of the expert's gate and up over x16[row_tok[row + r]], r < n
     bool fat_gate_up(Chunk& c, const x3::SetArgs& sa, const uint8_t* blob, int row, int n, int a, int D, int FF,
-                     cudaStream_t s, std::string& err) {
+                     cudaStream_t s, std::string& err, uint16_t* h16_dst = nullptr) {
+        uint16_t* h16_out = h16_dst != nullptr ? h16_dst : c.h16;
         const int tg = gg::expert_type(sa.lay, 0);
         if (!gg::iq::f16_rows(tg, blob + sa.lay.trellis[0], D, FF, c.fat_w, D, s, gg::is_bsoa_role(sa.lay, 0)) ||
             !gg::iq::f16_rows(tg, blob + sa.lay.trellis[1], D, FF, c.fat_w + (size_t) FF * D, D, s, gg::is_bsoa_role(sa.lay, 1))) {
@@ -8872,19 +8880,21 @@ struct Model::Impl {
                 err = "the busy experts' path: gate / up failed (" + err + ")";
                 return false;
             }
-            gg::iq::swiglu_f16(c.fat_gu, 2 * FF, np, FF, sa.limit, c.h16 + (size_t) (row - a + p0) * FF, FF, s);
+            gg::iq::swiglu_f16(c.fat_gu, 2 * FF, np, FF, sa.limit, h16_out + (size_t) (row - a + p0) * FF, FF, s);
         }
         return true;
     }
     // y[lr0 + r] = down(h16[lr0 + r]), r < n
     bool fat_down(Chunk& c, const x3::SetArgs& sa, const uint8_t* blob, int lr0, int n, int D, int FF, cudaStream_t s,
-                  std::string& err) {
+                  std::string& err, const uint16_t* h16_src = nullptr, float* y_dst = nullptr) {
+        const uint16_t* h16_in = h16_src != nullptr ? h16_src : c.h16;
+        float* y_out = y_dst != nullptr ? y_dst : c.y;
         if (!gg::iq::f16_rows(gg::expert_type(sa.lay, 2), blob + sa.lay.trellis[2], FF, D, c.fat_w, FF, s, gg::is_bsoa_role(sa.lay, 2))) {
             err = "the busy experts' path: down not decoded";
             return false;
         }
         const float one = 1.0f, zero = 0.0f;
-        if (!gemm_f16_ex(c, D, n, FF, one, c.fat_w, FF, c.h16 + (size_t) lr0 * FF, FF, zero, c.y + (size_t) lr0 * D, D, err)) {
+        if (!gemm_f16_ex(c, D, n, FF, one, c.fat_w, FF, h16_in + (size_t) lr0 * FF, FF, zero, y_out + (size_t) lr0 * D, D, err)) {
             err = "the busy experts' path: down failed (" + err + ")";
             return false;
         }
@@ -9782,9 +9792,25 @@ struct Model::Impl {
     bool run_set(Dev& d, Chunk& c, const Layer& l, const uint8_t* wbase, int wb0, size_t stride, const int* d_bounds,
                  const int* b, int i0, int i1, int T, std::string& err) {
         const int D = g.dim, FF = l.ffn;
+        // Wave S54-A: Expand run_set row cap from c.C (2048) to ~7,000+ rows using dead part-1 slab (0 B extra VRAM!).
+        int row_cap = c.C;
+        uint16_t* h16_use = c.h16;
+        float* y_use = c.y;
+#if !defined(STRATA_METAL)
+        if (strata::ds4::s54::runset_big_batch_enabled() && c.ffn_runset_scratch != nullptr &&
+            (b[i1] - b[i0]) > c.C) {
+            const auto bp = strata::ds4::s54::plan_runset_big_batch(
+                c.C, D, FF, 64, c.ffn_runset_bytes, (uintptr_t) c.ffn_runset_scratch);
+            if (bp.active) {
+                row_cap = bp.row_cap;
+                y_use = reinterpret_cast<float*>(c.ffn_runset_scratch + bp.y_off);
+                h16_use = reinterpret_cast<uint16_t*>(c.ffn_runset_scratch + bp.h16_off);
+            }
+        }
+#endif
         while (i0 < i1) {
             int j = i0 + 1;
-            while (j < i1 && b[j + 1] - b[i0] <= c.C) ++j;
+            while (j < i1 && b[j + 1] - b[i0] <= row_cap) ++j;
             const int a = b[i0], nrows = b[j] - a;
             int max_rows = 0;
             for (int i = i0; i < j; ++i) max_rows = std::max(max_rows, b[i + 1] - b[i]);
@@ -9860,21 +9886,21 @@ struct Model::Impl {
                     cudaEventRecord(ek.e0, d.st);
                 }
                 if (sa.lay.fmt == gg::kFmtMXFP4) {
-                    gg::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st, b + i0);
+                    gg::set_gate_up(sa, c.x, D, c.row_tok + a, h16_use, FF, d.st, b + i0);
                     for (const int i : fat_gu)
                         if (!fat_gate_up(c, sa, sa.wbase + (size_t) (i - i0) * stride, b[i], b[i + 1] - b[i], a, D, FF,
-                                         d.st, err))
+                                         d.st, err, h16_use))
                             return false;
                     if (ekp) cudaEventRecord(ek.e1, d.st);
-                    gg::set_down(sa_dn, c.h16, FF, c.y, D, d.st, b + i0);
+                    gg::set_down(sa_dn, h16_use, FF, y_use, D, d.st, b + i0);
                     for (const int i : fat_dn)
                         if (!fat_down(c, sa_dn, sa_dn.wbase + (size_t) (i - i0) * stride, b[i] - a, b[i + 1] - b[i], D, FF,
-                                      d.st, err))
+                                      d.st, err, h16_use, y_use))
                             return false;
                 } else {
-                    x3::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st);
+                    x3::set_gate_up(sa, c.x, D, c.row_tok + a, h16_use, FF, d.st);
                     if (ekp) cudaEventRecord(ek.e1, d.st);
-                    x3::set_down(sa, c.h16, FF, c.y, D, d.st);
+                    x3::set_down(sa, h16_use, FF, y_use, D, d.st);
                 }
                 if (ekp) {
                     cudaEventRecord(ek.e2, d.st);
@@ -9886,8 +9912,8 @@ struct Model::Impl {
                     std::vector<uint16_t> hv((size_t) nrows * FF);
                     std::vector<float> yv((size_t) nrows * D);
                     CK(cudaStreamSynchronize(d.st));
-                    CK(cudaMemcpy(hv.data(), c.h16, hv.size() * 2, cudaMemcpyDeviceToHost));
-                    CK(cudaMemcpy(yv.data(), c.y, yv.size() * 4, cudaMemcpyDeviceToHost));
+                    CK(cudaMemcpy(hv.data(), h16_use, hv.size() * 2, cudaMemcpyDeviceToHost));
+                    CK(cudaMemcpy(yv.data(), y_use, yv.size() * 4, cudaMemcpyDeviceToHost));
                     std::lock_guard<std::mutex> lk(dump_mu);
                     const int64_t hdr[6] = {l.il, a, nrows, j - i0, wbase == c.ring || (wbase > c.ring &&
                                             wbase < c.ring + (size_t) c.ring_n * c.ring_stride) ? 1 : 0, max_rows};
@@ -9897,7 +9923,7 @@ struct Model::Impl {
                     std::fwrite(yv.data(), 4, yv.size(), dump_y);
                     std::fflush(dump_y);
                 }
-                moe_combine(c.acc, c.y, c.pos, c.rw, T, l.k_exp, a, a + nrows, D, d.st);
+                moe_combine(c.acc, y_use, c.pos, c.rw, T, l.k_exp, a, a + nrows, D, d.st);
             }
             i0 = j;
         }
