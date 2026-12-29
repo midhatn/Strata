@@ -9,6 +9,7 @@
 #include "ds4_s46_bsoa_shadow.hpp"
 #include "ds4_s47_multiword.hpp"
 #include "ds4_s48_woa_batch.hpp"
+#include "ds4_s52_lt_fullwarm.hpp"
 #include "ds4_sample_s36.hpp"
 #if defined(STRATA_METAL)
 #include <ds4_metal_host.h>
@@ -9467,8 +9468,8 @@ bool gemm_q5k_swiglu_mma884(const uint8_t* w1, size_t ld1, const uint8_t* w3, si
     if (k < 256 || (k & 255) != 0 || n <= 0 || ncol < mma884_min_m()) return false;
     if (((uintptr_t) w1 & 15u) != 0 || ((uintptr_t) w3 & 15u) != 0 || (ld1 & 15u) != 0 || (ld3 & 15u) != 0) return false;
     if (((uintptr_t) xh_scratch & 15u) != 0) return false;
-    // T > 128: single-pass BM=32 BN=32 BK=128 fused Q5_K SwiGLU WMMA (dual sw_g/sw_u, BAR=4, shared fa)
-    if (ncol > 128 && q5k_wmma_enabled() && (size_t) ncol * (size_t) k * sizeof(uint16_t) <= xh_bytes) {
+    // T > DS4_Q5K_SWIGLU_WMMA_MIN (default 128): single-pass BM=32 BN=32 BK=128 fused Q5_K SwiGLU WMMA
+    if (ncol > strata::ds4::s52::q5k_swiglu_wmma_min() && q5k_wmma_enabled() && (size_t) ncol * (size_t) k * sizeof(uint16_t) <= xh_bytes) {
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && q5k_wmma::dev_ready(dev)) {
             __half* xh = reinterpret_cast<__half*>(xh_scratch);

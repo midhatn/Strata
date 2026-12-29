@@ -44,6 +44,7 @@
 #include "ds4_s49_hbm_fusion.hpp"
 #include "ds4_s50_concat_gemm.hpp"
 #include "ds4_s51_lt_prewarm.hpp"
+#include "ds4_s52_lt_fullwarm.hpp"
 #include "ds4_model.hpp"
 #include "ds4_lane_wave.hpp"
 #include "ds4_pctree.hpp"
@@ -7744,33 +7745,45 @@ struct Model::Impl {
                                 add_s(2 * lx.s1.n, C, lx.s1.k, lx.s1.k, 2 * lx.s1.n);
                             }
                             if (lx.s2.n > 0) add_s(lx.s2.n, C, lx.s2.k, lx.s2.k, D);
-                            // Engram projection (rows = 256)
-                            if (lx.eg >= 0 && lx.eg_wkv.n > 0) add_s(lx.eg_wkv.n, 256, lx.eg_wkv.k, lx.eg_wkv.k, (g.hc + 1) * D);
+                            // Engram projection (rows = 256, uses real sliced gemm_cols width instead of 314 MB full eg_wkv!)
+                            if (lx.eg >= 0 && lx.eg_wkv.n > 0) {
+                                const int ec = gemm_cols(c, lx.eg_wkv);
+                                add_s(ec, 256, lx.eg_wkv.k, lx.eg_wkv.k, (g.hc + 1) * D);
+                                const int rem = lx.eg_wkv.n % ec;
+                                if (rem > 0) add_s(rem, 256, lx.eg_wkv.k, lx.eg_wkv.k, (g.hc + 1) * D);
+                            }
                         }
                     }
-                    if (shapes.empty()) return;
-                    size_t max_w = 0, max_x = 0, max_y = 0;
-                    for (const auto& sh : shapes) {
-                        max_w = std::max(max_w, (size_t) sh.n * (size_t) sh.k * sizeof(uint16_t));
-                        max_x = std::max(max_x, (size_t) sh.rows * (size_t) sh.ldx * sizeof(uint16_t));
-                        max_y = std::max(max_y, (size_t) sh.rows * (size_t) sh.ldy * sizeof(float));
-                    }
-                    // Cap temporary prewarm scratch conservatively so tight GPUs always stay safe (~64 MiB max).
-                    auto align256u = [](size_t v) { return (v + 255u) & ~size_t{255u}; };
-                    const size_t tot_b = align256u(max_w) + align256u(max_x) + align256u(max_y);
+                    // Wave S52-A: Filter to shapes fitting in bounded 88 MiB scratch (fits all 8/8 GPUs!)
+                    std::vector<Shape> fit;
+                    fit.reserve(shapes.size());
+                    for (const auto& sh : shapes)
+                        if (strata::ds4::s52::prewarm_shape_fits(sh.n, sh.rows, sh.k, sh.ldx, sh.ldy))
+                            fit.push_back(sh);
+                    if (fit.empty()) return;
                     void* ptmp = nullptr;
-                    if (tot_b == 0 || tot_b > (192u << 20) || cudaMalloc(&ptmp, tot_b) != cudaSuccess) {
+                    if (cudaMalloc(&ptmp, strata::ds4::s52::kPrewarmTotalBytes) != cudaSuccess) {
                         (void) cudaGetLastError();
                         return;
                     }
-                    (void) cudaMemsetAsync(ptmp, 0, tot_b, devs[di].st);
-                    uint16_t* pw = static_cast<uint16_t*>(ptmp);
-                    uint16_t* px = reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(ptmp) + align256u(max_w));
-                    float*    py = reinterpret_cast<float*>(static_cast<uint8_t*>(ptmp) + align256u(max_w) + align256u(max_x));
+                    (void) cudaMemsetAsync(ptmp, 0, strata::ds4::s52::kPrewarmTotalBytes, devs[di].st);
+                    uint8_t* pb = static_cast<uint8_t*>(ptmp);
+                    // Expose real 16 MiB Split-K workspace via temporary c.w16 during prewarm so lt_ws_slice()
+                    // selects the exact same winning Split-K algos as live prefill!
+                    uint16_t* saved_w16 = c.w16;
+                    const size_t saved_w16_elems = c.w16_elems;
+                    if (c.w16 == nullptr) {
+                        c.w16 = reinterpret_cast<uint16_t*>(pb);
+                        c.w16_elems = strata::ds4::s52::kPrewarmWsBytes / sizeof(uint16_t);
+                    }
+                    uint16_t* pw_px = reinterpret_cast<uint16_t*>(pb + strata::ds4::s52::kPrewarmWsBytes);
+                    float*    py    = reinterpret_cast<float*>(pb + strata::ds4::s52::kPrewarmWsBytes + strata::ds4::s52::kPrewarmInBytes);
                     std::string dummy;
-                    for (const auto& sh : shapes)
-                        (void) gemm_f16_ex(c, sh.n, sh.rows, sh.k, 1.0f, pw, sh.k, px, sh.ldx, 0.0f, py, sh.ldy, dummy);
+                    for (const auto& sh : fit)
+                        (void) gemm_f16_ex(c, sh.n, sh.rows, sh.k, 1.0f, pw_px, sh.k, pw_px, sh.ldx, 0.0f, py, sh.ldy, dummy);
                     (void) cudaStreamSynchronize(devs[di].st);
+                    c.w16 = saved_w16;
+                    c.w16_elems = saved_w16_elems;
                     cudaFree(ptmp);
                     (void) cudaGetLastError();
                     lt_warmed.fetch_add((int) c.lt_cache.size(), std::memory_order_relaxed);
