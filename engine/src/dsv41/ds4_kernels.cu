@@ -497,7 +497,7 @@ __device__ __forceinline__ void finish_vec(float* v, int len, const Finish& f, i
     for (int j = 0; j < kMaxJ; ++j) {
         const int e = (int) threadIdx.x + j * kThreads;
         if (e >= len) continue;
-        if (dst != nullptr) dst[e] = f2bf16(r[j]);
+        if (dst != nullptr) dst[e] = f.dst_f16 ? __half_as_ushort(__float2half_rn(r[j])) : f2bf16(r[j]);
         else if (!kPack) v[e] = r[j];
     }
 }
@@ -581,7 +581,7 @@ __device__ __forceinline__ void finish_vec_stream(float* v, int len, const Finis
                     (uint8_t) (f.quant == 2 ? e4m3_code(s) : __float_as_uint(s) >> 23);
         }
         if (e < len) {
-            if (dst != nullptr) dst[e] = f2bf16(val);
+            if (dst != nullptr) dst[e] = f.dst_f16 ? __half_as_ushort(__float2half_rn(val)) : f2bf16(val);
             else if (!kPack) v[e] = val;
         }
     }
@@ -653,8 +653,14 @@ __global__ void __launch_bounds__(kThreads) finish_512_q1_kernel(float* __restri
         const float s = pow2_ceil(fmaxf(a, 1e-4f) * (1.0f / 448.0f));
         r[j] = fp8_rt(fminf(fmaxf(div_pow2_exact(r[j], s), -448.0f), 448.0f)) * s;
     }
-    v[threadIdx.x] = r[0];
-    v[threadIdx.x + kThreads] = r[1];
+    if (f.dst != nullptr && f.dst_f16) {
+        uint16_t* d = f.dst + (long long) blockIdx.x * f.dst_stride;
+        d[threadIdx.x] = __half_as_ushort(__float2half_rn(r[0]));
+        d[threadIdx.x + kThreads] = __half_as_ushort(__float2half_rn(r[1]));
+    } else {
+        v[threadIdx.x] = r[0];
+        v[threadIdx.x + kThreads] = r[1];
+    }
 }
 
 // Batched-row equivalents of finish_rope_only_kernel / finish_512_q1_kernel (0-ULP bit-exact to finish_rows_kernel).
@@ -6072,10 +6078,11 @@ void finish(float* x, int n_vec, int len, long long stride, const Finish& f, cud
                 strata_ds4_launch(finish_rope_only_kernel, blocks, kThreads, 0, s, x, n_vec, len, stride, f);
                 return;
             }
-            if (f.quant == 1 && len == 512 && (f.rd == 0 || (f.rd > 0 && (f.rd & 1) == 0 && f.rd <= 512))) {
-                strata_ds4_launch(finish_512_q1_kernel, n_vec, kThreads, 0, s, x, stride, f);
-                return;
-            }
+        }
+        if (f.w == nullptr && (f.dst == nullptr || f.dst_f16 != 0) &&
+            f.quant == 1 && len == 512 && (f.rd == 0 || (f.rd > 0 && (f.rd & 1) == 0 && f.rd <= 512))) {
+            strata_ds4_launch(finish_512_q1_kernel, n_vec, kThreads, 0, s, x, stride, f);
+            return;
         }
         if (len <= 2 * kThreads) strata_ds4_launch((finish_kernel<false, 2>), n_vec, kThreads, 0, s, x, len, stride, f);
         else if (len <= 5 * kThreads) strata_ds4_launch((finish_kernel<false, 5>), n_vec, kThreads, 0, s, x, len, stride, f);

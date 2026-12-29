@@ -41,6 +41,7 @@
 #include "ds4_s46_bsoa_shadow.hpp"
 #include "ds4_s47_multiword.hpp"
 #include "ds4_s48_woa_batch.hpp"
+#include "ds4_s49_hbm_fusion.hpp"
 #include "ds4_model.hpp"
 #include "ds4_lane_wave.hpp"
 #include "ds4_pctree.hpp"
@@ -7671,6 +7672,11 @@ struct Model::Impl {
                                                   ww16, CUDA_R_16F, 64, 32 * 64,
                                                   wx16, CUDA_R_16F, 256, 64, &zero,
                                                   wy, CUDA_R_32F, 128, 32, 4,
+                                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                (void) cublasGemmStridedBatchedEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, 32, T, 64, &one,
+                                                  ww16, CUDA_R_16F, 64, 32 * 64,
+                                                  wx16, CUDA_R_16F, 256, 64, &zero,
+                                                  wy, CUDA_R_16F, 128, 32, 4,
                                                   CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
             }
 #endif
@@ -23443,8 +23449,18 @@ struct Model::Impl {
             Finish fq;
             fq.w = l.q_norm;
             fq.eps = g.eps;
-            finish(c.qr, T, g.q_lora, g.q_lora, fq, s);
-            x3::rows_f16(c.qr, g.q_lora, nullptr, T, g.q_lora, c.qr16, s);
+#if !defined(STRATA_METAL)
+            if (strata::ds4::s49::finish_f16_fusion_enabled()) {
+                fq.dst = c.qr16;
+                fq.dst_stride = g.q_lora;
+                fq.dst_f16 = 1;
+                finish(c.qr, T, g.q_lora, g.q_lora, fq, s);
+            } else
+#endif
+            {
+                finish(c.qr, T, g.q_lora, g.q_lora, fq, s);
+                x3::rows_f16(c.qr, g.q_lora, nullptr, T, g.q_lora, c.qr16, s);
+            }
             const bool win_sh_p = win_tp_shared_grp(l.grp);
             // the window rows: the ring's (positions p0 - win ..) then the chunk's
             ring_to_ext(l.win, c.ext, p0, g.win, HD, s);
@@ -23901,15 +23917,43 @@ struct Model::Impl {
             fo.freqs = freqs;
             fo.inverse = 1;
             fo.quant = 1;
-            finish(c.o, na * NHL, HD, HD, fo, s);
-            if (a0 == 0 && na == T) dump_sub(d, "o_fin", l.il, p0, T, c.o, (size_t) T * HQ * 4);
-            x3::rows_f16(c.o, HQ, nullptr, na, HQ, c.o16, s);
+#if !defined(STRATA_METAL)
+            const bool fuse_o16 = strata::ds4::s49::finish_f16_fusion_enabled() && !dump_s_on(l.il);
+            if (fuse_o16) {
+                fo.dst = c.o16;
+                fo.dst_stride = HD;
+                fo.dst_f16 = 1;
+                finish(c.o, na * NHL, HD, HD, fo, s);
+            } else
+#endif
+            {
+                finish(c.o, na * NHL, HD, HD, fo, s);
+                if (a0 == 0 && na == T) dump_sub(d, "o_fin", l.il, p0, T, c.o, (size_t) T * HQ * 4);
+                x3::rows_f16(c.o, HQ, nullptr, na, HQ, c.o16, s);
+            }
             const int per = HQ / OG;
             bool woa_batched_done = false;
+            bool woa_wrote_oa16 = false;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
             if (woa_contig != nullptr && woa_plan.ok && c.blas != nullptr) {
                 const float one = 1.0f, zero = 0.0f;
-                if (cublasGemmStridedBatchedEx(
+                if (defer_wob && oa16_all != nullptr && strata::ds4::s49::woa_f16_out_enabled()) {
+                    // Wave S49-B: Direct CUDA_R_16F output into oa16_all (CUBLAS_COMPUTE_32F FP32 accum -> exact V100 RNE!)
+                    // Eliminates c.oa FP32 write + re-read (-40 GB HBM2) AND 4,800 rows_f16 launches/30K!
+                    uint16_t* oa16_dst = oa16_all + (size_t) a0 * (size_t) OG * (size_t) g.o_lora;
+                    if (cublasGemmStridedBatchedEx(
+                            c.blas, CUBLAS_OP_T, CUBLAS_OP_N,
+                            woa_plan.m, na, woa_plan.k, &one,
+                            woa_contig, CUDA_R_16F, woa_plan.k, woa_plan.stride_a,
+                            c.o16, CUDA_R_16F, woa_plan.ldb, woa_plan.stride_b,
+                            &zero, oa16_dst, CUDA_R_16F, woa_plan.ldc, woa_plan.stride_c,
+                            woa_plan.batch_count, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS) {
+                        woa_batched_done = true;
+                        woa_wrote_oa16 = true;
+                    }
+                }
+                if (!woa_batched_done &&
+                    cublasGemmStridedBatchedEx(
                         c.blas, CUBLAS_OP_T, CUBLAS_OP_N,
                         woa_plan.m, na, woa_plan.k, &one,
                         woa_contig, CUDA_R_16F, woa_plan.k, woa_plan.stride_a,
@@ -23937,8 +23981,9 @@ struct Model::Impl {
                 }
             }
             if (defer_wob) {
-                x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora,
-                             oa16_all + (size_t) a0 * OG * g.o_lora, s);
+                if (!woa_wrote_oa16)
+                    x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora,
+                                 oa16_all + (size_t) a0 * OG * g.o_lora, s);
             } else {
                 x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora, c.oa16, s);
                 if (wob_w16.n_slices > 0) {

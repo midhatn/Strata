@@ -910,6 +910,21 @@ __global__ void rows_f16_kernel(const float* __restrict__ x, int ldx, const int*
         dst[c] = __half_as_ushort(__float2half_rn(src[c]));
 }
 
+// Wave S49-C: 128-bit vectorized float4 -> uint2 FP16 row converter (4x wider HBM2 transactions, 0-ULP exact!).
+__global__ void __launch_bounds__(256) rows_f16_f4_kernel(const float* __restrict__ x, int ldx,
+                                                          const int* __restrict__ idx, int ncols4,
+                                                          uint16_t* __restrict__ out) {
+    const int r = blockIdx.y;
+    const float4* src4 = reinterpret_cast<const float4*>(x + (size_t) (idx != nullptr ? idx[r] : r) * ldx);
+    uint2* dst2 = reinterpret_cast<uint2*>(out + (size_t) r * (size_t) (ncols4 * 4));
+    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < ncols4; c += gridDim.x * blockDim.x) {
+        const float4 v = __ldg(src4 + c);
+        const __half2 h01 = __floats2half2_rn(v.x, v.y);
+        const __half2 h23 = __floats2half2_rn(v.z, v.w);
+        dst2[c] = make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
+    }
+}
+
 // ---------------------------------------------------------------- the prompt path's tensor-core GEMMs (sm_80+)
 // A block: BM rows x 128 outputs (one output rotation block).  Per 128 inputs the block's rows are scaled by suh,
 // rotated and stored FP16 in shared memory (the A operands); per 16-row slice each warp decodes its 16 x 16 tile
@@ -1737,6 +1752,16 @@ void rows_f16(const float* x, int ldx, const int* idx, int nrows, int ncols, uin
     if (nrows <= 0) return;
 #if defined(STRATA_METAL)
     if (::strata::dsv41::metal_host::rows_f16(x, ldx, idx, nrows, ncols, out)) return;
+#endif
+#if !defined(STRATA_METAL)
+    if (ncols > 0 && (ncols & 3) == 0 && (ldx & 3) == 0 &&
+        (reinterpret_cast<uintptr_t>(x) & 15u) == 0u && (reinterpret_cast<uintptr_t>(out) & 7u) == 0u) {
+        const int ncols4 = ncols >> 2;
+        strata_ds4_launch(rows_f16_f4_kernel, dim3((unsigned) std::min(8, (ncols4 + 255) / 256), (unsigned) nrows),
+                          256, 0, s, x, ldx, idx, ncols4, out);
+        launch_check("rows_f16_f4");
+        return;
+    }
 #endif
     strata_ds4_launch(rows_f16_kernel, dim3((unsigned) std::min(8, (ncols + 255) / 256), (unsigned) nrows), 256, 0, s, x, ldx, idx,
                                                                                                          ncols, out);

@@ -53,6 +53,7 @@ struct Finish {
     int quant = 0;
     uint16_t* dst = nullptr;
     long long dst_stride = 0;
+    int dst_f16 = 0;   // Wave S49-A: when non-zero & dst != nullptr, write FP16 instead of BF16 (0-ULP fused epilogue!)
     uint8_t* pdst = nullptr;
     long long pdst_stride = 0;
 };
