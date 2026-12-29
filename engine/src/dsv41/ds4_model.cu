@@ -98,6 +98,7 @@
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/dsv41/moe_win.hpp"
 #include "strata/dsv41/sampler.hpp"
+#include "ds4_s69_splitv_sample.cuh"
 #if defined(STRATA_USE_HIP)
 #include "wmma_gemm.h"   // strata_pf_gemm_f16_ld: the RDNA3 WMMA dense GEMM (gemm() prefers it over hipBLAS on gfx11; -Isrc/prefill)
 #endif
@@ -1804,6 +1805,14 @@ struct Model::Impl {
     std::atomic<bool> stage_graph_failed{false};    // sticky fallback if CUDA graph capture/instantiation fails
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     strata::ds4::host_s16::BatchedSamplerState batched_sampler;
+    strata::ds4::s69::SplitVSamplerState splitv_sampler;
+    bool launch_splitv_sample_(Dev& hd, const strata::ds4::s69::SplitVRowDesc* rows, int n_rows,
+                               int* d_out, const strata::dsv41k::SpecList* d_specq = nullptr) {
+        if (!strata::ds4::s69::splitv_sample_enabled() || hd.sh_out == nullptr || hd.logits == nullptr) return false;
+        const size_t scratch_b = (size_t) kWin * (size_t) g.dim * sizeof(float);
+        return splitv_sampler.launch(hd.id, hd.logits, g.vocab, rows, n_rows, d_out, d_specq,
+                                     hd.sh_out, scratch_b, hd.st);
+    }
 #endif
     bool host_free_mtp(const Layer& l) const {
         return l.mtp && l.n_exp > 0 && l.n_vram >= l.n_exp && l.eg < 0;
@@ -3661,6 +3670,7 @@ struct Model::Impl {
         }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
         batched_sampler.destroy();
+        splitv_sampler.destroy();
 #endif
         for (void* p : host_allocs) cudaFreeHost(p);
         for (os::ThpBuf& tb : host_thp_allocs) {
@@ -24125,7 +24135,26 @@ struct Model::Impl {
         sp.logit_bias = bias;
         int h = 0;
         const int* hr = pen_rows(hist_end, 1, sp, h);
-        strata::dsv41k::sample_tokens(d.logits + (size_t) row * g.vocab, 1, g.vocab, hr, h, sp, d.tok, d.st);
+        bool splitv_ok = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if (hr == nullptr && h == 0 && bias == nullptr) {
+            strata::ds4::s69::SplitVRowDesc rdesc{};
+            rdesc.logit_row = row;
+            rdesc.out_idx = 0;
+            rdesc.mode = (temperature <= 0.0f) ? strata::ds4::s69::kSplitVModeGreedy
+                                               : strata::ds4::s69::kSplitVModeSample;
+            rdesc.top_k = top_k;
+            rdesc.temperature = temperature;
+            rdesc.top_p = top_p;
+            rdesc.min_p = min_p;
+            rdesc.min_keep = 1;
+            rdesc.seed = seed;
+            rdesc.counter = counter;
+            splitv_ok = launch_splitv_sample_(d, &rdesc, 1, d.tok);
+        }
+#endif
+        if (!splitv_ok)
+            strata::dsv41k::sample_tokens(d.logits + (size_t) row * g.vocab, 1, g.vocab, hr, h, sp, d.tok, d.st);
         return tok_back(d);
     }
 
@@ -33002,35 +33031,49 @@ struct Model::Impl {
         if (ok) {
             Dev& hd = devs[(size_t) head_dev];
             cudaSetDevice(hd.id);
-            bool all_greedy = (n > 1);
-            for (int r = 0; r < n && all_greedy; ++r)
-                if (temps[r] > 0.0f) all_greedy = false;
-            if (all_greedy) {
-                strata::dsv41k::SamplerParams sp;
-                sp.greedy = true;
-                sp.temperature = 0.0f;
-                strata::dsv41k::sample_tokens(hd.logits, n, g.vocab, nullptr, 0, sp, hd.tok, hd.st);
-            } else {
-                bool batched_ok = false;
+            bool splitv_ok = false;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-                if (n > 1 && n <= strata::ds4::host_s16::BatchedSamplerState::kMaxRows) {
-                    strata::ds4::host_s16::BatchedSampleRow rows[strata::ds4::host_s16::BatchedSamplerState::kMaxRows];
-                    for (int r = 0; r < n; ++r)
-                        rows[r] = {r, top_ks[r], temps[r], top_ps[r], min_ps[r], 1, seeds[r], counters[r]};
-                    batched_ok = batched_sampler.launch(hd.id, hd.logits, g.vocab, rows, n, hd.tok, hd.st);
+            if (n >= 1 && n <= strata::ds4::s69::kSplitVMaxRows && strata::ds4::s69::splitv_sample_enabled()) {
+                strata::ds4::s69::SplitVRowDesc srows[strata::ds4::s69::kSplitVMaxRows];
+                for (int r = 0; r < n; ++r) {
+                    srows[r] = {r, r, (temps[r] <= 0.0f) ? strata::ds4::s69::kSplitVModeGreedy
+                                                         : strata::ds4::s69::kSplitVModeSample,
+                                top_ks[r], temps[r], top_ps[r], min_ps[r], 1, seeds[r], counters[r], -1, -1, 0, 0};
                 }
+                splitv_ok = launch_splitv_sample_(hd, srows, n, hd.tok);
+            }
 #endif
-                if (!batched_ok) {
-                    for (int r = 0; r < n; ++r) {
-                        strata::dsv41k::SamplerParams sp;
-                        sp.temperature = temps[r];
-                        sp.greedy = temps[r] <= 0.0f;
-                        sp.top_p = top_ps[r];
-                        sp.top_k = top_ks[r];
-                        sp.min_p = min_ps[r];
-                        sp.seed = seeds[r];
-                        sp.counter = counters[r];
-                        strata::dsv41k::sample_tokens(hd.logits + (size_t) r * g.vocab, 1, g.vocab, nullptr, 0, sp, hd.tok + r, hd.st);
+            if (!splitv_ok) {
+                bool all_greedy = (n > 1);
+                for (int r = 0; r < n && all_greedy; ++r)
+                    if (temps[r] > 0.0f) all_greedy = false;
+                if (all_greedy) {
+                    strata::dsv41k::SamplerParams sp;
+                    sp.greedy = true;
+                    sp.temperature = 0.0f;
+                    strata::dsv41k::sample_tokens(hd.logits, n, g.vocab, nullptr, 0, sp, hd.tok, hd.st);
+                } else {
+                    bool batched_ok = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                    if (n > 1 && n <= strata::ds4::host_s16::BatchedSamplerState::kMaxRows) {
+                        strata::ds4::host_s16::BatchedSampleRow rows[strata::ds4::host_s16::BatchedSamplerState::kMaxRows];
+                        for (int r = 0; r < n; ++r)
+                            rows[r] = {r, top_ks[r], temps[r], top_ps[r], min_ps[r], 1, seeds[r], counters[r]};
+                        batched_ok = batched_sampler.launch(hd.id, hd.logits, g.vocab, rows, n, hd.tok, hd.st);
+                    }
+#endif
+                    if (!batched_ok) {
+                        for (int r = 0; r < n; ++r) {
+                            strata::dsv41k::SamplerParams sp;
+                            sp.temperature = temps[r];
+                            sp.greedy = temps[r] <= 0.0f;
+                            sp.top_p = top_ps[r];
+                            sp.top_k = top_ks[r];
+                            sp.min_p = min_ps[r];
+                            sp.seed = seeds[r];
+                            sp.counter = counters[r];
+                            strata::dsv41k::sample_tokens(hd.logits + (size_t) r * g.vocab, 1, g.vocab, nullptr, 0, sp, hd.tok + r, hd.st);
+                        }
                     }
                 }
             }
@@ -33163,36 +33206,52 @@ struct Model::Impl {
         if (ok) {
             Dev& hd = devs[(size_t) head_dev];
             cudaSetDevice(hd.id);
-            bool all_greedy = (n > 1);
-            for (int r = 0; r < n && all_greedy; ++r)
-                if (p.temps[(size_t) r] > 0.0f) all_greedy = false;
-            if (all_greedy) {
-                strata::dsv41k::SamplerParams sp;
-                sp.greedy = true;
-                sp.temperature = 0.0f;
-                strata::dsv41k::sample_tokens(hd.logits, n, g.vocab, nullptr, 0, sp, hd.tok, hd.st);
-            } else {
-                bool batched_ok = false;
+            bool splitv_ok = false;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-                if (n > 1 && n <= strata::ds4::host_s16::BatchedSamplerState::kMaxRows) {
-                    strata::ds4::host_s16::BatchedSampleRow rows[strata::ds4::host_s16::BatchedSamplerState::kMaxRows];
-                    for (int r = 0; r < n; ++r)
-                        rows[r] = {r, p.top_ks[(size_t) r], p.temps[(size_t) r], p.top_ps[(size_t) r],
-                                   p.min_ps[(size_t) r], 1, p.seeds[(size_t) r], p.counters[(size_t) r]};
-                    batched_ok = batched_sampler.launch(hd.id, hd.logits, g.vocab, rows, n, hd.tok, hd.st);
+            if (n >= 1 && n <= strata::ds4::s69::kSplitVMaxRows && strata::ds4::s69::splitv_sample_enabled()) {
+                strata::ds4::s69::SplitVRowDesc srows[strata::ds4::s69::kSplitVMaxRows];
+                for (int r = 0; r < n; ++r) {
+                    const float tr = p.temps[(size_t) r];
+                    srows[r] = {r, r, (tr <= 0.0f) ? strata::ds4::s69::kSplitVModeGreedy
+                                                   : strata::ds4::s69::kSplitVModeSample,
+                                p.top_ks[(size_t) r], tr, p.top_ps[(size_t) r], p.min_ps[(size_t) r], 1,
+                                p.seeds[(size_t) r], p.counters[(size_t) r], -1, -1, 0, 0};
                 }
+                splitv_ok = launch_splitv_sample_(hd, srows, n, hd.tok);
+            }
 #endif
-                if (!batched_ok) {
-                    for (int r = 0; r < n; ++r) {
-                        strata::dsv41k::SamplerParams sp;
-                        sp.temperature = p.temps[(size_t) r];
-                        sp.greedy = p.temps[(size_t) r] <= 0.0f;
-                        sp.top_p = p.top_ps[(size_t) r];
-                        sp.top_k = p.top_ks[(size_t) r];
-                        sp.min_p = p.min_ps[(size_t) r];
-                        sp.seed = p.seeds[(size_t) r];
-                        sp.counter = p.counters[(size_t) r];
-                        strata::dsv41k::sample_tokens(hd.logits + (size_t) r * g.vocab, 1, g.vocab, nullptr, 0, sp, hd.tok + r, hd.st);
+            if (!splitv_ok) {
+                bool all_greedy = (n > 1);
+                for (int r = 0; r < n && all_greedy; ++r)
+                    if (p.temps[(size_t) r] > 0.0f) all_greedy = false;
+                if (all_greedy) {
+                    strata::dsv41k::SamplerParams sp;
+                    sp.greedy = true;
+                    sp.temperature = 0.0f;
+                    strata::dsv41k::sample_tokens(hd.logits, n, g.vocab, nullptr, 0, sp, hd.tok, hd.st);
+                } else {
+                    bool batched_ok = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                    if (n > 1 && n <= strata::ds4::host_s16::BatchedSamplerState::kMaxRows) {
+                        strata::ds4::host_s16::BatchedSampleRow rows[strata::ds4::host_s16::BatchedSamplerState::kMaxRows];
+                        for (int r = 0; r < n; ++r)
+                            rows[r] = {r, p.top_ks[(size_t) r], p.temps[(size_t) r], p.top_ps[(size_t) r],
+                                       p.min_ps[(size_t) r], 1, p.seeds[(size_t) r], p.counters[(size_t) r]};
+                        batched_ok = batched_sampler.launch(hd.id, hd.logits, g.vocab, rows, n, hd.tok, hd.st);
+                    }
+#endif
+                    if (!batched_ok) {
+                        for (int r = 0; r < n; ++r) {
+                            strata::dsv41k::SamplerParams sp;
+                            sp.temperature = p.temps[(size_t) r];
+                            sp.greedy = p.temps[(size_t) r] <= 0.0f;
+                            sp.top_p = p.top_ps[(size_t) r];
+                            sp.top_k = p.top_ks[(size_t) r];
+                            sp.min_p = p.min_ps[(size_t) r];
+                            sp.seed = p.seeds[(size_t) r];
+                            sp.counter = p.counters[(size_t) r];
+                            strata::dsv41k::sample_tokens(hd.logits + (size_t) r * g.vocab, 1, g.vocab, nullptr, 0, sp, hd.tok + r, hd.st);
+                        }
                     }
                 }
             }
@@ -33331,15 +33390,27 @@ struct Model::Impl {
             Dev& hd = devs[(size_t) head_dev];
             cudaSetDevice(hd.id);
             if (want_sample) {
-                strata::dsv41k::SamplerParams sp;
-                sp.temperature = temp;
-                sp.greedy = temp <= 0.0f;
-                sp.top_p = top_p;
-                sp.top_k = top_k;
-                sp.min_p = min_p;
-                sp.seed = seed;
-                sp.counter = counter;
-                strata::dsv41k::sample_tokens(hd.logits, 1, g.vocab, nullptr, 0, sp, hd.tok, hd.st);
+                bool splitv_ok = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                if (strata::ds4::s69::splitv_sample_enabled()) {
+                    strata::ds4::s69::SplitVRowDesc rdesc = {
+                        0, 0, (temp <= 0.0f) ? strata::ds4::s69::kSplitVModeGreedy
+                                             : strata::ds4::s69::kSplitVModeSample,
+                        top_k, temp, top_p, min_p, 1, seed, counter, -1, -1, 0, 0};
+                    splitv_ok = launch_splitv_sample_(hd, &rdesc, 1, hd.tok);
+                }
+#endif
+                if (!splitv_ok) {
+                    strata::dsv41k::SamplerParams sp;
+                    sp.temperature = temp;
+                    sp.greedy = temp <= 0.0f;
+                    sp.top_p = top_p;
+                    sp.top_k = top_k;
+                    sp.min_p = min_p;
+                    sp.seed = seed;
+                    sp.counter = counter;
+                    strata::dsv41k::sample_tokens(hd.logits, 1, g.vocab, nullptr, 0, sp, hd.tok, hd.st);
+                }
                 if (cudaMemcpyAsync(p.h_tok, hd.tok, sizeof(int), cudaMemcpyDeviceToHost, hd.st) != cudaSuccess) {
                     err = "pipe_feed_submit: sample D2H failed";
                     ok = false;
@@ -33495,44 +33566,63 @@ struct Model::Impl {
             Dev& hd = devs[(size_t) head_dev];
             cudaSetDevice(hd.id);
             if (n_samp > 0) {
-                bool all_greedy_1to1 = (n_segs == T && n_samp == T && T > 1);
-                for (int i = 0; i < n_segs && all_greedy_1to1; ++i)
-                    if (temps[i] > 0.0f) all_greedy_1to1 = false;
-                if (all_greedy_1to1) {
-                    strata::dsv41k::SamplerParams sp;
-                    sp.greedy = true;
-                    sp.temperature = 0.0f;
-                    strata::dsv41k::sample_tokens(hd.logits, T, g.vocab, nullptr, 0, sp, hd.tok, hd.st);
-                } else {
-                    bool batched_ok = false;
+                bool splitv_ok = false;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-                    if (n_samp > 1 && n_samp <= strata::ds4::host_s16::BatchedSamplerState::kMaxRows) {
-                        strata::ds4::host_s16::BatchedSampleRow rows[strata::ds4::host_s16::BatchedSamplerState::kMaxRows];
-                        int out_k = 0;
-                        for (int i = 0; i < n_segs; ++i) {
-                            if (!want_sample[i]) continue;
-                            const int lrow = (r0[i] + lens[i] - 1) - logits_t0;
-                            rows[out_k++] = {lrow, top_ks[i], temps[i], top_ps[i], min_ps[i], 1, seeds[i], counters[i]};
-                        }
-                        batched_ok = batched_sampler.launch(hd.id, hd.logits, g.vocab, rows, out_k, hd.tok, hd.st);
+                if (n_samp <= strata::ds4::s69::kSplitVMaxRows && strata::ds4::s69::splitv_sample_enabled()) {
+                    strata::ds4::s69::SplitVRowDesc srows[strata::ds4::s69::kSplitVMaxRows];
+                    int out_k = 0;
+                    for (int i = 0; i < n_segs; ++i) {
+                        if (!want_sample[i]) continue;
+                        const int lrow = (r0[i] + lens[i] - 1) - logits_t0;
+                        srows[out_k] = {lrow, out_k, (temps[i] <= 0.0f) ? strata::ds4::s69::kSplitVModeGreedy
+                                                                        : strata::ds4::s69::kSplitVModeSample,
+                                        top_ks[i], temps[i], top_ps[i], min_ps[i], 1, seeds[i], counters[i],
+                                        -1, -1, 0, 0};
+                        ++out_k;
                     }
+                    splitv_ok = launch_splitv_sample_(hd, srows, out_k, hd.tok);
+                }
 #endif
-                    if (!batched_ok) {
-                        int out_k = 0;
-                        for (int i = 0; i < n_segs; ++i) {
-                            if (!want_sample[i]) continue;
-                            const int lrow = (r0[i] + lens[i] - 1) - logits_t0;
-                            strata::dsv41k::SamplerParams sp;
-                            sp.temperature = temps[i];
-                            sp.greedy = temps[i] <= 0.0f;
-                            sp.top_p = top_ps[i];
-                            sp.top_k = top_ks[i];
-                            sp.min_p = min_ps[i];
-                            sp.seed = seeds[i];
-                            sp.counter = counters[i];
-                            strata::dsv41k::sample_tokens(hd.logits + (size_t) lrow * g.vocab, 1, g.vocab, nullptr, 0, sp,
-                                                          hd.tok + out_k, hd.st);
-                            ++out_k;
+                if (!splitv_ok) {
+                    bool all_greedy_1to1 = (n_segs == T && n_samp == T && T > 1);
+                    for (int i = 0; i < n_segs && all_greedy_1to1; ++i)
+                        if (temps[i] > 0.0f) all_greedy_1to1 = false;
+                    if (all_greedy_1to1) {
+                        strata::dsv41k::SamplerParams sp;
+                        sp.greedy = true;
+                        sp.temperature = 0.0f;
+                        strata::dsv41k::sample_tokens(hd.logits, T, g.vocab, nullptr, 0, sp, hd.tok, hd.st);
+                    } else {
+                        bool batched_ok = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                        if (n_samp > 1 && n_samp <= strata::ds4::host_s16::BatchedSamplerState::kMaxRows) {
+                            strata::ds4::host_s16::BatchedSampleRow rows[strata::ds4::host_s16::BatchedSamplerState::kMaxRows];
+                            int out_k = 0;
+                            for (int i = 0; i < n_segs; ++i) {
+                                if (!want_sample[i]) continue;
+                                const int lrow = (r0[i] + lens[i] - 1) - logits_t0;
+                                rows[out_k++] = {lrow, top_ks[i], temps[i], top_ps[i], min_ps[i], 1, seeds[i], counters[i]};
+                            }
+                            batched_ok = batched_sampler.launch(hd.id, hd.logits, g.vocab, rows, out_k, hd.tok, hd.st);
+                        }
+#endif
+                        if (!batched_ok) {
+                            int out_k = 0;
+                            for (int i = 0; i < n_segs; ++i) {
+                                if (!want_sample[i]) continue;
+                                const int lrow = (r0[i] + lens[i] - 1) - logits_t0;
+                                strata::dsv41k::SamplerParams sp;
+                                sp.temperature = temps[i];
+                                sp.greedy = temps[i] <= 0.0f;
+                                sp.top_p = top_ps[i];
+                                sp.top_k = top_ks[i];
+                                sp.min_p = min_ps[i];
+                                sp.seed = seeds[i];
+                                sp.counter = counters[i];
+                                strata::dsv41k::sample_tokens(hd.logits + (size_t) lrow * g.vocab, 1, g.vocab, nullptr, 0, sp,
+                                                              hd.tok + out_k, hd.st);
+                                ++out_k;
+                            }
                         }
                     }
                 }
@@ -33585,36 +33675,53 @@ struct Model::Impl {
             Dev& hd = devs[(size_t) head_dev];
             cudaSetDevice(hd.id);
             if (n_samp > 0) {
-                if (p.feed_all_greedy_1to1) {
-                    strata::dsv41k::SamplerParams sp;
-                    sp.greedy = true;
-                    sp.temperature = 0.0f;
-                    strata::dsv41k::sample_tokens(hd.logits, T, g.vocab, nullptr, 0, sp, hd.tok, hd.st);
-                } else {
-                    bool batched_ok = false;
+                bool splitv_ok = false;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-                    if (n_samp > 1 && n_samp <= strata::ds4::host_s16::BatchedSamplerState::kMaxRows) {
-                        strata::ds4::host_s16::BatchedSampleRow rows[strata::ds4::host_s16::BatchedSamplerState::kMaxRows];
-                        for (int k = 0; k < n_samp; ++k)
-                            rows[k] = {p.feed_lrows[(size_t) k], p.top_ks[(size_t) k], p.temps[(size_t) k],
-                                       p.top_ps[(size_t) k], p.min_ps[(size_t) k], 1, p.seeds[(size_t) k],
-                                       p.counters[(size_t) k]};
-                        batched_ok = batched_sampler.launch(hd.id, hd.logits, g.vocab, rows, n_samp, hd.tok, hd.st);
+                if (n_samp <= strata::ds4::s69::kSplitVMaxRows && strata::ds4::s69::splitv_sample_enabled()) {
+                    strata::ds4::s69::SplitVRowDesc srows[strata::ds4::s69::kSplitVMaxRows];
+                    for (int k = 0; k < n_samp; ++k) {
+                        const float tk_t = p.temps[(size_t) k];
+                        srows[k] = {p.feed_lrows[(size_t) k], k,
+                                    (tk_t <= 0.0f) ? strata::ds4::s69::kSplitVModeGreedy
+                                                   : strata::ds4::s69::kSplitVModeSample,
+                                    p.top_ks[(size_t) k], tk_t, p.top_ps[(size_t) k], p.min_ps[(size_t) k], 1,
+                                    p.seeds[(size_t) k], p.counters[(size_t) k], -1, -1, 0, 0};
                     }
+                    splitv_ok = launch_splitv_sample_(hd, srows, n_samp, hd.tok);
+                }
 #endif
-                    if (!batched_ok) {
-                        for (int k = 0; k < n_samp; ++k) {
-                            const int lrow = p.feed_lrows[(size_t) k];
-                            strata::dsv41k::SamplerParams sp;
-                            sp.temperature = p.temps[(size_t) k];
-                            sp.greedy = p.temps[(size_t) k] <= 0.0f;
-                            sp.top_p = p.top_ps[(size_t) k];
-                            sp.top_k = p.top_ks[(size_t) k];
-                            sp.min_p = p.min_ps[(size_t) k];
-                            sp.seed = p.seeds[(size_t) k];
-                            sp.counter = p.counters[(size_t) k];
-                            strata::dsv41k::sample_tokens(hd.logits + (size_t) lrow * g.vocab, 1, g.vocab, nullptr, 0, sp,
-                                                          hd.tok + k, hd.st);
+                if (!splitv_ok) {
+                    if (p.feed_all_greedy_1to1) {
+                        strata::dsv41k::SamplerParams sp;
+                        sp.greedy = true;
+                        sp.temperature = 0.0f;
+                        strata::dsv41k::sample_tokens(hd.logits, T, g.vocab, nullptr, 0, sp, hd.tok, hd.st);
+                    } else {
+                        bool batched_ok = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                        if (n_samp > 1 && n_samp <= strata::ds4::host_s16::BatchedSamplerState::kMaxRows) {
+                            strata::ds4::host_s16::BatchedSampleRow rows[strata::ds4::host_s16::BatchedSamplerState::kMaxRows];
+                            for (int k = 0; k < n_samp; ++k)
+                                rows[k] = {p.feed_lrows[(size_t) k], p.top_ks[(size_t) k], p.temps[(size_t) k],
+                                           p.top_ps[(size_t) k], p.min_ps[(size_t) k], 1, p.seeds[(size_t) k],
+                                           p.counters[(size_t) k]};
+                            batched_ok = batched_sampler.launch(hd.id, hd.logits, g.vocab, rows, n_samp, hd.tok, hd.st);
+                        }
+#endif
+                        if (!batched_ok) {
+                            for (int k = 0; k < n_samp; ++k) {
+                                const int lrow = p.feed_lrows[(size_t) k];
+                                strata::dsv41k::SamplerParams sp;
+                                sp.temperature = p.temps[(size_t) k];
+                                sp.greedy = p.temps[(size_t) k] <= 0.0f;
+                                sp.top_p = p.top_ps[(size_t) k];
+                                sp.top_k = p.top_ks[(size_t) k];
+                                sp.min_p = p.min_ps[(size_t) k];
+                                sp.seed = p.seeds[(size_t) k];
+                                sp.counter = p.counters[(size_t) k];
+                                strata::dsv41k::sample_tokens(hd.logits + (size_t) lrow * g.vocab, 1, g.vocab, nullptr, 0, sp,
+                                                              hd.tok + k, hd.st);
+                            }
                         }
                     }
                 }
@@ -34385,65 +34492,107 @@ struct Model::Impl {
             if (sp.runs[(size_t) i].temperature > 0.0f) all_greedy = false;
         sp.all_greedy = all_greedy;
         if (all_greedy) {
-            strata::dsv41k::SamplerParams gp;
-            gp.greedy = true;
-            gp.temperature = 0.0f;
-            strata::dsv41k::sample_tokens(hd.logits, T, V, nullptr, 0, gp, d_ints + kWin, hd.st);
+            bool splitv_ok = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            if (T >= 1 && T <= strata::ds4::s69::kSplitVMaxRows && strata::ds4::s69::splitv_sample_enabled()) {
+                strata::ds4::s69::SplitVRowDesc srows[strata::ds4::s69::kSplitVMaxRows];
+                for (int r = 0; r < T; ++r) {
+                    srows[r] = {r, r, strata::ds4::s69::kSplitVModeGreedy, 0, 0.0f, 1.0f, 0.0f, 1, 0u, 0u, -1, -1, 0, 0};
+                }
+                splitv_ok = launch_splitv_sample_(hd, srows, T, d_ints + kWin);
+            }
+#endif
+            if (!splitv_ok) {
+                strata::dsv41k::SamplerParams gp;
+                gp.greedy = true;
+                gp.temperature = 0.0f;
+                strata::dsv41k::sample_tokens(hd.logits, T, V, nullptr, 0, gp, d_ints + kWin, hd.st);
+            }
             if (cudaMemcpyAsync(sp.h_verdict, d_ints + kWin, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st) != cudaSuccess) {
                 (void) cudaGetLastError();
                 err = "pipe_spec_submit: greedy verdict D2H failed";
                 ok = false;
             }
         } else {
-            bool any_specq = false;
-            for (int i = 0; i < n; ++i) {
-                const SpecPipeRun& sr = sp.runs[(size_t) i];
-                const int nd = sr.n - 1;
-                if (sr.temperature > 0.0f && nd > 0) {
-                    for (int k = 0; k < nd; ++k) {
-                        sp.h_specq[sr.r0 + k].n = 1;
-                        sp.h_specq[sr.r0 + k].ids[0] = sr.drafts[(size_t) k];
-                        sp.h_specq[sr.r0 + k].p[0] = 1.0;
-                        sp.h_drafts[sr.r0 + k] = sr.drafts[(size_t) k];
+            bool splitv_ok = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            if (T >= 1 && T <= strata::ds4::s69::kSplitVMaxRows && strata::ds4::s69::splitv_sample_enabled()) {
+                strata::ds4::s69::SplitVRowDesc srows[strata::ds4::s69::kSplitVMaxRows];
+                int rc = 0;
+                for (int i = 0; i < n; ++i) {
+                    const SpecPipeRun& sr = sp.runs[(size_t) i];
+                    const int nd = sr.n - 1;
+                    if (sr.temperature <= 0.0f) {
+                        for (int k = 0; k < sr.n; ++k) {
+                            srows[rc++] = {sr.r0 + k, sr.r0 + k, strata::ds4::s69::kSplitVModeGreedy,
+                                           0, 0.0f, 1.0f, 0.0f, 1, 0u, 0u, -1, -1, 0, 0};
+                        }
+                    } else {
+                        for (int k = 0; k < nd; ++k) {
+                            srows[rc++] = {sr.r0 + k, sr.r0 + k, strata::ds4::s69::kSplitVModeVerify,
+                                           sr.top_k, sr.temperature, sr.top_p, sr.min_p, 1,
+                                           sr.seed, sr.counter + (uint64_t) k, sr.drafts[(size_t) k], -1, 0, 0};
+                        }
+                        // Bonus row writes directly to d_ints + 3 * kWin + i == (d_ints + kWin)[2 * kWin + i].
+                        srows[rc++] = {sr.r0 + nd, 2 * kWin + i, strata::ds4::s69::kSplitVModeSample,
+                                       sr.top_k, sr.temperature, sr.top_p, sr.min_p, 1,
+                                       sr.seed, sr.counter + (uint64_t) nd, -1, -1, 0, 0};
                     }
-                    any_specq = true;
                 }
+                if (rc > 0) splitv_ok = launch_splitv_sample_(hd, srows, rc, d_ints + kWin);
             }
-            if (any_specq) {
-                if (cudaMemcpyAsync(d_specq, sp.h_specq, (size_t) T * sizeof(strata::dsv41k::SpecList),
-                                    cudaMemcpyHostToDevice, hd.st) != cudaSuccess ||
-                    cudaMemcpyAsync(d_ints + 2 * kWin, sp.h_drafts, (size_t) T * 4,
-                                    cudaMemcpyHostToDevice, hd.st) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    err = "pipe_spec_submit: specq H2D failed";
-                    ok = false;
+#endif
+            if (!splitv_ok) {
+                bool any_specq = false;
+                for (int i = 0; i < n; ++i) {
+                    const SpecPipeRun& sr = sp.runs[(size_t) i];
+                    const int nd = sr.n - 1;
+                    if (sr.temperature > 0.0f && nd > 0) {
+                        for (int k = 0; k < nd; ++k) {
+                            sp.h_specq[sr.r0 + k].n = 1;
+                            sp.h_specq[sr.r0 + k].ids[0] = sr.drafts[(size_t) k];
+                            sp.h_specq[sr.r0 + k].p[0] = 1.0;
+                            sp.h_drafts[sr.r0 + k] = sr.drafts[(size_t) k];
+                        }
+                        any_specq = true;
+                    }
                 }
-            }
-            for (int i = 0; i < n && ok; ++i) {
-                const SpecPipeRun& sr = sp.runs[(size_t) i];
-                const float* lg = hd.logits + (size_t) sr.r0 * V;
-                const int nd = sr.n - 1;
-                if (sr.temperature <= 0.0f) {
-                    strata::dsv41k::SamplerParams gp;
-                    gp.greedy = true;
-                    gp.temperature = 0.0f;
-                    strata::dsv41k::sample_tokens(lg, sr.n, V, nullptr, 0, gp, d_ints + kWin + sr.r0, hd.st);
-                } else {
-                    strata::dsv41k::SamplerParams smp;
-                    smp.greedy = false;
-                    smp.temperature = sr.temperature;
-                    smp.top_p = sr.top_p;
-                    smp.top_k = sr.top_k;
-                    smp.min_p = sr.min_p;
-                    smp.seed = sr.seed;
-                    smp.counter = sr.counter;
-                    if (nd > 0)
-                        strata::dsv41k::sample_verify(lg, nd, V, smp, d_specq + sr.r0, d_ints + 2 * kWin + sr.r0,
-                                                      d_ints + kWin + sr.r0, hd.st, nullptr, 0);
-                    // Unconditionally sample the bonus token at row (r0 + nd) so hd.logits can be reused immediately!
-                    smp.counter = sr.counter + (uint64_t) nd;
-                    strata::dsv41k::sample_tokens(lg + (size_t) nd * V, 1, V, nullptr, 0, smp,
-                                                  d_ints + 3 * kWin + i, hd.st);
+                if (any_specq) {
+                    if (cudaMemcpyAsync(d_specq, sp.h_specq, (size_t) T * sizeof(strata::dsv41k::SpecList),
+                                        cudaMemcpyHostToDevice, hd.st) != cudaSuccess ||
+                        cudaMemcpyAsync(d_ints + 2 * kWin, sp.h_drafts, (size_t) T * 4,
+                                        cudaMemcpyHostToDevice, hd.st) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        err = "pipe_spec_submit: specq H2D failed";
+                        ok = false;
+                    }
+                }
+                for (int i = 0; i < n && ok; ++i) {
+                    const SpecPipeRun& sr = sp.runs[(size_t) i];
+                    const float* lg = hd.logits + (size_t) sr.r0 * V;
+                    const int nd = sr.n - 1;
+                    if (sr.temperature <= 0.0f) {
+                        strata::dsv41k::SamplerParams gp;
+                        gp.greedy = true;
+                        gp.temperature = 0.0f;
+                        strata::dsv41k::sample_tokens(lg, sr.n, V, nullptr, 0, gp, d_ints + kWin + sr.r0, hd.st);
+                    } else {
+                        strata::dsv41k::SamplerParams smp;
+                        smp.greedy = false;
+                        smp.temperature = sr.temperature;
+                        smp.top_p = sr.top_p;
+                        smp.top_k = sr.top_k;
+                        smp.min_p = sr.min_p;
+                        smp.seed = sr.seed;
+                        smp.counter = sr.counter;
+                        if (nd > 0)
+                            strata::dsv41k::sample_verify(lg, nd, V, smp, d_specq + sr.r0, d_ints + 2 * kWin + sr.r0,
+                                                          d_ints + kWin + sr.r0, hd.st, nullptr, 0);
+                        // Unconditionally sample the bonus token at row (r0 + nd) so hd.logits can be reused immediately!
+                        smp.counter = sr.counter + (uint64_t) nd;
+                        strata::dsv41k::sample_tokens(lg + (size_t) nd * V, 1, V, nullptr, 0, smp,
+                                                      d_ints + 3 * kWin + i, hd.st);
+                    }
                 }
             }
             if (ok && (cudaMemcpyAsync(sp.h_verdict, d_ints + kWin, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st) != cudaSuccess ||
@@ -35136,10 +35285,22 @@ struct Model::Impl {
 
         if (all_greedy) {
             // 1 single kernel launch + 1 single D2H + 1 single stream sync for ALL n runs!
-            strata::dsv41k::SamplerParams gp;
-            gp.greedy = true;
-            gp.temperature = 0.0f;
-            strata::dsv41k::sample_tokens(hd.logits, total_rows, V, nullptr, 0, gp, d_ints + kWin, hd.st);
+            bool splitv_ok = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            if (total_rows >= 1 && total_rows <= strata::ds4::s69::kSplitVMaxRows && strata::ds4::s69::splitv_sample_enabled()) {
+                strata::ds4::s69::SplitVRowDesc srows[strata::ds4::s69::kSplitVMaxRows];
+                for (int r = 0; r < total_rows; ++r) {
+                    srows[r] = {r, r, strata::ds4::s69::kSplitVModeGreedy, 0, 0.0f, 1.0f, 0.0f, 1, 0u, 0u, -1, -1, 0, 0};
+                }
+                splitv_ok = launch_splitv_sample_(hd, srows, total_rows, d_ints + kWin);
+            }
+#endif
+            if (!splitv_ok) {
+                strata::dsv41k::SamplerParams gp;
+                gp.greedy = true;
+                gp.temperature = 0.0f;
+                strata::dsv41k::sample_tokens(hd.logits, total_rows, V, nullptr, 0, gp, d_ints + kWin, hd.st);
+            }
 #if defined(STRATA_METAL)
             ds4_metal_flush();
 #endif
@@ -35156,67 +35317,100 @@ struct Model::Impl {
             }
         } else {
             // Enqueue ALL n runs (greedy + sampled verify) on hd.st -> 1 single D2H + 1 single sync!
-            bool any_specq = false;
-            for (int i = 0; i < n; ++i) {
-                const MRun& r = mruns[(size_t) i];
-                const Model::VerifySpec& s = specs[i];
-                const int nd = r.n - 1;
-                if (s.temperature > 0.0f && nd > 0) {
-                    const std::vector<int>& dr = *s.drafts;
-                    for (int k = 0; k < nd; ++k) {
-                        h_specq[(size_t) (r.r0 + k)].n = 1;
-                        h_specq[(size_t) (r.r0 + k)].ids[0] = dr[(size_t) k];
-                        h_specq[(size_t) (r.r0 + k)].p[0] = 1.0;
-                        h_idx[r.r0 + k] = dr[(size_t) k];
-                    }
-                    any_specq = true;
-                }
-            }
-            if (any_specq) {
-                CK(cudaMemcpyAsync(d_specq, h_specq.data(), (size_t) total_rows * sizeof(strata::dsv41k::SpecList),
-                                   cudaMemcpyHostToDevice, hd.st));
-                CK(cudaMemcpyAsync(d_ints + 2 * kWin, h_idx, (size_t) total_rows * 4, cudaMemcpyHostToDevice, hd.st));
-            }
             const bool s36_single_sync = strata::ds4::s36::single_sync_sample_enabled();
-            bool all_greedy = (n > 0);
-            for (int i = 0; i < n && all_greedy; ++i)
-                if (specs[i].temperature > 0.0f) all_greedy = false;
-            if (s36_single_sync && all_greedy && total_rows > 0) {
-                // Wave S36-A: Coalesce all greedy agents in this wave into ONE single sample_tokens kernel launch!
-                strata::dsv41k::SamplerParams gp;
-                gp.greedy = true;
-                gp.temperature = 0.0f;
-                strata::dsv41k::sample_tokens(hd.logits, total_rows, V, nullptr, 0, gp, d_ints + kWin, hd.st);
-            } else {
+            bool splitv_ok = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            if (total_rows >= 1 && total_rows <= strata::ds4::s69::kSplitVMaxRows && strata::ds4::s69::splitv_sample_enabled()) {
+                strata::ds4::s69::SplitVRowDesc srows[strata::ds4::s69::kSplitVMaxRows];
+                int rc = 0;
                 for (int i = 0; i < n; ++i) {
                     const MRun& r = mruns[(size_t) i];
                     const Model::VerifySpec& s = specs[i];
-                    const float* lg = hd.logits + (size_t) r.r0 * V;
                     const int nd = r.n - 1;
                     if (s.temperature <= 0.0f) {
-                        strata::dsv41k::SamplerParams gp;
-                        gp.greedy = true;
-                        gp.temperature = 0.0f;
-                        strata::dsv41k::sample_tokens(lg, r.n, V, nullptr, 0, gp, d_ints + kWin + r.r0, hd.st);
+                        for (int k = 0; k < r.n; ++k) {
+                            srows[rc++] = {r.r0 + k, r.r0 + k, strata::ds4::s69::kSplitVModeGreedy,
+                                           0, 0.0f, 1.0f, 0.0f, 1, 0u, 0u, -1, -1, 0, 0};
+                        }
                     } else {
-                        strata::dsv41k::SamplerParams sp;
-                        sp.greedy = false;
-                        sp.temperature = s.temperature;
-                        sp.top_p = s.top_p;
-                        sp.top_k = s.top_k;
-                        sp.min_p = s.min_p;
-                        sp.seed = s.seed;
-                        sp.counter = s.counter;
-                        if (nd > 0) {
-                            strata::dsv41k::sample_verify(lg, nd, V, sp, d_specq + r.r0, d_ints + 2 * kWin + r.r0,
-                                                          d_ints + kWin + r.r0, hd.st, nullptr, 0);
+                        const std::vector<int>& dr = *s.drafts;
+                        for (int k = 0; k < nd; ++k) {
+                            srows[rc++] = {r.r0 + k, r.r0 + k, strata::ds4::s69::kSplitVModeVerify,
+                                           s.top_k, s.temperature, s.top_p, s.min_p, 1,
+                                           s.seed, s.counter + (uint64_t) k, dr[(size_t) k], -1, 0, 0};
                         }
                         if (s36_single_sync) {
-                            // Wave S36-A: Speculatively sample bonus/anchor row (r.r0 + nd) directly in Pass 1
-                            // with bit-identical seed & (counter + nd), eliminating the 2nd cudaStreamSynchronize!
-                            sp.counter = s.counter + (uint64_t) nd;
-                            strata::dsv41k::sample_tokens(lg + (size_t) nd * V, 1, V, nullptr, 0, sp,
-                                                          d_ints + kWin + r.r0 + nd, hd.st);
+                            srows[rc++] = {r.r0 + nd, r.r0 + nd, strata::ds4::s69::kSplitVModeSample,
+                                           s.top_k, s.temperature, s.top_p, s.min_p, 1,
+                                           s.seed, s.counter + (uint64_t) nd, -1, -1, 0, 0};
+                        }
+                    }
+                }
+                if (rc > 0) splitv_ok = launch_splitv_sample_(hd, srows, rc, d_ints + kWin);
+            }
+#endif
+            if (!splitv_ok) {
+                bool any_specq = false;
+                for (int i = 0; i < n; ++i) {
+                    const MRun& r = mruns[(size_t) i];
+                    const Model::VerifySpec& s = specs[i];
+                    const int nd = r.n - 1;
+                    if (s.temperature > 0.0f && nd > 0) {
+                        const std::vector<int>& dr = *s.drafts;
+                        for (int k = 0; k < nd; ++k) {
+                            h_specq[(size_t) (r.r0 + k)].n = 1;
+                            h_specq[(size_t) (r.r0 + k)].ids[0] = dr[(size_t) k];
+                            h_specq[(size_t) (r.r0 + k)].p[0] = 1.0;
+                            h_idx[r.r0 + k] = dr[(size_t) k];
+                        }
+                        any_specq = true;
+                    }
+                }
+                if (any_specq) {
+                    CK(cudaMemcpyAsync(d_specq, h_specq.data(), (size_t) total_rows * sizeof(strata::dsv41k::SpecList),
+                                       cudaMemcpyHostToDevice, hd.st));
+                    CK(cudaMemcpyAsync(d_ints + 2 * kWin, h_idx, (size_t) total_rows * 4, cudaMemcpyHostToDevice, hd.st));
+                }
+                bool all_greedy_inner = (n > 0);
+                for (int i = 0; i < n && all_greedy_inner; ++i)
+                    if (specs[i].temperature > 0.0f) all_greedy_inner = false;
+                if (s36_single_sync && all_greedy_inner && total_rows > 0) {
+                    // Wave S36-A: Coalesce all greedy agents in this wave into ONE single sample_tokens kernel launch!
+                    strata::dsv41k::SamplerParams gp;
+                    gp.greedy = true;
+                    gp.temperature = 0.0f;
+                    strata::dsv41k::sample_tokens(hd.logits, total_rows, V, nullptr, 0, gp, d_ints + kWin, hd.st);
+                } else {
+                    for (int i = 0; i < n; ++i) {
+                        const MRun& r = mruns[(size_t) i];
+                        const Model::VerifySpec& s = specs[i];
+                        const float* lg = hd.logits + (size_t) r.r0 * V;
+                        const int nd = r.n - 1;
+                        if (s.temperature <= 0.0f) {
+                            strata::dsv41k::SamplerParams gp;
+                            gp.greedy = true;
+                            gp.temperature = 0.0f;
+                            strata::dsv41k::sample_tokens(lg, r.n, V, nullptr, 0, gp, d_ints + kWin + r.r0, hd.st);
+                        } else {
+                            strata::dsv41k::SamplerParams sp;
+                            sp.greedy = false;
+                            sp.temperature = s.temperature;
+                            sp.top_p = s.top_p;
+                            sp.top_k = s.top_k;
+                            sp.min_p = s.min_p;
+                            sp.seed = s.seed;
+                            sp.counter = s.counter;
+                            if (nd > 0) {
+                                strata::dsv41k::sample_verify(lg, nd, V, sp, d_specq + r.r0, d_ints + 2 * kWin + r.r0,
+                                                              d_ints + kWin + r.r0, hd.st, nullptr, 0);
+                            }
+                            if (s36_single_sync) {
+                                // Wave S36-A: Speculatively sample bonus/anchor row (r.r0 + nd) directly in Pass 1
+                                // with bit-identical seed & (counter + nd), eliminating the 2nd cudaStreamSynchronize!
+                                sp.counter = s.counter + (uint64_t) nd;
+                                strata::dsv41k::sample_tokens(lg + (size_t) nd * V, 1, V, nullptr, 0, sp,
+                                                              d_ints + kWin + r.r0 + nd, hd.st);
+                            }
                         }
                     }
                 }

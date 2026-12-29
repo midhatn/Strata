@@ -1415,6 +1415,20 @@ if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND EXISTS "${_dsv41_tests_dir}/ds4
   set_tests_properties(ds4_s17_sync_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
+# Wave S69-H2 pure-CPU batched & 2-stage Split-V sampled decode test (zero GPU required).
+if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s69_splitv_sample_test.cpp")
+  add_executable(ds4_s69_splitv_sample_test "${_dsv41_tests_dir}/ds4_s69_splitv_sample_test.cpp")
+  target_include_directories(ds4_s69_splitv_sample_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+  )
+  target_compile_features(ds4_s69_splitv_sample_test PRIVATE cxx_std_20)
+  if(MSVC)
+    target_compile_options(ds4_s69_splitv_sample_test PRIVATE /utf-8)
+  endif()
+  set_target_properties(ds4_s69_splitv_sample_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME ds4_s69_splitv_sample_test COMMAND ds4_s69_splitv_sample_test)
+endif()
+
 # Cleanroom multi-vendor backends (Apple Metal + AMD HIP 4-arch + Intel SYCL Xe2).
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dsv41_multivendor.cmake")
   include("${CMAKE_CURRENT_SOURCE_DIR}/dsv41_multivendor.cmake")
