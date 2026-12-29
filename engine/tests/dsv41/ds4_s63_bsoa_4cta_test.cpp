@@ -19,7 +19,7 @@ int main() {
 
     CHECK(smem_fits_4cta_volta(IQ1_SMEM),   "kIQ1_S/kIQ1_M BM=64 (22,784 B) fits 4 CTAs/SM on 96 KiB Volta!");
     CHECK(!smem_fits_4cta_volta(IQ2S_SMEM), "kIQ2_S BM=64 (26,880 B) exceeds 4 CTAs/SM -> stays 3-CTA");
-    CHECK(bsoa_bm64_4cta_from_env(nullptr) && !bsoa_bm64_4cta_from_env("0"), "DS4_BSOA_BM64_4CTA env policy");
+    CHECK(!bsoa_bm64_4cta_from_env(nullptr) && bsoa_bm64_4cta_from_env("1"), "DS4_BSOA_BM64_4CTA opt-in policy");
 
     if (g_fail == 0) {
         std::printf("ds4_s63_bsoa_4cta_test: ALL PASS\n");

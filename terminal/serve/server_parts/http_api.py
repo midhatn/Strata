@@ -45,10 +45,11 @@ class Server(ThreadingHTTPServer):
     # On Windows SO_REUSEADDR lets a second server bind a port that is already serving, and requests then land on
     # either one (a forgotten second start of run-<model>.bat).  Without it the second start fails loudly instead.
     allow_reuse_address = os.name != "nt"
+    daemon_threads = True
     # socketserver listens with a backlog of 5: a burst of 30-40 clients at once got "connection reset by peer" on the
     # first ones (measured on 4 x R9700, also with one request at a time); the requests wait in the server, not the kernel
     # (STRATA_HTTP_BACKLOG overrides it)
-    request_queue_size = max(5, int(os.environ.get("STRATA_HTTP_BACKLOG") or 256))
+    request_queue_size = max(5, int(os.environ.get("STRATA_HTTP_BACKLOG") or 512))
 
     def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
         if ":" in server_address[0]:
@@ -182,6 +183,11 @@ if hasattr(socket, "AF_UNIX") and hasattr(socketserver, "UnixStreamServer"):
             self._lock_path: Path | None = None
             uds_path = validate_uds_path(server_address)
             super().__init__(str(uds_path), RequestHandlerClass, bind_and_activate)
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * 1024 * 1024)
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2 * 1024 * 1024)
+            except OSError:
+                pass
 
         def _release_uds_lock(self) -> None:
             fd = self._lock_fd

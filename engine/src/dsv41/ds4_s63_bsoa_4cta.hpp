@@ -13,7 +13,7 @@ constexpr size_t kVoltaMaxSmemPerSm = 98304u;
 constexpr size_t kVoltaMaxRegsPerSm = 65536u;
 
 inline bool bsoa_bm64_4cta_from_env(const char* e) noexcept {
-    return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+    return e != nullptr && *e != '\0' && std::atoi(e) != 0;   // opt-in default 0 (3-CTA dbl-buf wins by ~400ms on 30K!)
 }
 
 inline bool bsoa_bm64_4cta_enabled() noexcept {
