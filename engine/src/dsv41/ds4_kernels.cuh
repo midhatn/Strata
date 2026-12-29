@@ -327,6 +327,12 @@ struct AttnCkv {
 bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, const int* sel, int sel_stride,
                       const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out,
                       cudaStream_t s, bool one, const AttnScratch* scr);
+/// Wave S68-C3: query active V8 decode readiness & SM count, and launch coalesced 128-bit FP4 c_KV spill gather.
+bool attn_v8_active();
+int active_sm_count();
+void gather_spilled_fp4_ckv(const AttnCkv& c, const int* sel, int sel_stride, const AttnRows& a,
+                            const int* slot_of_t, int T, int kcap, uint8_t* dst_ckv, int* dst_sel,
+                            cudaStream_t s);
 /// The window buffer: ext[r] = ring[(p0 - n + r) % n] for the n rows before p0 (zeros before position 0); afterwards
 /// ring[(p0 + t) % n] = ext[n + t] for t < T.  The ring's rows kKvFp8 (each group of 32 at the smallest power-of-two
 /// scale its BF16 values fit under: exact for values on the FP8 grid, the window's), the window buffer's BF16 (p0 = n:

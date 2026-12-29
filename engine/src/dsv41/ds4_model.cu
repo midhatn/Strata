@@ -55,6 +55,7 @@
 #include "ds4_s66_sel_partition.hpp"
 #include "ds4_s68_cpu_spec.hpp"
 #include "ds4_s68_prefill.hpp"
+#include "ds4_s68_vmm_ckv.hpp"
 #include "ds4_model.hpp"
 #include "ds4_lane_wave.hpp"
 #include "ds4_pctree.hpp"
@@ -947,6 +948,9 @@ struct Dev {
     // Wave S16: NVLink TP=2 P2P sync flags (allocated via raw cudaMalloc, peer-accessible)
     unsigned* s16_flags = nullptr;
     unsigned s16_chunk_seq = 0;
+    unsigned s16_spill_seq = 0;   // Wave S68-C3: monotonic TP=2 spill-gather ready sequence
+    uint64_t topk_epoch = 0;      // Wave S68-C3: bumped on every d.topk write / pass entry
+    strata::ds4::s68::SpillYocoCache spill_cache;
     // Wave S17: DS4_TP_IDX_SPLIT=1 bidirectional NVLink Top-K/cand scratch (0 B VRAM when OFF, 2.50 MiB/dev when ON)
     strata::ds4::idx_s17::SplitScratch idx_split;
 #if STRATA_DS4_HAS_VMM
@@ -1925,9 +1929,26 @@ struct Model::Impl {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     // Wave S29.1: Always check cudaGraphUpload; never cache a half-uploaded graph on driver OOM,
     // always clear cudaGetLastError(), and auto-reclaim stale graph driver VRAM on cudaErrorMemoryAllocation.
+    static void sync_dev_streams_for_graph_destroy(Dev& dev) {
+        int prev_dev = -1;
+        (void) cudaGetDevice(&prev_dev);
+        if (cudaSetDevice(dev.id) == cudaSuccess) {
+            if (dev.st != nullptr) (void) cudaStreamSynchronize(dev.st);
+            if (dev.sh_st != nullptr) (void) cudaStreamSynchronize(dev.sh_st);
+        }
+        if (prev_dev >= 0 && prev_dev != dev.id) (void) cudaSetDevice(prev_dev);
+    }
+    static void destroy_graph_exec_synced(Dev& dev, cudaGraphExec_t old_e) {
+        if (old_e == nullptr) return;
+        sync_dev_streams_for_graph_destroy(dev);
+        (void) cudaGraphExecDestroy(old_e);
+    }
     static void reclaim_dev_graphs_on_oom(Dev& dev, cudaError_t e) {
         (void) cudaGetLastError();
         if (e == cudaErrorMemoryAllocation) {
+            const size_t n_live = dev.full_stage_graphs.map.size() + dev.stage_graphs.map.size() +
+                                  dev.ffn_graphs.live_count();
+            if (n_live > 0u) sync_dev_streams_for_graph_destroy(dev);
             dev.full_stage_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
             dev.stage_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
             dev.ffn_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
@@ -13196,27 +13217,65 @@ struct Model::Impl {
         if (!vmm_elastic_reclaim_on() || dp.released_dev_ids.empty()) return 0;
         const strata::ds4::vmm::Api& a = strata::ds4::vmm::api();
         if (!a.ok || dp.gran == 0) return 0;
-        const int loc_id = dp.released_dev_ids.back();
-        dp.released_dev_ids.pop_back();
-        CUmemAllocationProp cprop{};
-        cprop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-        cprop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        cprop.location.id = loc_id;
-        CUmemGenericAllocationHandle h = 0;
-        const CUresult r = a.create(&h, dp.gran, &cprop, 0);
-        if (r != CUDA_SUCCESS) {
-            dp.released_dev_ids.push_back(loc_id);
-            if (r == CUDA_ERROR_OUT_OF_MEMORY) {
-                ++dp.elastic_remat_oom;
-                return 0;   // graceful spill-to-RAM fallback under external VRAM pressure
-            }
-            err = "kv_pool: elastic cuMemCreate failed (CUresult " + std::to_string((int) r) + ") on CUDA" + std::to_string(loc_id);
-            return -1;
+        // Wave S68-C1: On elastic cuMemCreate OOM, reclaim cached CUDA graphs on that device + retry once,
+        // then scan peer device IDs in dp.released_dev_ids instead of LIFO head-of-line locking on a full GPU.
+        const int prefer_dev = (strata::ds4::s62::kv_local_first_enabled() && di < devs.size()) ? devs[di].id : -1;
+        CUmemGenericAllocationHandle created_h = 0;
+        CUresult hard_r = CUDA_SUCCESS;
+        const auto acq_res = strata::ds4::s68::acquire_released_slab_with_fallback(
+            dp.released_dev_ids, prefer_dev, strata::ds4::s68::vmm_elastic_oom_fix_enabled(),
+            [&](int loc_id) -> strata::ds4::s68::SlabCreateStatus {
+                CUmemAllocationProp cprop{};
+                cprop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+                cprop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                cprop.location.id = loc_id;
+                CUmemGenericAllocationHandle h = 0;
+                const CUresult r = a.create(&h, dp.gran, &cprop, 0);
+                if (r == CUDA_SUCCESS) {
+                    created_h = h;
+                    return strata::ds4::s68::SlabCreateStatus::kOk;
+                }
+                if (r == CUDA_ERROR_OUT_OF_MEMORY) return strata::ds4::s68::SlabCreateStatus::kOom;
+                hard_r = r;
+                return strata::ds4::s68::SlabCreateStatus::kHardError;
+            },
+            [&](int loc_id) -> bool {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                Dev* d_loc = nullptr;
+                for (Dev& dv : devs) {
+                    if (dv.id == loc_id) { d_loc = &dv; break; }
+                }
+                if (d_loc == nullptr) return false;
+                const size_t n_gr = d_loc->full_stage_graphs.map.size() +
+                                    d_loc->stage_graphs.map.size() +
+                                    d_loc->ffn_graphs.live_count();
+                if (n_gr == 0u) return false;
+                int prev_dev = -1;
+                (void) cudaGetDevice(&prev_dev);
+                if (cudaSetDevice(d_loc->id) == cudaSuccess) {
+                    if (d_loc->st != nullptr) (void) cudaStreamSynchronize(d_loc->st);
+                    if (d_loc->sh_st != nullptr) (void) cudaStreamSynchronize(d_loc->sh_st);
+                    reclaim_dev_graphs_on_oom(*d_loc, cudaErrorMemoryAllocation);
+                }
+                if (prev_dev >= 0) (void) cudaSetDevice(prev_dev);
+                return true;
+#else
+                (void) loc_id;
+                return false;
+#endif
+            });
+        dp.elastic_remat_oom += (size_t) acq_res.oom_attempts;
+        if (acq_res.status == strata::ds4::s68::SlabCreateStatus::kOk) {
+            dp.chunk_loc[created_h] = acq_res.loc_id;
+            ++dp.elastic_remat_total;
+            out_h = created_h;
+            return 1;
         }
-        dp.chunk_loc[h] = loc_id;
-        ++dp.elastic_remat_total;
-        out_h = h;
-        return 1;
+        if (acq_res.status == strata::ds4::s68::SlabCreateStatus::kOom) {
+            return 0;   // graceful spill-to-RAM fallback under external VRAM pressure
+        }
+        err = "kv_pool: elastic cuMemCreate failed (CUresult " + std::to_string((int) hard_r) + ") on CUDA" + std::to_string(acq_res.loc_id);
+        return -1;
     }
     // Release already-unmapped (refcount-0) idle physical slabs in dp.free_chunks via cuMemRelease,
     // keeping all contiguous VA reservations intact (zero VA fragmentation).
@@ -14215,6 +14274,7 @@ struct Model::Impl {
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
             (void) cudaStreamSynchronize(d.st);
+            if (d.kv_dma_st != nullptr) (void) cudaStreamSynchronize(d.kv_dma_st);
         }
 
         struct PromotedBuf {
@@ -29716,6 +29776,8 @@ struct Model::Impl {
         const int D = g.dim, H = g.hc;
         bool started = false;
         std::vector<char> got(srcs.size(), 0);
+        ++d.topk_epoch;
+        d.spill_cache.invalidate();
         for (int il = 0; il < g.nl; ++il) {
             Layer& L0 = L[(size_t) il];
             if (pass_filter >= 0 && L0.pass != pass_filter) continue;
@@ -29738,6 +29800,8 @@ struct Model::Impl {
                     init_pre(d.pre, T, s);
                 } else {
                     if (!decode_hand_get(d, mi, il, T, wp.win, s, err)) return false;
+                    ++d.topk_epoch;
+                    d.spill_cache.invalidate();
                 }
             }
             // the compressed KV / index keys another group's source layer wrote this window
@@ -29754,6 +29818,7 @@ struct Model::Impl {
                         if (!multi_get(sidx, di, wp, err)) return false;
                     }
                     if (kv_shared_grp(L0.grp)) tp_p2p_kv_sync(d, mi, nullptr, 0, s);
+                    d.spill_cache.invalidate();
                     continue;
                 }
                 const int64_t g_first = p0 / sr.ratio;
@@ -29879,7 +29944,7 @@ struct Model::Impl {
                                         for (int jl = il; jl <= il_end; ++jl) ex_ops += (int64_t) T * L[(size_t) jl].k_exp;
                                         strata::ds4::s17::FullStageGraphEntry ne{fexec, cap_ar, ex_ops, h_after, h2_after, 0ull};
                                         d.full_stage_graphs.store(fkey, ne, strata::ds4::s17::full_stage_graph_cap(),
-                                                                  [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+                                                                  [&d](cudaGraphExec_t old_e) { destroy_graph_exec_synced(d, old_e); });
                                         fent = d.full_stage_graphs.lookup(fkey);
                                     } else {
                                         if (fexec != nullptr) cudaGraphExecDestroy(fexec);
@@ -30326,6 +30391,7 @@ struct Model::Impl {
         if (NHL > 0) {
             const int sp_seq = (wp.nrow > 0) ? wp.rseq[r0] : sq_bound;
             const bool ckv_sp_sq = (!l.mtp && kv_slot_is_spilled(sp_seq));
+            d.spill_cache.invalidate();
             sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
                         1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, 0, &d.attn_scr,
                         l.mtp ? nullptr : A.pfx_ckv, l.mtp ? 0 : (int) A.pfx_ckv_n, ckv_sp_sq);
@@ -30871,6 +30937,10 @@ struct Model::Impl {
         if (any_ng_m && !kv_fenced_m && !idx_synced) {
             tp_p2p_kv_sync(d, mi, nullptr, 0, s);
         }
+        if (l.ix_src && !l.mtp) {
+            ++d.topk_epoch;
+            d.spill_cache.invalidate();
+        }
         if (NHL == 0) return true;
         const float scale = 1.0f / std::sqrt((float) HD);
         if (l.mtp) {
@@ -30880,6 +30950,8 @@ struct Model::Impl {
                 io.base[t] = u.e0 + g.win;
                 io.n[t] = u.n;
             }
+            ++d.topk_epoch;
+            d.spill_cache.invalidate();
             iota_rows_at(d.topk, T, io, ts, s);
             sparse_attn(d.q, d.mext, d.mext, d.topk, ts, ar, l.sink, NHL, HD, T, scale, d.o, s, kKvBf16, 0, &d.attn_scr);
         } else {
@@ -30888,6 +30960,7 @@ struct Model::Impl {
                 cls[k] = attn_few(mp.run[k].n, ts, &d.attn_scr) ? (mp.run[k].n == 1 ? 1 : 2) : 0;
             MaSpan sp[kMaRows];
             const int ns = ma_spans(mp, cls, d.mscr.max_t, sp);
+            if (ns != 1) d.spill_cache.invalidate();
             for (int i = 0; i < ns; ++i) {
                 const MaSpan& b = sp[i];
                 AttnRows a{};
@@ -30904,12 +30977,116 @@ struct Model::Impl {
                 float* qb = d.q + (size_t) b.r0 * HQ;
                 float* ob = d.o + (size_t) b.r0 * HQ;
                 int* sel = d.topk + (size_t) b.r0 * ts;
-                if (b.cls == 0)
+                if (b.cls == 0) {
+                    d.spill_cache.invalidate();
                     sparse_attn(qb, d.mext, c.ckv[0], sel, ts, a, l.sink, NHL, HD, b.n, scale, ob, s, kKvFp4, 0, &d.attn_scr,
                                 c.pfx[0], c.pfx_n[0], (c.spilled_mask & 1u) != 0u);
-                else if (!sparse_attn_rows(qb, d.mext, c, sel, ts, a, l.sink, NHL, HD, b.n, scale, ob, s, b.cls == 1, &d.mscr)) {
-                    err = "DS4_MULTI_ATTN: sparse_attn_rows refused";
-                    return false;
+                } else {
+                    AttnCkv c_call = c;
+                    const int* sel_call = sel;
+                    int sel_stride_call = ts;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                    static_assert(strata::ds4::s68::kSpillGatherDoneFlagSlot < strata::ds4::vram_s16::kNumFlags,
+                                  "s68 spill flag slot exceeds s16_flags");
+                    bool used_s68_cache = false;
+                    if (c.spilled_mask != 0u && l.src >= 0 && HD == 512 && b.n >= 1 && b.n <= kWin &&
+                        (NHL % 8) == 0 && d.mscr.rows != nullptr && ts > 0 &&
+                        !d.trunk_graph_capturing && !d.mtp_graph_capturing &&
+                        strata::ds4::s25::spill_gather_enabled() &&
+                        strata::ds4::s68::spill_gather_yoco_cache_enabled() &&
+                        attn_v8_active()) {
+                        const Group& G = groups[(size_t) L0.grp];
+                        int nh0 = NHL, nh1 = NHL;
+                        bool tp_ok = false;
+                        if (ns == 1 && wp.par && L0.nm == 2 && G.mem.size() == 2 && G.p2p_ok &&
+                            strata::ds4::s68::spill_gather_tp_share_enabled()) {
+                            nh0 = member(L0, 0).ahn;
+                            nh1 = member(L0, 1).ahn;
+                            const Dev& d0_g = devs[(size_t) G.mem[0]];
+                            const Dev& d1_g = devs[(size_t) G.mem[1]];
+                            bool peer_mscr_ok = true;
+#if STRATA_DS4_HAS_VMM
+                            if (d0_g.vmm_arena.enabled) peer_mscr_ok = (d0_g.vmm_arena.peer_id == d1_g.id);
+#endif
+                            tp_ok = (nh0 > 0 && (nh0 % 8) == 0 && nh1 > 0 && (nh1 % 8) == 0 &&
+                                     d0_g.mscr.rows != nullptr && d1_g.mscr.rows != nullptr &&
+                                     d0_g.mscr.max_t == d1_g.mscr.max_t && d0_g.mscr.cap == d1_g.mscr.cap &&
+                                     d0_g.s16_flags != nullptr && d1_g.s16_flags != nullptr && peer_mscr_ok);
+                        }
+                        int explicit_total_max = 0;
+                        int nsel_cap = 0;
+                        for (int t = 0; t < b.n; ++t) {
+                            explicit_total_max = std::max(explicit_total_max, a.nwin[t] + a.nsel[t]);
+                            nsel_cap = std::max(nsel_cap, a.nsel[t]);
+                        }
+                        nsel_cap = std::min(ts, nsel_cap);
+                        const Dev& base_d = tp_ok ? devs[(size_t) G.mem[0]] : d;
+                        const size_t scr_bytes = (size_t) base_d.mscr.max_t * (size_t) base_d.mscr.cap * (size_t) HD * sizeof(uint16_t);
+                        const int sm_cnt = active_sm_count();
+                        const bool h8_dec = strata::ds4::mla_s20::attn_v8_h8_dec_enabled();
+                        const bool fused_r = strata::ds4::mla_s20::attn_v8_fused_reduce_enabled();
+                        const int64_t h8_min = strata::ds4::mla_s20::attn_v8_h8_min_ctx_setting();
+                        const bool has_done = (d.mscr.split_done != nullptr);
+                        const size_t cur_part_b = strata::ds4::s68::compute_v8_part_bytes(
+                            NHL, b.n, explicit_total_max, sm_cnt, scr_bytes, has_done, h8_dec, fused_r, h8_min);
+                        const size_t max_part_b = tp_ok
+                            ? std::max(
+                                  strata::ds4::s68::compute_v8_part_bytes(
+                                      nh0, b.n, explicit_total_max, sm_cnt, scr_bytes, has_done, h8_dec, fused_r, h8_min),
+                                  strata::ds4::s68::compute_v8_part_bytes(
+                                      nh1, b.n, explicit_total_max, sm_cnt, scr_bytes, has_done, h8_dec, fused_r, h8_min))
+                            : cur_part_b;
+                        const auto gplan = strata::ds4::s68::plan_spill_gather_top(
+                            b.n, nsel_cap, c.spilled_mask, scr_bytes, max_part_b, true);
+                        if (gplan.active) {
+                            const strata::ds4::s68::SpillYocoKey skey{
+                                wp.win, L0.pass, l.src, d.topk_epoch, b.r0, b.n, ts, nsel_cap, c.spilled_mask,
+                                strata::ds4::s68::hash_spill_rows(wp.rseq + b.r0, wp.rpos + b.r0, a.nsel, c.pfx_n, b.n),
+                                tp_ok};
+                            uint8_t* scr_b = reinterpret_cast<uint8_t*>(base_d.mscr.rows);
+                            uint8_t* dst_ckv = scr_b + gplan.ckv_offset_b;
+                            int* dst_sel = reinterpret_cast<int*>(scr_b + gplan.sel_offset_b);
+                            if (d.spill_cache.matches(skey, cur_part_b)) {
+                                ++d.spill_cache.hits;
+                            } else {
+                                ++d.spill_cache.misses;
+                                if (tp_ok) {
+                                    const unsigned sp_sq = ++d.s16_spill_seq;
+                                    if (mi == 0) {
+                                        gather_spilled_fp4_ckv(c, sel, ts, a, gplan.slot_of_t, b.n, gplan.kcap, dst_ckv, dst_sel, s);
+                                        Dev& d1_g = devs[(size_t) G.mem[1]];
+                                        strata::ds4::vram_s16::s16_p2p_signal_k<<<1, 32, 0, s>>>(
+                                            d1_g.s16_flags + strata::ds4::s68::kSpillGatherDoneFlagSlot, sp_sq, nullptr, 0u);
+                                    } else {
+                                        strata::ds4::vram_s16::s16_p2p_wait_k<<<1, 32, 0, s>>>(
+                                            d.s16_flags + strata::ds4::s68::kSpillGatherDoneFlagSlot, sp_sq, nullptr, 0u);
+                                    }
+                                } else {
+                                    gather_spilled_fp4_ckv(c, sel, ts, a, gplan.slot_of_t, b.n, gplan.kcap, dst_ckv, dst_sel, s);
+                                }
+                                d.spill_cache.store(skey, gplan, dst_ckv, dst_sel);
+                            }
+                            const auto& cp_plan = d.spill_cache.plan;
+                            for (int t = 0; t < b.n; ++t) {
+                                if (cp_plan.slot_of_t[t] >= 0) {
+                                    c_call.ckv[t] = d.spill_cache.ckv_base +
+                                        (size_t) cp_plan.slot_of_t[t] * (size_t) cp_plan.kcap * strata::ds4::s25::kFp4CkvRowBytes;
+                                    c_call.pfx[t] = nullptr;
+                                    c_call.pfx_n[t] = 0;
+                                }
+                            }
+                            c_call.spilled_mask = 0u;
+                            sel_call = d.spill_cache.sel_base;
+                            sel_stride_call = cp_plan.kcap;
+                            used_s68_cache = true;
+                        }
+                    }
+                    if (!used_s68_cache) d.spill_cache.invalidate();
+#endif
+                    if (!sparse_attn_rows(qb, d.mext, c_call, sel_call, sel_stride_call, a, l.sink, NHL, HD, b.n, scale, ob, s, b.cls == 1, &d.mscr)) {
+                        err = "DS4_MULTI_ATTN: sparse_attn_rows refused";
+                        return false;
+                    }
                 }
             }
         }
@@ -31450,7 +31627,7 @@ struct Model::Impl {
                         if (ue != cudaSuccess) reclaim_dev_graphs_on_oom(d, ue);
                         if (ue == cudaSuccess && sexec != nullptr) {
                             d.stage_graphs.store(skey, sexec, cap_ar, stg_cap,
-                                                 [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
+                                                 [&d](cudaGraphExec_t old_e) { destroy_graph_exec_synced(d, old_e); });
                             sgr_ready = true;
                         } else {
                             if (sexec != nullptr) cudaGraphExecDestroy(sexec);
@@ -31572,10 +31749,10 @@ struct Model::Impl {
             if (!fgr_ready) {
                 static const size_t ffn_cap = [] {
                     const char* e = std::getenv("DS4_FFN_GRAPH_CAP");
-                    const int v = e != nullptr ? std::atoi(e) : 48;
-                    return strata::ds4::nvl::FfnGraphCache<cudaGraphExec_t>::clamp_cap(v > 0 ? (size_t) v : 48u);
+                    const int v = e != nullptr ? std::atoi(e) : 64;
+                    return strata::ds4::nvl::FfnGraphCache<cudaGraphExec_t>::clamp_cap(v > 0 ? (size_t) v : 64u);
                 }();
-                d.ffn_graphs.evict_for(fkey, [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); }, ffn_cap);
+                d.ffn_graphs.evict_for(fkey, [&d](cudaGraphExec_t old_e) { destroy_graph_exec_synced(d, old_e); }, ffn_cap);
                 float *h_sv = d.h, *h2_sv = d.h2;
                 const unsigned ar_sv = d.ar_seq;
                 const unsigned* prev_ar_ptr = d.mtp_ar_ptr;
@@ -31721,7 +31898,7 @@ struct Model::Impl {
                         const cudaError_t ue = (ie == cudaSuccess && fexec != nullptr) ? upload_graph_checked(d, fexec, s) : ie;
                         if (ue != cudaSuccess) reclaim_dev_graphs_on_oom(d, ue);
                         if (ue == cudaSuccess && fexec != nullptr) {
-                            d.ffn_graphs.store(fkey, fexec, [](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); },
+                            d.ffn_graphs.store(fkey, fexec, [&d](cudaGraphExec_t old_e) { destroy_graph_exec_synced(d, old_e); },
                                                cap_ar, ffn_cap);
                             fgr_ready = true;
                         } else {

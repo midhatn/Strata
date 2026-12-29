@@ -239,13 +239,13 @@ inline HybridAllocResult hybrid_allocate_spipe(const std::vector<HybridSlotInput
 struct FsgS20Cfg {
     bool fsg_taps = true;     // DS4_FSG_TAPS (default 1 when FSG=1; 0 rolls back L37..39 tap exclusion)
     bool fsg_multi = false;   // DS4_FSG_MULTI (opt-in 0 default to avoid variable-T graph churn; 1 enables)
-    int multi_stg_cap = 512;  // DS4_STAGE_GRAPH_CAP default under multi-slot (avoids T-variance LRU thrash)
+    int multi_stg_cap = 128;  // DS4_STAGE_GRAPH_CAP default under multi-slot (Wave S68-C1: bounds graph VRAM)
 
     static FsgS20Cfg from_env() {
         FsgS20Cfg c;
         c.fsg_taps = env_int("DS4_FSG_TAPS", 1) != 0;
         c.fsg_multi = env_int("DS4_FSG_MULTI", 0) != 0;
-        c.multi_stg_cap = std::clamp(env_int("DS4_STAGE_GRAPH_CAP", 512), 16, 2048);
+        c.multi_stg_cap = std::clamp(env_int("DS4_STAGE_GRAPH_CAP", 128), 16, 2048);
         return c;
     }
 

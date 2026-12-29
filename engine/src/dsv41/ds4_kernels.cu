@@ -18,6 +18,7 @@
 #include "ds4_mla_s20.cuh"
 #include "ds4_idx_s25.hpp"
 #include "ds4_s66_sel_partition.hpp"
+#include "ds4_s68_vmm_ckv.hpp"
 #include "ds4_wmma.cuh"
 #include "ds4_experts_rule.hpp"
 
@@ -12322,7 +12323,8 @@ static bool attn_v8_split_run(const float* q, const uint16_t* win, const AttnCkv
     AttnCkv c_eff = c;
     const int* sel_eff = sel;
     int sel_stride_eff = sel_stride;
-    if (c.spilled_mask != 0u && has_scr && sel != nullptr && sel_stride > 0 && (hb * S) > 1) {
+    if (c.spilled_mask != 0u && has_scr && sel != nullptr && sel_stride > 0 &&
+        strata::ds4::s68::should_use_spill_gather(hb, S, strata::ds4::s68::spill_gather_coalesce_h32_enabled())) {
         int nsel_cap = 0;
         if (graphed_gen) {
             nsel_cap = std::min(sel_stride, std::max(0, a.kcap));
@@ -12613,6 +12615,35 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
 
 bool attn_few(int T, int sel_stride, const AttnScratch* scr) {
     return T >= 1 && T <= kAttnScratchT && scr != nullptr && scr->rows != nullptr && T <= scr->max_t && sel_stride <= scr->cap;
+}
+
+bool attn_v8_active() {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    return attn_v8_now() && attn_v7_dec_mode() >= 1;
+#else
+    return false;
+#endif
+}
+
+int active_sm_count() {
+    return sm_count();
+}
+
+void gather_spilled_fp4_ckv(const AttnCkv& c, const int* sel, int sel_stride, const AttnRows& a,
+                            const int* slot_of_t, int T, int kcap, uint8_t* dst_ckv, int* dst_sel,
+                            cudaStream_t s) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    if (T < 1 || T > kWin || kcap <= 0 || sel == nullptr || sel_stride <= 0 ||
+        dst_ckv == nullptr || dst_sel == nullptr || slot_of_t == nullptr) return;
+    SpillSlotMap smap{};
+    for (int t = 0; t < kWin; ++t) smap.slot[t] = (t < T) ? slot_of_t[t] : -1;
+    const int gx = std::max(1, cdiv(kcap, 16));
+    strata_ds4_launch(gather_spilled_fp4_ckv_kernel, dim3(gx, T), 256, 0, s,
+                      c, sel, sel_stride, a, smap, kcap, dst_ckv, dst_sel);
+#else
+    (void) c; (void) sel; (void) sel_stride; (void) a; (void) slot_of_t;
+    (void) T; (void) kcap; (void) dst_ckv; (void) dst_sel; (void) s;
+#endif
 }
 
 bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, const int* sel, int sel_stride,
