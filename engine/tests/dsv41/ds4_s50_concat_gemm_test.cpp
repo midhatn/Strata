@@ -41,7 +41,7 @@ int main() {
 
     // 3. Env policies
     CHECK(s13_concat_from_env(nullptr) && !s13_concat_from_env("0"), "DS4_S13_CONCAT policy");
-    CHECK(attn_proj_concat_from_env(nullptr) && !attn_proj_concat_from_env("0"), "DS4_ATTN_PROJ_CONCAT policy");
+    CHECK(!attn_proj_concat_from_env(nullptr) && attn_proj_concat_from_env("1"), "DS4_ATTN_PROJ_CONCAT opt-in policy");
     CHECK(engram_f16_dequant_from_env(nullptr) && !engram_f16_dequant_from_env("0"), "DS4_ENGRAM_F16_DEQUANT policy");
 
     if (g_fail == 0) {

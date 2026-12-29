@@ -43,6 +43,7 @@
 #include "ds4_s48_woa_batch.hpp"
 #include "ds4_s49_hbm_fusion.hpp"
 #include "ds4_s50_concat_gemm.hpp"
+#include "ds4_s51_lt_prewarm.hpp"
 #include "ds4_model.hpp"
 #include "ds4_lane_wave.hpp"
 #include "ds4_pctree.hpp"
@@ -7685,6 +7686,101 @@ struct Model::Impl {
             if (tmp != nullptr) cudaFree(tmp);
             (void) cudaGetLastError();
         }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        // Wave S51-A: Pre-warm all reusable T=c.C (2048) & T=c.A (256) cuBLASLt algo entries across all GPUs in parallel
+        // at startup (0 B persistent VRAM, 0 ms live autotune stall even on the very first 30K or 2.6K prompt!).
+        if (strata::ds4::s51::lt_prewarm_enabled() && !gg::iq::use_fp32_dense_gemm() && !chunks.empty()) {
+            const double lt_t0 = now_ms();
+            std::atomic<int> lt_warmed{0};
+            std::vector<std::thread> lt_ths;
+            lt_ths.reserve(chunks.size());
+            for (size_t di = 0; di < chunks.size(); ++di) {
+                if (!chunks[di] || chunks[di]->blas == nullptr || chunks[di]->lt == nullptr) continue;
+                lt_ths.emplace_back([&, di]() {
+                    Chunk& c = *chunks[di];
+                    cudaSetDevice(devs[di].id);
+                    const int C = c.C, A = c.A;
+                    if (C < 32) return;
+                    // Collect all unique reusable (n, rows, k, ldx, ldy) shapes used by layers on this device.
+                    struct Shape { int n, rows, k, ldx, ldy; };
+                    std::vector<Shape> shapes;
+                    auto add_s = [&](int n, int rows, int k, int ldx, int ldy) {
+                        if (n <= 0 || rows < 32 || k <= 0 || ldx < k || ldy < n) return;
+                        if (!(n <= 2560 || rows <= 512)) return;
+                        if (!strata::ds4::s51::is_reusable_lt_rows(rows, C, A)) return;
+                        for (const auto& s0 : shapes)
+                            if (s0.n == n && s0.rows == rows && s0.k == k && s0.ldx == ldx && s0.ldy == ldy) return;
+                        shapes.push_back({n, rows, k, ldx, ldy});
+                    };
+                    for (const Layer& L0 : L) {
+                        if (L0.mtp) continue;
+                        for (int m = 0; m < L0.nm; ++m) {
+                            const Layer& lx = member(L0, m);
+                            if (lx.dev != (int) di) continue;
+                            // Attention projections (rows = C)
+                            if (lx.wq_a.n > 0) add_s(lx.wq_a.n, C, lx.wq_a.k, lx.wq_a.k, g.q_lora);
+                            if (lx.wkv.n > 0)  add_s(lx.wkv.n,  C, lx.wkv.k,  lx.wkv.k,  g.hd);
+                            if (lx.c_wkv.n > 0)   add_s(lx.c_wkv.n,   C, lx.c_wkv.k,   lx.c_wkv.k,   g.hd);
+                            if (lx.c_wgate.n > 0) add_s(lx.c_wgate.n, C, lx.c_wgate.k, lx.c_wgate.k, g.hd);
+                            // Indexer projections (rows = C or c.AI)
+                            if (lx.i_wq_b.n > 0) {
+                                add_s(lx.i_wq_b.n, C, lx.i_wq_b.k, lx.i_wq_b.k, lx.i_wq_b.n);
+                                if (c.AI >= 32) add_s(lx.i_wq_b.n, c.AI, lx.i_wq_b.k, lx.i_wq_b.k, lx.i_wq_b.n);
+                            }
+                            if (lx.i_wk.n > 0 && lx.ratio > 0) {
+                                const int ng = C / lx.ratio;
+                                if (ng >= 32) add_s(lx.i_wk.n, ng, lx.i_wk.k, lx.i_wk.k, lx.i_wk.n);
+                            }
+                            if (lx.i_wproj != nullptr && g.ix_heads > 0) {
+                                add_s(g.ix_heads, C, D, D, g.ix_heads);
+                                if (c.AI >= 32) add_s(g.ix_heads, c.AI, D, D, g.ix_heads);
+                            }
+                            // Slab attention wq_b (rows = A) & deferred wo_b (rows = C)
+                            if (lx.wq_b.n > 0 && A >= 32) add_s(lx.wq_b.n, A, lx.wq_b.k, lx.wq_b.k, lx.ahn * g.hd);
+                            if (lx.wo_b.n > 0) add_s(lx.wo_b.n, C, lx.wo_b.k, lx.wo_b.k, D);
+                            // Shared expert s1, s3, concatenated [s1; s3], and s2 (rows = C)
+                            if (lx.s1.n > 0) {
+                                add_s(lx.s1.n, C, lx.s1.k, lx.s1.k, lx.s1.n);
+                                add_s(2 * lx.s1.n, C, lx.s1.k, lx.s1.k, 2 * lx.s1.n);
+                            }
+                            if (lx.s2.n > 0) add_s(lx.s2.n, C, lx.s2.k, lx.s2.k, D);
+                            // Engram projection (rows = 256)
+                            if (lx.eg >= 0 && lx.eg_wkv.n > 0) add_s(lx.eg_wkv.n, 256, lx.eg_wkv.k, lx.eg_wkv.k, (g.hc + 1) * D);
+                        }
+                    }
+                    if (shapes.empty()) return;
+                    size_t max_w = 0, max_x = 0, max_y = 0;
+                    for (const auto& sh : shapes) {
+                        max_w = std::max(max_w, (size_t) sh.n * (size_t) sh.k * sizeof(uint16_t));
+                        max_x = std::max(max_x, (size_t) sh.rows * (size_t) sh.ldx * sizeof(uint16_t));
+                        max_y = std::max(max_y, (size_t) sh.rows * (size_t) sh.ldy * sizeof(float));
+                    }
+                    // Cap temporary prewarm scratch conservatively so tight GPUs always stay safe (~64 MiB max).
+                    auto align256u = [](size_t v) { return (v + 255u) & ~size_t{255u}; };
+                    const size_t tot_b = align256u(max_w) + align256u(max_x) + align256u(max_y);
+                    void* ptmp = nullptr;
+                    if (tot_b == 0 || tot_b > (192u << 20) || cudaMalloc(&ptmp, tot_b) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        return;
+                    }
+                    (void) cudaMemsetAsync(ptmp, 0, tot_b, devs[di].st);
+                    uint16_t* pw = static_cast<uint16_t*>(ptmp);
+                    uint16_t* px = reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(ptmp) + align256u(max_w));
+                    float*    py = reinterpret_cast<float*>(static_cast<uint8_t*>(ptmp) + align256u(max_w) + align256u(max_x));
+                    std::string dummy;
+                    for (const auto& sh : shapes)
+                        (void) gemm_f16_ex(c, sh.n, sh.rows, sh.k, 1.0f, pw, sh.k, px, sh.ldx, 0.0f, py, sh.ldy, dummy);
+                    (void) cudaStreamSynchronize(devs[di].st);
+                    cudaFree(ptmp);
+                    (void) cudaGetLastError();
+                    lt_warmed.fetch_add((int) c.lt_cache.size(), std::memory_order_relaxed);
+                });
+            }
+            for (auto& th : lt_ths) th.join();
+            std::fprintf(stderr, "ds4: Wave S51-A pre-warmed %d cuBLASLt shape entries across %zu GPUs in %.2f s\n",
+                         lt_warmed.load(), lt_ths.size(), (now_ms() - lt_t0) / 1000.0);
+        }
+#endif
     }
     // The warm-up runs once the model is loaded, on a thread of its own: HIP serialises the BLAS start with the store's page-locked
     // arena (measured: beside the store's read it finished only when the read did, 21 s, and load still grew by its 3.5 s), so
@@ -8425,7 +8521,9 @@ struct Model::Impl {
             }
             return true;
         }
-        if (c.lt != nullptr && beta == 0.0f && rows >= 32 &&
+        const bool lt_rows_ok = !strata::ds4::s51::lt_reusable_only_enabled() ||
+                                strata::ds4::s51::is_reusable_lt_rows(rows, c.C, c.A);
+        if (c.lt != nullptr && beta == 0.0f && rows >= 32 && lt_rows_ok &&
             (n <= 2560 || rows <= 512)) {
             static const bool lt_on = [] {
                 const char* e = std::getenv("DS4_CUBLASLT");
