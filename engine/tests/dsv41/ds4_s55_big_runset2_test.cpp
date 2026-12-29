@@ -31,7 +31,7 @@ int main() {
     // 3. Coalesce gating
     CHECK(!should_flush_vram_slice(800, 8192), "800-row tiny dribble deferred");
     CHECK(should_flush_vram_slice(4096, 8192), "4096-row half-cap batch flushed");
-    CHECK(flow_vram_coalesce_from_env(nullptr) && !flow_vram_coalesce_from_env("0"), "DS4_FLOW_VRAM_COALESCE policy");
+    CHECK(!flow_vram_coalesce_from_env(nullptr) && flow_vram_coalesce_from_env("1"), "DS4_FLOW_VRAM_COALESCE opt-in policy");
 
     if (g_fail == 0) {
         std::printf("ds4_s55_big_runset2_test: ALL PASS\n");

@@ -9306,8 +9306,8 @@ bool gemm_q5k_mma884(const uint8_t* w, size_t ld, int k, int n, int ncol,
     if (w == nullptr || xf == nullptr || xh_scratch == nullptr || y == nullptr) return false;
     if (k < 256 || (k & 255) != 0 || n <= 0 || ncol < mma884_min_m()) return false;
     if (((uintptr_t) w & 15u) != 0 || (ld & 15u) != 0 || ((uintptr_t) xh_scratch & 15u) != 0) return false;
-    // Un-shadow bk128 WMMA for ncol > 32 (1.36x-1.65x faster than c0+=32 mma884 re-reads!)
-    if (ncol > 32 && q5k_wmma_enabled()) {
+    // Wave S56-A: Honor DS4_Q5K_WMMA_MIN_T (24) instead of hardcoded ncol > 32!
+    if (ncol >= q5k_wmma_min_t() && q5k_wmma_enabled()) {
         if (gemm_q5k_wmma(w, ld, k, n, ncol, xf, xf_cs, xh_scratch, xh_bytes, y, ycs, bias, alpha, reuse_xh, s))
             return true;
     }
@@ -9382,7 +9382,7 @@ bool gemm_q5k_batch(const Q5kBatchJob* jobs, int nj, int k, int ncol,
 
     // Align each slot to 16 bytes (8 halfs; k is a multiple of 256 so (size_t)nc*k is always multiple of 256 halfs!)
     const size_t xh_stride_all = (size_t) ncol * (size_t) k;
-    if (ncol > 32 && q5k_wmma_enabled() && (size_t) nu * xh_stride_all * sizeof(uint16_t) <= xh_bytes) {
+    if (ncol >= q5k_wmma_min_t() && q5k_wmma_enabled() && (size_t) nu * xh_stride_all * sizeof(uint16_t) <= xh_bytes) {
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && q5k_wmma::dev_ready(dev)) {
             __half* xh_base = reinterpret_cast<__half*>(xh_scratch);
@@ -9525,8 +9525,8 @@ bool gemm_q8_0_mma884(const uint8_t* w, size_t ld, int k, int n, int ncol,
     if (w == nullptr || xf == nullptr || xh_scratch == nullptr || y == nullptr) return false;
     if (k < 64 || (k & 63) != 0 || n <= 0 || ncol < mma884_min_m()) return false;
     if (((uintptr_t) w & 1u) != 0 || (ld & 1u) != 0 || ((uintptr_t) xh_scratch & 15u) != 0) return false;
-    // T > 32: single-pass BM=64 BN=64 BK=128 Q8_0 WMMA (cuts wq_a+wkv from 15 ms -> ~3 ms at T=128!)
-    if (ncol > 32 && q5k_wmma_enabled() && (k & 127) == 0 && ((uintptr_t) w & 3u) == 0 && (ld & 3u) == 0 &&
+    // Wave S56-A: Honor DS4_Q5K_WMMA_MIN_T (24) for BM=64 BN=64 BK=128 Q8_0 WMMA (w/ sm70 Split-K!)
+    if (ncol >= q5k_wmma_min_t() && q5k_wmma_enabled() && (k & 127) == 0 && ((uintptr_t) w & 3u) == 0 && (ld & 3u) == 0 &&
         (size_t) ncol * (size_t) k * sizeof(uint16_t) <= xh_bytes) {
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && q5k_wmma::dev_ready(dev)) {

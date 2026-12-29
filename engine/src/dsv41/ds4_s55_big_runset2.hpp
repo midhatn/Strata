@@ -12,7 +12,7 @@
 namespace strata::ds4::s55 {
 
 inline bool flow_vram_coalesce_from_env(const char* env) noexcept {
-    return env == nullptr || *env == '\0' || std::atoi(env) != 0;
+    return env != nullptr && *env != '\0' && std::atoi(env) != 0;   // opt-in default 0 (preserves run_vram/DMA overlap!)
 }
 
 inline bool flow_vram_coalesce_enabled() noexcept {
