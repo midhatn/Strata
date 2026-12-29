@@ -5,6 +5,7 @@
 // plus cleanroom Q1_0 (1-bit, 18 B / 128 values) CUDA kernels.
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_iq.cuh"
+#include "ds4_s69_gv100.hpp"
 #include "ds4_bsoa_s43.hpp"
 #include "ds4_s46_bsoa_shadow.hpp"
 #include "ds4_s47_multiword.hpp"
@@ -9887,5 +9888,44 @@ bool mv(const MvJob*, int, cudaStream_t) { return false; }
 bool mv_q5k_swiglu(const uint8_t*, size_t, const uint8_t*, size_t, int, int, int, float, const int8_t*, const float*, const float2*, float*, size_t, cudaStream_t) { return false; }
 void prepare_v100_moe(cudaStream_t) {}
 }  // namespace tq
+
+int apply_uniform_carveout(int mode) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDACC__)
+    if (!s69::carveout_applies_glue(mode)) return 0;
+    int n = 0;
+    auto set_c = [&](auto k) { n += s69::set_max_shared_carveout(k); };
+    // Mode 1: glue / bucket / conversion kernels.
+    set_c(v100_moe::build_win_buckets_kernel);
+    set_c(v100_moe::build_v100_bsoa_tiles_kernel);
+    set_c(iq1_wmma::build_iq1_wmma_tiles_kernel);
+    set_c(q5k_wmma::f32_strided_to_f16_kernel);
+    set_c(f16_to_f32_kernel);
+    set_c(gather_f16_kernel);
+    set_c(swiglu_f16_kernel);
+    // Mode 2: dense Q5_K / Q8_0 GEMV & MMA884 kernels.
+    if (s69::carveout_applies_dense(mode)) {
+        set_c(mv_q5k_kernel<1>);  set_c(mv_q5k_kernel<4>);  set_c(mv_q5k_kernel<8>);  set_c(mv_q5k_kernel<16>);
+        set_c(mv_q5k_nblk2_kernel<1, 4>); set_c(mv_q5k_nblk2_kernel<4>); set_c(mv_q5k_nblk2_kernel<8>); set_c(mv_q5k_nblk2_kernel<16>);
+        set_c(mv_q5k_nblk5_kernel<1, 4>); set_c(mv_q5k_nblk5_kernel<4>); set_c(mv_q5k_nblk5_kernel<8>); set_c(mv_q5k_nblk5_kernel<16>);
+        set_c(mv_q5k_swiglu_kernel<1, 4>); set_c(mv_q5k_swiglu_kernel<4, 4>); set_c(mv_q5k_swiglu_kernel<8, 4>);
+        set_c(mma884::q5k_mma884_kernel<4, 1, true>);  set_c(mma884::q5k_mma884_kernel<2, 1, true>);
+        set_c(mma884::q5k_mma884_kernel<4, 1, false>); set_c(mma884::q5k_mma884_kernel<2, 1, false>);
+        set_c(mma884::q5k_mma884_kernel<4, 2>);        set_c(mma884::q5k_mma884_kernel<2, 2>);
+        set_c(mma884::q5k_mma884_kernel<4, 4>);        set_c(mma884::q5k_mma884_kernel<2, 4>);
+        set_c(mma884::q5k_mma884_multi_kernel<4, 1>);  set_c(mma884::q5k_mma884_multi_kernel<2, 1>);
+        set_c(mma884::q5k_mma884_multi_kernel<4, 2>);  set_c(mma884::q5k_mma884_multi_kernel<2, 2>);
+        set_c(mma884::q5k_mma884_multi_kernel<4, 4>);  set_c(mma884::q5k_mma884_multi_kernel<2, 4>);
+        set_c(mma884::q5k_mma884_swiglu_kernel<4, 1>); set_c(mma884::q5k_mma884_swiglu_kernel<2, 1>);
+        set_c(mma884::q5k_mma884_swiglu_kernel<4, 2>); set_c(mma884::q5k_mma884_swiglu_kernel<2, 2>);
+        set_c(mma884::q5k_mma884_swiglu_kernel<4, 4>); set_c(mma884::q5k_mma884_swiglu_kernel<2, 4>);
+        set_c(mma884::q8_0_mma884_kernel<4, 1>);       set_c(mma884::q8_0_mma884_kernel<2, 2>); set_c(mma884::q8_0_mma884_kernel<2, 4>);
+        set_c(mma884::q8_0_mma884_multi_kernel<4, 1>); set_c(mma884::q8_0_mma884_multi_kernel<4, 2>); set_c(mma884::q8_0_mma884_multi_kernel<4, 4>);
+    }
+    return n;
+#else
+    (void) mode;
+    return 0;
+#endif
+}
 
 }  // namespace strata::ds4::gguf::iq

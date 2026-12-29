@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <utility>
 #include <vector>
+#include "ds4_s69_gv100.hpp"
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDACC__)
 #include <cuda_fp16.h>
@@ -409,7 +410,7 @@ inline bool allreduce_pull_post(const float* my_x, const float* peer_x, int n, c
                                 int mi, unsigned seq, unsigned* local_cnt, cudaStream_t s,
                                 const strata::ds4::HcPost& hp,
                                 const unsigned* seq_ptr = nullptr, unsigned seq_off = 0,
-                                int max_t = 64, int max_blocks = 64) {
+                                int max_t = 64, int max_blocks = 0) {
     const bool has_flags = (a.p2p_flags[0] != nullptr && a.p2p_flags[1] != nullptr);
     const bool has_ptrs = (my_x != nullptr && peer_x != nullptr && hp.res != nullptr && hp.out != nullptr &&
                            hp.post != nullptr && hp.comb != nullptr);
@@ -419,7 +420,9 @@ inline bool allreduce_pull_post(const float* my_x, const float* peer_x, int n, c
         return false;
     const int peer = 1 - mi;
     const int n4 = n >> 2;
-    const int blocks = pull_post_blocks(n4, max_blocks);
+    const int eff_max_blocks = strata::ds4::s69::effective_ar2_pull_max_blocks(
+        max_blocks, strata::ds4::s69::ar2_pull_post_max_blocks());
+    const int blocks = pull_post_blocks(n4, eff_max_blocks);
     if (a.p2p_mode == 2) {
         ar2_p2p_pull_post_kernel<true><<<blocks, 256, 0, s>>>(
             my_x, peer_x, n4, a.p2p_flags[peer], a.p2p_flags[mi], local_cnt, a.slots, seq, seq_ptr, seq_off, mi, hp);
@@ -457,6 +460,15 @@ inline bool allreduce_shard_pull(float* my_buf, const float* peer_buf, int rows,
         my_buf, peer_buf, rows, total_cols4, peer_off4, half_cols4,
         a.p2p_flags[peer], a.p2p_flags[mi], local_cnt, a.slots, seq);
     return true;
+}
+
+inline int apply_uniform_carveout(int mode) {
+    if (!strata::ds4::s69::carveout_applies_glue(mode)) return 0;
+    int n = 0;
+    n += strata::ds4::s69::set_max_shared_carveout(ar2_p2p_pull_post_kernel<false>);
+    n += strata::ds4::s69::set_max_shared_carveout(ar2_p2p_pull_post_kernel<true>);
+    n += strata::ds4::s69::set_max_shared_carveout(ar2_p2p_shard_pull_kernel);
+    return n;
 }
 
 #endif  // !STRATA_USE_HIP && !STRATA_METAL && __CUDACC__

@@ -30,4 +30,5 @@ struct MoeWin {
 };
 constexpr int kMaxWinTokens = 64;   // matches dsv41 kWin (64 x 8 = 512 entries)
 void moe_win_group(const MoeWin& w, cudaStream_t s);
+int apply_uniform_carveout(int mode);
 }  // namespace strata::dsv41k::glmf

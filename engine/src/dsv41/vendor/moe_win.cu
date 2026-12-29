@@ -3,6 +3,7 @@
 // src/dsv41/vendor/moe_win.cu - the window's expert grouping kernel.
 // Extracted from Project Maya's src/kernels/cuda/glm_fast.cu (MIT, see third_party/project-maya/NOTICE.md).
 #include "../ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
+#include "../ds4_s69_gv100.hpp"
 #include "strata/dsv41/moe_win.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -68,5 +69,15 @@ void moe_win_group(const MoeWin& w, cudaStream_t s) {
         std::fprintf(stderr, "dsv41: moe_win_group: %s\n", cudaGetErrorString(e));
         std::abort();
     }
+}
+
+int apply_uniform_carveout(int mode) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDACC__)
+    if (!strata::ds4::s69::carveout_applies_glue(mode)) return 0;
+    return strata::ds4::s69::set_max_shared_carveout(moe_win_group_kernel);
+#else
+    (void) mode;
+    return 0;
+#endif
 }
 }  // namespace strata::dsv41k::glmf

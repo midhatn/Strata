@@ -130,5 +130,6 @@ bool repack_expert_soa_device(const x3::ExpertLayout& l, int n_embd, int n_ff,
 
 /// Launch failures of these kernels since the process started (each is also printed).
 int launch_errors();
+int apply_uniform_carveout(int mode);
 
 }  // namespace strata::ds4::gguf

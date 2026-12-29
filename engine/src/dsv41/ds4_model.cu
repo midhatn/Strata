@@ -58,6 +58,7 @@
 #include "ds4_s68_vmm_ckv.hpp"
 #include "ds4_s68_voltasm.hpp"
 #include "ds4_s69_shortdelta.hpp"
+#include "ds4_s69_gv100.hpp"
 #include "ds4_model.hpp"
 #include "ds4_lane_wave.hpp"
 #include "ds4_pctree.hpp"
@@ -5538,10 +5539,71 @@ struct Model::Impl {
             for (int i = 0; i < ndev; ++i) ids.push_back(i);
         devs.resize(ids.size());
         if (prof_on) prof_pool.resize((size_t) ndev);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        const strata::ds4::s69::CudaStackPolicy stack_pol = strata::ds4::s69::cuda_stack_policy();
+        if (stack_pol.specified && !stack_pol.valid) {
+            const char* raw_stk = std::getenv("DS4_CUDA_STACK_BYTES");
+            std::fprintf(stderr, "ds4: DS4_CUDA_STACK_BYTES=%s is not an unsigned decimal integer; ignored\n",
+                         raw_stk != nullptr ? raw_stk : "");
+        }
+        double stack_total_reclaimed_mib = 0.0;
+        int stack_applied_gpus = 0;
+        const strata::ds4::s69::UniformCarveoutMode carve_mode = strata::ds4::s69::uniform_carveout_mode();
+        int carve_gpus = 0;
+        int carve_kernels_per_gpu = 0;
+#endif
         for (size_t i = 0; i < ids.size(); ++i) {
             Dev& d = devs[i];
             d.id = ids[i];
             CK(strata::ds4::host_s16::init_device_spin_flags(d.id));
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            if (stack_pol.apply) {
+                // Materialize context after cudaSetDeviceFlags and before streams, graphs, and expert/KV sizing.
+                (void) cudaFree(0);
+                size_t free_before = 0, total_b = 0, prev_lim = 0;
+                (void) cudaMemGetInfo(&free_before, &total_b);
+                (void) cudaDeviceGetLimit(&prev_lim, cudaLimitStackSize);
+                const cudaError_t se = cudaDeviceSetLimit(cudaLimitStackSize, stack_pol.target_bytes);
+                if (se != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    std::fprintf(stderr, "ds4: CUDA%d DS4_CUDA_STACK_BYTES=%llu: cudaDeviceSetLimit(%zu) failed: %s\n",
+                                 d.id, stack_pol.requested, stack_pol.target_bytes, cudaGetErrorString(se));
+                } else {
+                    size_t free_after = 0, cur_lim = 0;
+                    (void) cudaMemGetInfo(&free_after, &total_b);
+                    (void) cudaDeviceGetLimit(&cur_lim, cudaLimitStackSize);
+                    const double delta_mib = ((double) free_after - (double) free_before) / 1048576.0;
+                    stack_total_reclaimed_mib += delta_mib;
+                    ++stack_applied_gpus;
+                    std::fprintf(stderr,
+                                 "ds4: CUDA%d DS4_CUDA_STACK_BYTES=%llu: cudaLimitStackSize %zu -> %zu B "
+                                 "(reclaimed %+.1f MiB VRAM; free %.1f -> %.1f MiB)\n",
+                                 d.id, stack_pol.requested, prev_lim, cur_lim, delta_mib,
+                                 (double) free_before / 1048576.0, (double) free_after / 1048576.0);
+                }
+            }
+            if (carve_mode != strata::ds4::s69::UniformCarveoutMode::kOff) {
+                int cc_major = 0;
+                if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, d.id) == cudaSuccess &&
+                    strata::ds4::s69::carveout_supported_cc(cc_major)) {
+                    const int cm = (int) carve_mode;
+                    int nk = 0;
+                    nk += strata::ds4::apply_uniform_carveout_kernels(cm);
+                    nk += strata::ds4::gguf::iq::apply_uniform_carveout(cm);
+                    nk += strata::ds4::gguf::apply_uniform_carveout(cm);
+                    nk += strata::dsv41k::glmf::apply_uniform_carveout(cm);
+                    nk += strata::ds4::nvl::apply_uniform_carveout(cm);
+                    nk += strata::ds4::s69::set_max_shared_carveout(pred_proj_k);
+                    nk += strata::ds4::s69::set_max_shared_carveout(tp_p2p_kv_wait_k);
+                    nk += strata::ds4::s69::set_max_shared_carveout(tp_p2p_kv_push_k);
+                    (void) cudaGetLastError();
+                    carve_kernels_per_gpu = nk;
+                    ++carve_gpus;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+#endif
             CK(cudaStreamCreateWithFlags(&d.st, cudaStreamNonBlocking));
             {
                 // Wave S23 / 1CatRT #2362: create async KV DMA stream with greatest priority so copies preempt prefill GEMMs.
@@ -5565,6 +5627,17 @@ struct Model::Impl {
             d.free0 = uma_free(d.id, d.free0);
         }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if (stack_applied_gpus > 1) {
+            std::fprintf(stderr,
+                         "ds4: DS4_CUDA_STACK_BYTES=%llu total across %d GPUs: reclaimed %+.1f MiB VRAM\n",
+                         stack_pol.requested, stack_applied_gpus, stack_total_reclaimed_mib);
+        }
+        if (carve_gpus > 0) {
+            std::fprintf(stderr,
+                         "ds4: DS4_UNIFORM_CARVEOUT=%d (%s) active: MaxShared carveout set on %d kernels/GPU across %d SM70+ GPU(s)\n",
+                         (int) carve_mode, strata::ds4::s69::uniform_carveout_mode_name(carve_mode),
+                         carve_kernels_per_gpu, carve_gpus);
+        }
         if (strata::ds4::sync_s17::stream_memops_env_enabled() && !devs.empty()) {
             bool all_mo = true;
             for (const Dev& dv : devs) {

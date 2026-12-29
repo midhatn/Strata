@@ -4,6 +4,7 @@
 // angles, the softmaxes and the roundings follow the reference's F32 arithmetic.  A window's token is blockIdx.y.
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_kernels.cuh"
+#include "ds4_s69_gv100.hpp"
 #include "ds4_s53_vec4_kernels.hpp"
 #include "ds4_ar_s34.hpp"
 #include "ds4_p2p_fence_s38.hpp"
@@ -7375,6 +7376,18 @@ __global__ void __launch_bounds__(256) hc_msn_wide_kernel(const HcMsn a) {
     if (on) comb[lane] = c;
 }
 
+template <int KCOLS>
+static inline void launch_hc_msn_wide_kcols(const HcMsn& a, cudaStream_t s, int T) {
+    const unsigned nmb = (unsigned) ((a.n_mix + KCOLS - 1) / KCOLS);
+    const dim3 wgrid(nmb + 1u, (unsigned) T);
+    if (a.fn16 != nullptr) {
+        if (a.fn_is_fp16) strata_ds4_launch(hc_msn_wide_kernel<2, KCOLS>, wgrid, 256, 0, s, a);
+        else strata_ds4_launch(hc_msn_wide_kernel<1, KCOLS>, wgrid, 256, 0, s, a);
+    } else {
+        strata_ds4_launch(hc_msn_wide_kernel<0, KCOLS>, wgrid, 256, 0, s, a);
+    }
+}
+
 void hc_msn(const HcMsn& a, cudaStream_t s, int T) {
     if (T <= 0) return;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
@@ -7382,14 +7395,13 @@ void hc_msn(const HcMsn& a, cudaStream_t s, int T) {
         const char* e = std::getenv("DS4_HC_MSN_WIDE");
         return e == nullptr || std::atoi(e) != 0;
     }();
-    if (wide_on && T >= 16 && a.n_mix == 24 && a.f.hc == 4 && (a.f.dim & 3) == 0) {
-        const dim3 wgrid(5u, (unsigned) T);
-        if (a.fn16 != nullptr) {
-            if (a.fn_is_fp16) strata_ds4_launch(hc_msn_wide_kernel<2, 6>, wgrid, 256, 0, s, a);
-            else strata_ds4_launch(hc_msn_wide_kernel<1, 6>, wgrid, 256, 0, s, a);
-        } else {
-            strata_ds4_launch(hc_msn_wide_kernel<0, 6>, wgrid, 256, 0, s, a);
-        }
+    const s69::HcMsnWidePlan wpl = s69::plan_hc_msn_wide(
+        wide_on, s69::hc_msn_wide_min_t(), T, a.n_mix, a.f.hc, a.f.dim);
+    if (wpl.use_wide) {
+        if (wpl.kcols == 1)      launch_hc_msn_wide_kcols<1>(a, s, T);
+        else if (wpl.kcols == 2) launch_hc_msn_wide_kcols<2>(a, s, T);
+        else if (wpl.kcols == 3) launch_hc_msn_wide_kcols<3>(a, s, T);
+        else                     launch_hc_msn_wide_kcols<6>(a, s, T);
         return;
     }
 #endif
@@ -13646,6 +13658,105 @@ void idx_unpack_topk(const int* topk_src, int topk_stride, const IdxPackMap& map
     }
 #else
     strata_ds4_launch(idx_unpack_topk_kernel, n_rows, 256, 0, s, topk_src, topk_stride, map, topk_dst);
+#endif
+}
+
+int apply_uniform_carveout_kernels(int mode) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDACC__)
+    if (!s69::carveout_applies_glue(mode)) return 0;
+    int n = 0;
+    auto set_c = [&](auto k) { n += s69::set_max_shared_carveout(k); };
+    // Mode 1: interleaved glue/streaming decode kernels (eliminates Default <-> MaxShared L1TEX flushes).
+    set_c(hc_msn_kernel<0>);
+    set_c(hc_msn_kernel<1>);
+    set_c(hc_msn_kernel<2>);
+    set_c(hc_msn_wide_kernel<0, 1>); set_c(hc_msn_wide_kernel<1, 1>); set_c(hc_msn_wide_kernel<2, 1>);
+    set_c(hc_msn_wide_kernel<0, 2>); set_c(hc_msn_wide_kernel<1, 2>); set_c(hc_msn_wide_kernel<2, 2>);
+    set_c(hc_msn_wide_kernel<0, 3>); set_c(hc_msn_wide_kernel<1, 3>); set_c(hc_msn_wide_kernel<2, 3>);
+    set_c(hc_msn_wide_kernel<0, 6>); set_c(hc_msn_wide_kernel<1, 6>); set_c(hc_msn_wide_kernel<2, 6>);
+    set_c(hc_pre_norm_kernel);
+    set_c(hc_post_kernel);
+    set_c(hc_post_f4_hc4_kernel);
+    set_c(hc_post_inplace_kernel);
+    set_c(hc_post_inplace_v4_kernel);
+    set_c(hc_mean_f4_hc4_kernel);
+    set_c(finish_kernel<true, 2>);  set_c(finish_kernel<true, 5>);  set_c(finish_kernel<true>);
+    set_c(finish_kernel<false, 2>); set_c(finish_kernel<false, 5>); set_c(finish_kernel<false>);
+    set_c(finish_rope_only_kernel);
+    set_c(finish_512_q1_kernel);
+    set_c(finish_rows_rope_only_kernel);
+    set_c(finish_rows_512_q1_kernel);
+    set_c(finish_rows_kernel<false, 2>); set_c(finish_rows_kernel<false, 5>); set_c(finish_rows_kernel<false>);
+    set_c(finish_rows_scatter_kernel);
+    set_c(scatter_kv_rows_kernel);
+    set_c(gather_kv_rows_kernel);
+    set_c(kv_rows_kernel);
+    set_c(ring_to_ext_kernel);
+    set_c(ring_to_ext_512_kernel);
+    set_c(ring_to_ext_runs_kernel);
+    set_c(ring_to_ext_runs_512_kernel);
+    set_c(ext_to_ring_kernel);
+    set_c(ext_to_ring_runs_kernel);
+    set_c(compress_win_runs_r1_kernel);
+    set_c(compress_win_runs_kernel);
+    set_c(route_publish_kernel);
+    set_c(route_ahead_kernel);
+    set_c(route_kernel);
+    set_c(route_warp384_kernel);
+    set_c(publish_kernel);
+    set_c(wait_seq_kernel);
+    set_c(add_part_rows_kernel);
+    set_c(late_post_kernel);
+    set_c(ar2_p2p_post_kernel<false>);
+    set_c(ar2_p2p_post_kernel<true>);
+    set_c(ar2_p2p_put_f32_kernel); set_c(ar2_p2p_sum_f32_kernel);
+    set_c(ar2_p2p_put_f16_kernel); set_c(ar2_p2p_sum_f16_kernel);
+    set_c(block_max_kernel);
+    set_c(block_max_blk8_kernel);
+    set_c(block_max_warp_kernel);
+    set_c(block_max_slice_blk8_kernel);
+    set_c(block_max_slice_kernel);
+    set_c(reduce_v7_split_kernel);
+    set_c(topkpar::bmax_warp_s1_kernel<32, 4096>); set_c(topkpar::bmax_warp_s2_kernel<32, 4096>);
+    set_c(topkpar::bmax_warp_s1_kernel<32, 2048>); set_c(topkpar::bmax_warp_s2_kernel<32, 2048>);
+    set_c(topkpar::bmax_warp_s1_kernel<8, 4096>);  set_c(topkpar::bmax_warp_s2_kernel<8, 4096>);
+    set_c(topkpar::bmax_warp_s1_kernel<4, 4096>);  set_c(topkpar::bmax_warp_s2_kernel<4, 4096>);
+    set_c(topkpar::bmax_warp_s1_kernel<2, 4096>);  set_c(topkpar::bmax_warp_s2_kernel<2, 4096>);
+    set_c(topkpar::bmax_warp_s1_kernel<4, 2048>);  set_c(topkpar::bmax_warp_s2_kernel<4, 2048>);
+    set_c(topkpar::hist12_kernel);
+    set_c(topkpar::pivot12_kernel);
+    set_c(topkpar::collect12_kernel);
+    set_c(topkpar::finish12_kernel);
+    set_c(topk_gather_vals_kernel);
+    set_c(topk_merge2_kernel);
+    set_c(candunion::cand_invert_kernel);
+    set_c(candunion::indexer_m8n8k4_cand_sfx_kernel);
+    set_c(candunion::cand_cleanup_kernel);
+    set_c(pack_h_fp16_scaled_kernel);
+    set_c(unpack_h_fp16_scaled_kernel);
+    set_c(idx_pack_rows_kernel);
+    set_c(idx_unpack_topk_kernel);
+    set_c(engram_gate_kernel);
+    set_c(engram_dequant_tok_kernel);
+    set_c(engram_dequant_tok_f16_kernel);
+    set_c(gather_spilled_fp4_ckv_kernel);
+    set_c(iota_rows_kernel);
+    set_c(iota_rows_at_kernel);
+    if (s69::carveout_applies_dense(mode)) {
+        set_c(gemv_f16_kernel);
+        set_c(gemv_f16_rows_kernel);
+        set_c(gemv_f16_rows_sk_kernel<1>); set_c(gemv_f16_rows_sk_kernel<2>); set_c(gemv_f16_rows_sk_kernel<4>);
+        set_c(gemv_bf16_f32_kernel);
+        set_c(gemv_regblock_kernel<2, 4, false>); set_c(gemv_regblock_kernel<2, 8, false>);
+        set_c(gemv_regblock_kernel<2, 4, true>);  set_c(gemv_regblock_kernel<2, 8, true>);
+        set_c(gemv_wfirst_kernel<1, 4, false>);   set_c(gemv_wfirst_kernel<1, 8, false>);
+        set_c(gemv_wfirst_kernel<1, 4, true>);    set_c(gemv_wfirst_kernel<1, 8, true>);
+        set_c(gemv_wfirst_kernel<4, 8, true>);
+    }
+    return n;
+#else
+    (void) mode;
+    return 0;
 #endif
 }
 

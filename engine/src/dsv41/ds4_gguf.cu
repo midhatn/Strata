@@ -3,6 +3,7 @@
 // src/ds4/ds4_gguf.cu - a GGUF's BF16 matrices and MXFP4 experts on the device (see ds4_gguf.cuh).
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_gguf.cuh"
+#include "ds4_s69_gv100.hpp"
 #include "ds4_bsoa_s22.hpp"
 #if defined(STRATA_METAL)
 #include <ds4_metal_host.h>
@@ -4346,6 +4347,40 @@ void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int
     else
         strata_ds4_launch(mx_set_kernel<false>, grid, kThreads, 0, s, k);
     check("set_down");
+}
+
+int apply_uniform_carveout(int mode) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(__CUDACC__)
+    if (!s69::carveout_applies_glue(mode)) return 0;
+    int n = 0;
+    auto set_c = [&](auto k) { n += s69::set_max_shared_carveout(k); };
+    // Mode 1: activation quant & MoE combine streaming glue kernels.
+    set_c(q8_quant_kernel);
+    set_c(q8_quant_multi_kernel);
+    set_c(mx_combine_f4_kernel);
+    set_c(mx_combine_kernel);
+    // Mode 2: dense Q8_0 / BF16 GEMV kernels (only live-instantiated specializations).
+    if (s69::carveout_applies_dense(mode)) {
+        set_c(q8_mv_sk5_grouped_kernel);
+        set_c(q8_mv_grouped_b1_kernel);
+        set_c(q8_mv_sk4_kernel);
+        set_c(q8_mv_sm_kernel<2, 2>);  set_c(q8_mv_sm_kernel<4, 2>);  set_c(q8_mv_sm_kernel<6, 2>);  set_c(q8_mv_sm_kernel<8, 2>);
+        set_c(q8_mv_sm_kernel<2, 1>);  set_c(q8_mv_sm_kernel<4, 1>);  set_c(q8_mv_sm_kernel<6, 1>);  set_c(q8_mv_sm_kernel<8, 1>);  set_c(q8_mv_sm_kernel<16, 1>);
+        set_c(q8_mv_kernel<1, true>);  set_c(q8_mv_kernel<1, false>); set_c(q8_mv_kernel<2, false>); set_c(q8_mv_kernel<4, false>);
+        set_c(q8_mv_kernel<6, false>); set_c(q8_mv_kernel<8, false>); set_c(q8_mv_kernel<16, false>);
+        set_c(bf16_mv_sm_kernel<2, 2, 2>); set_c(bf16_mv_sm_kernel<2, 2, 1>);
+        set_c(bf16_mv_sm_kernel<4, 2, 2>); set_c(bf16_mv_sm_kernel<4, 2, 1>);
+        set_c(bf16_mv_sm_kernel<6, 2, 2>); set_c(bf16_mv_sm_kernel<6, 2, 1>);
+        set_c(bf16_mv_sm_kernel<8, 2, 2>); set_c(bf16_mv_sm_kernel<8, 2, 1>);
+        set_c(bf16_mv_sm_kernel<16, 1, 1>);
+        set_c(bf16_mv_kernel<1, true>);  set_c(bf16_mv_kernel<1, false>); set_c(bf16_mv_kernel<2, false>); set_c(bf16_mv_kernel<4, false>);
+        set_c(bf16_mv_kernel<6, false>); set_c(bf16_mv_kernel<8, false>); set_c(bf16_mv_kernel<16, false>);
+    }
+    return n;
+#else
+    (void) mode;
+    return 0;
+#endif
 }
 
 }  // namespace strata::ds4::gguf

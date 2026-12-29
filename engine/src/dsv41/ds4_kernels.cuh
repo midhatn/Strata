@@ -586,5 +586,6 @@ bool late_post(float* out, int T, int dim, const float* part, size_t stride, con
 // Wave S29: 1CatRT #2345-inspired FP16 + per-row FP32 absmax scale PP handoff pack/unpack (2.00x less PCIe/UPI traffic, 0 spills)
 void pack_h_fp16_scaled(const float* src_f32, uint16_t* dst_f16, float* dst_scales, int n_rows, int dim, cudaStream_t s);
 void unpack_h_fp16_scaled(const uint16_t* src_f16, const float* src_scales, float* dst_f32, int n_rows, int dim, cudaStream_t s);
+int apply_uniform_carveout_kernels(int mode);
 
 }  // namespace strata::ds4
