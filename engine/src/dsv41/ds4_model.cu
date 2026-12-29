@@ -53,6 +53,7 @@
 #include "ds4_s65_engram_huge1g_budget.hpp"
 #include "ds4_s66_hisparse_ik.hpp"
 #include "ds4_s66_sel_partition.hpp"
+#include "ds4_s68_cpu_spec.hpp"
 #include "ds4_model.hpp"
 #include "ds4_lane_wave.hpp"
 #include "ds4_pctree.hpp"
@@ -11507,6 +11508,12 @@ struct Model::Impl {
                 }
                 ok = base[(size_t) X] != nullptr;
                 if (ok) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+                    // Wave S68-B3: Back load-time copy_experts() >= 2 MiB arenas with THP to cut TLB misses on CPU-MoE.
+                    if (!huge && got >= (2u << 20) && strata::ds4::s68::copy_thp_enabled()) {
+                        (void) ::madvise(base[(size_t) X], got, MADV_HUGEPAGE);
+                    }
+#endif
                     ram_chunks.push_back(base[(size_t) X]);
                     ram_chunk_bytes.push_back(got);
                 }
@@ -12683,7 +12690,7 @@ struct Model::Impl {
             int nw = (int) v.size();
             if (o.cpu_threads > 0) nw = std::max(X == 0 ? 0 : 1, std::min(nw, o.cpu_threads / NH - (X == 0 ? 1 : 0)));
             const bool skip_pin = (NH == 1 && cgroup_cpu_quota() > 0 && std::getenv("DS4_FORCE_PIN") == nullptr);
-            out.push_back(std::make_unique<Pool>(nw, skip_pin ? std::vector<int>{} : v, 20000));   // spin through a token's layers (20 ms)
+            out.push_back(std::make_unique<Pool>(nw, skip_pin ? std::vector<int>{} : v, strata::ds4::s68::pool_spin_us()));   // Wave S68-B3: DS4_POOL_SPIN_US (default 2 ms)
         }
         return out;
     }
@@ -18263,20 +18270,132 @@ struct Model::Impl {
                 }
             }
             tq1 = now_ms(); if (cpulog) t_q1 += tq1 - tp1;
+            auto flow_until = [](const std::atomic<int>& a, int want) {
+                while (a.load(std::memory_order_acquire) < want) cpu_relax();
+            };
+            // Wave S68-B3c: Whole-expert NUMA dispatch for contiguous (non-copy_mode-split) experts across >= 2 pools
+            // keeps gate+up -> h-quant -> down + FlowCnt 100% socket-local (zero cross-socket shared accumulators).
+            bool all_whole_blob = (pools.size() >= 2u && ne >= 2 && ord == nullptr && qmode != LaneXQuantMode::kFlowTickets &&
+                                   strata::ds4::s68::whole_expert_numa_enabled());
+            if (all_whole_blob && copy_mode) {
+                for (const Ent& en : ents) {
+                    if (!l.ram.empty() && en.e >= 0 && (size_t) en.e < l.ram.size() && l.ram[(size_t) en.e] >= 0) {
+                        all_whole_blob = false;
+                        break;
+                    }
+                }
+            }
+            if (all_whole_blob) {
+                const int np = std::min<int>(4, (int) pools.size());
+                std::vector<strata::ds4::s68::NumaExpertItem> nitems;
+                nitems.reserve((size_t) ne);
+                for (int ej = 0; ej < ne; ++ej) {
+                    const Ent& en = ents[(size_t) ej];
+                    int pref = -1;
+                    if (store) {
+                        const int sidx = store->find(l.il, en.e);
+                        if (sidx >= 0) pref = store->slot_numa(sidx);
+                    }
+                    nitems.push_back(strata::ds4::s68::NumaExpertItem{ej, en.n, pref});
+                }
+                const auto nplan = strata::ds4::s68::partition_whole_experts_numa(nitems, np);
+                struct alignas(64) LocalFlowCnt {
+                    std::atomic<int> gu{0};
+                    std::atomic<int> q{0};
+                };
+                auto lfc = std::make_unique<LocalFlowCnt[]>((size_t) ne);
+                std::vector<int> hq_le[4], hq_sl_n[4];
+                int rb_g_n[4] = {}, gb_n[4] = {}, rb_d_n[4] = {}, db_n[4] = {}, tot_j_n[4] = {};
+                std::function<void(int)> nf[4];
+                for (int X = 0; X < np; ++X) {
+                    const auto& my_ents = nplan.node_entries[(size_t) X];
+                    const int mne = (int) my_ents.size();
+                    if (mne <= 0) continue;
+                    const int pn = pools[(size_t) X]->size();
+                    rb_g_n[X] = lane_row_block(FF, mne, pn, lane_jobs, 8, lane_wave, 4, 96);
+                    rb_d_n[X] = lane_row_block(E, mne, pn, lane_jobs, 8, lane_wave, 8, 96);
+                    gb_n[X] = (FF + rb_g_n[X] - 1) / rb_g_n[X];
+                    db_n[X] = (E + rb_d_n[X] - 1) / rb_d_n[X];
+                    hq_le[X].reserve((size_t) mne * 2u);
+                    hq_sl_n[X].reserve((size_t) mne * 2u);
+                    for (int li_e = 0; li_e < mne; ++li_e) {
+                        const Ent& en = ents[(size_t) my_ents[(size_t) li_e]];
+                        for (int i = 0; i < en.n; ++i) {
+                            hq_le[X].push_back(li_e);
+                            hq_sl_n[X].push_back(en.slot0 + i);
+                        }
+                    }
+                    const int j0_x = mne * gb_n[X];
+                    const int hq_x = (int) hq_le[X].size();
+                    const int j2_x = mne * db_n[X];
+                    tot_j_n[X] = j0_x + hq_x + j2_x;
+                    nf[X] = [&, X, j0_x, hq_x](int j) {
+                        const auto& me = nplan.node_entries[(size_t) X];
+                        if (j < j0_x) {
+                            const int li_e = j / gb_n[X];
+                            const int ej = me[(size_t) li_e];
+                            const Ent& en = ents[(size_t) ej];
+                            const int r0 = (j % gb_n[X]) * rb_g_n[X];
+                            const int r1 = std::min(FF, r0 + rb_g_n[X]);
+                            const void* ap[kEntMax];
+                            float* hp[kEntMax];
+                            for (int i = 0; i < en.n; ++i) {
+                                ap[i] = x_act(en, i);
+                                hp[i] = c_xhd.data() + (size_t) (en.slot0 + i) * FF;
+                            }
+                            gg::iq_cpu_gate_up(fm, mx_mat(l, en.e, 0), mx_mat(l, en.e, 1), ap, en.n, hp, r0, r1, lim);
+                            lfc[(size_t) ej].gu.fetch_add(1, std::memory_order_release);
+                            return;
+                        }
+                        j -= j0_x;
+                        if (j < hq_x) {
+                            const int ej = me[(size_t) hq_le[X][(size_t) j]];
+                            const int sl = hq_sl_n[X][(size_t) j];
+                            flow_until(lfc[(size_t) ej].gu, gb_n[X]);
+                            gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) sl * FF, FF,
+                                             aq + (size_t) (kWin + sl) * E * 4);
+                            lfc[(size_t) ej].q.fetch_add(1, std::memory_order_release);
+                            return;
+                        }
+                        j -= hq_x;
+                        const int li_e = j / db_n[X];
+                        const int ej = me[(size_t) li_e];
+                        const Ent& en = ents[(size_t) ej];
+                        flow_until(lfc[(size_t) ej].q, en.n);
+                        const int r0 = (j % db_n[X]) * rb_d_n[X];
+                        const int r1 = std::min(E, r0 + rb_d_n[X]);
+                        const void* hp[kEntMax];
+                        float* yp[kEntMax];
+                        for (int i = 0; i < en.n; ++i) {
+                            const int sl = en.slot0 + i;
+                            hp[i] = aq + (size_t) (kWin + sl) * E * 4;
+                            yp[i] = c_yd.data() + (size_t) sl * E;
+                        }
+                        gg::iq_cpu_down(fm, mx_mat(l, en.e, 2), hp, en.n, yp, r0, r1);
+                    };
+                }
+                for (int X = 0; X < np; ++X)
+                    if (tot_j_n[X] > 0) pools[(size_t) X]->start(tot_j_n[X], nf[X]);
+                if (tot_j_n[0] > 0) pools[0]->help();
+                for (int X = 0; X < np; ++X)
+                    if (tot_j_n[X] > 0) pools[(size_t) X]->wait();
+            } else {
             int lpt[kSlots];
             if (ord == nullptr && ne > 1 && lane_lpt_on) {
                 for (int j = 0; j < ne; ++j) lpt[j] = j;
                 std::stable_sort(lpt, lpt + ne, [&](int a, int b) { return ents[(size_t) a].n > ents[(size_t) b].n; });
                 ord = lpt;
             }
-            struct alignas(64) FlowCnt {
-                std::atomic<int> gu{0};
-                std::atomic<int> q{0};
+            // Wave S68-B3c: Split per-socket gate+up completion counters onto separate cache lines so
+            // NUMA sockets never bounce fc[ej].gu across UPI during copy_mode NH=2 gate+up compute.
+            struct alignas(64) NodeAtomic {
+                std::atomic<int> v{0};
             };
-            alignas(64) FlowCnt fc[kSlots];
-            auto flow_until = [](const std::atomic<int>& a, int want) {
-                while (a.load(std::memory_order_acquire) < want) cpu_relax();
+            struct FlowCnt {
+                NodeAtomic gu_node[4];
+                alignas(64) std::atomic<int> q{0};
             };
+            auto fc = std::make_unique<FlowCnt[]>((size_t) ne);
             std::vector<int> hq_ej, hq_sl;
             hq_ej.reserve((size_t) ne * 4u);
             hq_sl.reserve((size_t) ne * 4u);
@@ -18316,25 +18435,25 @@ struct Model::Impl {
                         }
                         gg::iq_cpu_gate_up(fm, mx_part_ptr(l, en.e, 0, X), mx_part_ptr(l, en.e, 1, X), ap, en.n, hp,
                                            r0 - X * FFh, r1 - X * FFh, lim);
-                        fc[j / GB].gu.fetch_add(1, std::memory_order_release);
+                        fc[(size_t) (j / GB)].gu_node[X].v.fetch_add(1, std::memory_order_release);
                         return;
                     }
                     j -= J0;
                     if (j < hq_n) {
-                        if (j % NH == X) {
-                            const int ej = hq_ej[(size_t) j];
+                        const int ej = hq_ej[(size_t) j];
+                        if (ej % NH == X) {
                             const int sl = hq_sl[(size_t) j];
-                            flow_until(fc[ej].gu, NH * GB);
+                            for (int y = 0; y < NH; ++y) flow_until(fc[(size_t) ej].gu_node[y].v, GB);
                             gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) sl * FF, FF,
                                              aq + (size_t) (kWin + sl) * E * 4);
-                            fc[ej].q.fetch_add(1, std::memory_order_release);
+                            fc[(size_t) ej].q.fetch_add(1, std::memory_order_release);
                         }
                         return;
                     }
                     j -= hq_n;
                     const int ej = j / DB;
                     const Ent& en = ents[(size_t) (ord != nullptr ? ord[ej] : ej)];
-                    flow_until(fc[ej].q, en.n);
+                    flow_until(fc[(size_t) ej].q, en.n);
                     const int r0 = X * Eh + (j % DB) * RB_D, r1 = std::min(X * Eh + Eh, r0 + RB_D);
                     const void* hp[kEntMax];
                     float* yp[kEntMax];
@@ -18346,6 +18465,7 @@ struct Model::Impl {
                     gg::iq_cpu_down(fm, mx_part_ptr(l, en.e, 2, X), hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
                 };
             run_nodes(xq_n + J0 + hq_n + J2, f);
+            }
             tr1 = tq2 = now_ms();
             if (cpulog) t_r2 += tr1 - tq1;
         } else {
@@ -19764,8 +19884,8 @@ struct Model::Impl {
                 cpu_relax();
                 // (a decode layer takes ~2.8 ms on a Strix Halo, longer than the old 2 ms spin window, so the thread slept
                 // before every request and Windows' sleep_for(20 us) wakes after ~1 ms or more: the lane's round trip.  Now it
-                // spins for DS4_LANE_SPIN_MS (default 250) after its last answer, i.e. through a whole decode token.)
-                static const long spin_ms = std::getenv("DS4_LANE_SPIN_MS") ? std::atol(std::getenv("DS4_LANE_SPIN_MS")) : 250;
+                // Wave S68-B3: spins for DS4_LANE_SPIN_MS (default 50 ms) after its last answer, spanning a decode cycle.)
+                static const long spin_ms = strata::ds4::s68::lane_spin_ms();
                 if (std::chrono::steady_clock::now() - last > std::chrono::milliseconds(spin_ms)) {
 #if defined(_WIN32)
                     // DS4_LANE_NAP=sleep turns it off: a high-resolution waitable timer (Windows 10 1803+) instead of sleep_for's timer tick
@@ -19947,19 +20067,45 @@ struct Model::Impl {
                     lt.c_ms = now_ms() - tc;
                     lt.n_cpu = (int) ents.size();
                     const int D = g.dim;
-                    for (int t = 0; t < T; ++t) {
-                        bool any = false;
-                        for (int sl = 0; sl < nslots; ++sl) any = any || tok_of[sl] == t;
-                        if (!any) continue;
-                        float* __restrict__ o = rp.part[t];
-                        for (int e = 0; e < D; ++e) o[e] = 0.0f;
-                        for (int sl = 0; sl < nslots; ++sl) {
-                            if (tok_of[sl] != t) continue;
-                            const float* __restrict__ y = c_yd.data() + (size_t) sl * D;
-                            const float wsl = wv[sl];
-                            for (int e = 0; e < D; ++e) o[e] += wsl * y[e];
+                    if (strata::ds4::s68::lane_avx512_reduce_enabled()) {
+                        std::vector<strata::ds4::s68::TokenSlotGroup> red_groups;
+                        std::vector<int> red_slots;
+                        std::vector<float> red_ws;
+                        strata::ds4::s68::build_token_slot_groups(tok_of, wv, nslots, T, red_groups, red_slots, red_ws);
+                        auto red_one = [&](int gi) {
+                            const auto& gr = red_groups[(size_t) gi];
+                            const float* ys_buf[kPicks];
+                            std::vector<const float*> ys_dyn;
+                            const float** ys = ys_buf;
+                            if (gr.cnt > kPicks) {
+                                ys_dyn.resize((size_t) gr.cnt);
+                                ys = ys_dyn.data();
+                            }
+                            for (int k = 0; k < gr.cnt; ++k)
+                                ys[k] = c_yd.data() + (size_t) red_slots[(size_t) (gr.off + k)] * D;
+                            gg::iq_cpu_reduce_weighted(rp.part[gr.tok], ys, red_ws.data() + gr.off, gr.cnt, D);
+                        };
+                        if (red_groups.size() >= 4u && !pools.empty()) {
+                            pools[0]->run((int) red_groups.size(), red_one);
+                        } else {
+                            for (size_t gi = 0; gi < red_groups.size(); ++gi) red_one((int) gi);
                         }
-                        rp.cpu[t] = 1;
+                        for (const auto& gr : red_groups) rp.cpu[gr.tok] = 1;
+                    } else {
+                        for (int t = 0; t < T; ++t) {
+                            bool any = false;
+                            for (int sl = 0; sl < nslots; ++sl) any = any || tok_of[sl] == t;
+                            if (!any) continue;
+                            float* __restrict__ o = rp.part[t];
+                            for (int e = 0; e < D; ++e) o[e] = 0.0f;
+                            for (int sl = 0; sl < nslots; ++sl) {
+                                if (tok_of[sl] != t) continue;
+                                const float* __restrict__ y = c_yd.data() + (size_t) sl * D;
+                                const float wsl = wv[sl];
+                                for (int e = 0; e < D; ++e) o[e] += wsl * y[e];
+                            }
+                            rp.cpu[t] = 1;
+                        }
                     }
                     st.cpu_ms += now_ms() - tc;
                     st.cpu_experts += nslots;

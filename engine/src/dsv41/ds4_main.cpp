@@ -2336,7 +2336,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             if (v == nullptr) v = std::getenv("MAYA_DS4_PIPE_SPEC_MIN");
             return v != nullptr ? std::max(2, std::atoi(v)) : 2;
         }();
-        const auto spipe_put = [&](std::vector<Act*> grp, bool pass0 = false) -> bool {
+        const auto spipe_put = [&](std::vector<Act*> grp, bool pass0 = false, int total_active_b = 0) -> bool {
             if (grp.empty()) return false;
             const int nsl = std::min(8, m.pipe_spec_slots());
             int sl = -1;
@@ -2382,21 +2382,16 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                       ? n_spec_elig_sp : nn;
             const int spec_share = strata::ds4::s19::mixed_spec_share(
                 row_budget, nn, n_spec_elig_sp, spec_iso_sp.enabled);
-            const bool group_nospec = spipe_nospec_min > 0 && eff_nn_sp >= spipe_nospec_min;
             const auto& sp_s17 = strata::ds4::s17::PipeSpecS17Cfg::get();
             const auto& sp_s20 = strata::ds4::s20::PipeSpecHybridCfg::get();
+            const bool group_nospec = strata::ds4::s68::group_nospec_applies(sp_s20.enabled, spipe_nospec_min, eff_nn_sp);
             const bool rest_only_batch = sp_s17.rest_only && g_rest.cfg.enabled && (eff_nn_sp >= sp_s17.min_slots_for_rest);
             // Adaptive TETRIS/D-cut or fixed-K (DS4_PIPE_SPEC_K=1|2) keeps sum(1 + K_i) <= row_budget (<= kWin=64, 0 B extra VRAM!)
             std::vector<int> k_cap((size_t) nn, 0);
             if (sp_s20.enabled && !group_nospec) {
-                // Wave S28: Honor DS4_MSCR_MAX_T (up to kWin=64) so hybrid spipe scales to 64 verify rows/stage (256 across 4 stages!).
-                static const int ma_max_t_env = [] {
-                    const char* e = std::getenv("DS4_MULTI_ATTN");
-                    if (e != nullptr && std::atoi(e) == 0) return 0;
-                    const char* mt = std::getenv("DS4_MSCR_MAX_T");
-                    if (mt != nullptr && *mt) return std::clamp(std::atoi(mt), 16, 64);
-                    return 32;
-                }();
+                // Wave S68-B2: Default ma_max_t to 64 (matching MULTI_ATTN max_t=64) while still honoring explicit DS4_MSCR_MAX_T.
+                static const int ma_max_t_env = strata::ds4::s68::resolve_multi_attn_max_t(
+                    std::getenv("DS4_MULTI_ATTN"), std::getenv("DS4_MSCR_MAX_T"));
                 std::vector<strata::ds4::s20::HybridSlotInput> hin((size_t) nn);
                 const int db = std::max(0, m.draft_block());
                 for (int i = 0; i < nn; ++i) {
@@ -2426,7 +2421,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     }
                 }
                 const auto hres = strata::ds4::s20::hybrid_allocate_spipe(
-                    hin, row_budget, ma_max_t_env, db, g_spec_depth, sp_s20);
+                    hin, row_budget, ma_max_t_env, db, g_spec_depth, sp_s20, total_active_b);
                 k_cap = hres.k_cap;
                 for (int i = 0; i < nn; ++i) {
                     rooms[(size_t) i] = 1 + k_cap[(size_t) i];
@@ -3002,6 +2997,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const size_t free_slots = (size_t) std::max(0, spipe_nsl - (int) in_use);
             if (in_use > 0 && need.size() > free_slots * spipe_max_grp) pipe_drain();
             const size_t free_n = (size_t) std::max(0, spipe_nsl - (int) (spipe_q.size() + spipe_p0.size()));
+            size_t spipe_air_now = 0;
+            for (const SpecPipeGroup& pg0 : spipe_q) spipe_air_now += pg0.acts.size();
+            for (const SpecPipeGroup& pg0 : spipe_p0) spipe_air_now += pg0.acts.size();
+            const int spipe_total_b = (int) (need.size() + spipe_air_now);
             const size_t k = std::min<size_t>(free_n, need.size());
             size_t off = 0;
             bool ok_all = true;
@@ -3009,7 +3008,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 const size_t rem = need.size() - off;
                 const size_t sz = std::min(spipe_max_grp, (rem + (k - gi) - 1) / (k - gi));
                 std::vector<Act*> g(need.begin() + (ptrdiff_t) off, need.begin() + (ptrdiff_t) (off + sz));
-                if (!spipe_put(std::move(g), pipe_wf)) { ok_all = false; break; }
+                if (!spipe_put(std::move(g), pipe_wf, spipe_total_b)) { ok_all = false; break; }
                 off += sz;
             }
             if (ok_all && off == need.size()) {

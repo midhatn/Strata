@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <vector>
 #include "ds4_s62_local_kv_and_mixed.hpp"
+#include "ds4_s68_cpu_spec.hpp"
 
 namespace strata::ds4::s20 {
 
@@ -60,6 +61,8 @@ struct PipeSpecHybridCfg {
     int rest_k = 6;          // 0-GPU-cost REST draft K cap per slot for medium/large groups (nn >= 3)
     bool probe_first = true; // allow 1 initial DSpark probe when d_off == 0 to calibrate spec_ema
     int reprobe_interval = 12; // DS4_PIPE_SPEC_HYBRID_REPROBE: re-probe EMA-gated slots every N steps (fixes permanent <think> lockout!)
+    int k_hi_batch = 0;      // Wave S68-B2: DSpark K cap for B=33..64 (0 = legacy k_lo; from_env defaults to 2)
+    bool b_adaptive = false; // Wave S68-B2: live B-adaptive DSpark cap (false on raw struct; from_env defaults to 1)
 
     int effective_off_at(int env_off_at) const {
         if (!enabled) return env_off_at;
@@ -69,8 +72,8 @@ struct PipeSpecHybridCfg {
     static PipeSpecHybridCfg from_env() {
         PipeSpecHybridCfg c;
         c.enabled = env_int("DS4_PIPE_SPEC_HYBRID", 0) != 0;
-        c.max_slots = std::clamp(env_int("DS4_PIPE_SPEC_HYBRID_MAX_SLOTS", 32), 2, 128);
-        c.row_budget = std::clamp(env_int("DS4_PIPE_SPEC_HYBRID_BUDGET", 32), 4, 64);
+        c.max_slots = std::clamp(env_int("DS4_PIPE_SPEC_HYBRID_MAX_SLOTS", 64), 2, 128);
+        c.row_budget = std::clamp(env_int("DS4_PIPE_SPEC_HYBRID_BUDGET", 64), 4, 64);
         c.ema_min = std::clamp(env_float("DS4_PIPE_SPEC_HYBRID_EMA_MIN", 0.78f), 0.10f, 0.99f);
         c.ema_mid = std::clamp(env_float("DS4_PIPE_SPEC_HYBRID_EMA_MID", 0.65f), 0.10f, 0.99f);
         c.dspark_cap = std::clamp(env_int("DS4_PIPE_SPEC_HYBRID_DSPARK_CAP", 4), 0, 32);
@@ -81,6 +84,8 @@ struct PipeSpecHybridCfg {
         c.rest_k = std::clamp(env_int("DS4_PIPE_SPEC_HYBRID_REST_K", 6), 1, 48);
         c.probe_first = env_int("DS4_PIPE_SPEC_HYBRID_PROBE", 1) != 0;
         c.reprobe_interval = std::clamp(env_int("DS4_PIPE_SPEC_HYBRID_REPROBE", 12), 0, 256);
+        c.k_hi_batch = strata::ds4::s68::hybrid_k_hi_batch();
+        c.b_adaptive = strata::ds4::s68::hybrid_b_adapt_enabled();
         return c;
     }
 
@@ -114,7 +119,8 @@ inline HybridAllocResult hybrid_allocate_spipe(const std::vector<HybridSlotInput
                                                int multi_attn_max_t,
                                                int draft_block,
                                                int spec_depth,
-                                               const PipeSpecHybridCfg& cfg) {
+                                               const PipeSpecHybridCfg& cfg,
+                                               int total_active_b = 0) {
     HybridAllocResult out;
     const int nn = static_cast<int>(slots.size());
     out.k_cap.assign(static_cast<size_t>(nn), 0);
@@ -133,13 +139,17 @@ inline HybridAllocResult hybrid_allocate_spipe(const std::vector<HybridSlotInput
     std::vector<int> dspark_cands;
     dspark_cands.reserve(static_cast<size_t>(nn));
 
+    const auto bplan = strata::ds4::s68::plan_b_adaptive_dspark(
+        total_active_b, nn, cfg.dspark_cap, cfg.k_hi, cfg.k_mid, cfg.k_lo,
+        cfg.k_hi_batch > 0 ? cfg.k_hi_batch : cfg.k_lo,
+        cfg.ema_mid, cfg.ema_min, cfg.max_slots, cfg.b_adaptive);
     const int dspark_k_lim = std::min(
-        std::max(0, std::min(draft_block, spec_depth)),
-        (nn <= 2) ? cfg.k_hi : ((nn <= 4) ? cfg.k_mid : cfg.k_lo));
+        std::max(0, std::min(draft_block, spec_depth)), bplan.k_lim);
+    const int eff_dspark_cap = bplan.dspark_cap;
     const int rest_k_lim = single_cw
         ? std::max({cfg.rest_k_hi, cfg.rest_k, slots[0].rest_draft_len})
         : ((nn <= 2) ? std::max(cfg.rest_k_hi, cfg.rest_k) : cfg.rest_k);
-    const float ema_floor = (nn <= 2) ? 0.0f : ((nn <= 4) ? cfg.ema_mid : cfg.ema_min);
+    const float ema_floor = bplan.ema_floor;
 
     for (int i = 0; i < nn; ++i) {
         const HybridSlotInput& s = slots[static_cast<size_t>(i)];
@@ -154,8 +164,8 @@ inline HybridAllocResult hybrid_allocate_spipe(const std::vector<HybridSlotInput
                 continue;
             }
         }
-        // Tier 2: Selective DSpark candidate gating by group size & EMA.
-        if (dspark_k_lim <= 0 || cfg.dspark_cap <= 0) continue;
+        // Tier 2: Selective DSpark candidate gating by group size, live B & EMA.
+        if (dspark_k_lim <= 0 || eff_dspark_cap <= 0) continue;
         const bool probe_ok = (cfg.probe_first && !s.has_probed) ||
                               (cfg.reprobe_interval > 0 && s.steps_since_spec >= cfg.reprobe_interval);
         if (probe_ok || s.spec_ema >= ema_floor) {
@@ -165,7 +175,7 @@ inline HybridAllocResult hybrid_allocate_spipe(const std::vector<HybridSlotInput
 
     // Cap DSpark batch width to cfg.dspark_cap highest-EMA slots so Stage-3 DSpark
     // never dominates wave latency at par16..par32.
-    if (static_cast<int>(dspark_cands.size()) > cfg.dspark_cap) {
+    if (static_cast<int>(dspark_cands.size()) > eff_dspark_cap) {
         std::stable_sort(dspark_cands.begin(), dspark_cands.end(), [&](int a, int b) {
             const HybridSlotInput& sa = slots[static_cast<size_t>(a)];
             const HybridSlotInput& sb = slots[static_cast<size_t>(b)];
@@ -175,7 +185,7 @@ inline HybridAllocResult hybrid_allocate_spipe(const std::vector<HybridSlotInput
             const float eb = pb ? std::max(sb.spec_ema, ema_floor) : sb.spec_ema;
             return ea > eb;
         });
-        dspark_cands.resize(static_cast<size_t>(cfg.dspark_cap));
+        dspark_cands.resize(static_cast<size_t>(eff_dspark_cap));
     }
 
     for (int idx : dspark_cands) {

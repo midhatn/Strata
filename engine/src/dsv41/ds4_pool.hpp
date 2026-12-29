@@ -51,6 +51,7 @@ public:
         for (auto& t : th_) t.join();
     }
     int size() const { return (int) th_.size() + 1; }
+    int spin_us() const { return spin_us_; }
 
     void run(int n, const std::function<void(int)>& fn) {
         start(n, fn);
@@ -119,8 +120,8 @@ private:
                 g = gen_.load(std::memory_order_acquire);
                 if (g != seen || quit_.load(std::memory_order_relaxed)) break;
                 cpu_relax();
-                if ((++spins & 0xffu) == 0u &&
-                    std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(spin_us_)) {
+                if (spin_us_ <= 0 || ((++spins & 0xffu) == 0u &&
+                    std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(spin_us_))) {
                     std::unique_lock<std::mutex> lk(mu_);
                     sleeping_.fetch_add(1);
                     cv_.wait(lk, [&] { return gen_.load() != seen || quit_.load(); });

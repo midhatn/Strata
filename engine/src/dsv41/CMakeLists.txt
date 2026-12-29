@@ -701,6 +701,22 @@ if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s22_bsoa_iq_test.cpp")
   add_test(NAME ds4_s22_bsoa_iq_test COMMAND ds4_s22_bsoa_iq_test)
 endif()
 
+# Host Wave S68-B CPU pool spin, AVX-512 lane reduction, NUMA whole-expert dispatch & B=8..64 hybrid spec test (zero GPU required).
+if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s68_cpu_spec_test.cpp")
+  add_executable(ds4_s68_cpu_spec_test "${_dsv41_tests_dir}/ds4_s68_cpu_spec_test.cpp")
+  target_include_directories(ds4_s68_cpu_spec_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${_dsv41_engine_root}/include"
+  )
+  target_compile_features(ds4_s68_cpu_spec_test PRIVATE cxx_std_20)
+  target_link_libraries(ds4_s68_cpu_spec_test PRIVATE strata_dsv41_host Threads::Threads)
+  if(MSVC)
+    target_compile_options(ds4_s68_cpu_spec_test PRIVATE /utf-8)
+  endif()
+  set_target_properties(ds4_s68_cpu_spec_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME ds4_s68_cpu_spec_test COMMAND ds4_s68_cpu_spec_test)
+endif()
+
 # Host Wave S66-B HiSparse ik-first active c_KV eviction, dynamic ik floor & feed_windows test (zero GPU required).
 if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s66_hisparse_ik_test.cpp")
   add_executable(ds4_s66_hisparse_ik_test "${_dsv41_tests_dir}/ds4_s66_hisparse_ik_test.cpp")
