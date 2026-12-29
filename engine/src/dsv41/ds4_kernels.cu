@@ -1819,6 +1819,40 @@ __global__ void __launch_bounds__(kThreads) swiglu_f4_kernel(
 #endif
 }
 
+// Wave S48-B: Fused 128-bit float4 SwiGLU -> FP16 (0-ULP identical to swiglu + rows_f16, eliminates 2x FP32 HBM traffic).
+__global__ void __launch_bounds__(kThreads) swiglu_f16_f4_kernel(
+    const float* __restrict__ g, const float* __restrict__ u, int n4, float lim, uint16_t* __restrict__ h16) {
+    const int i = (int) blockIdx.x * blockDim.x + (int) threadIdx.x;
+    if (i >= n4) return;
+    float4 gv = __ldg(reinterpret_cast<const float4*>(g) + i);
+    float4 uv = __ldg(reinterpret_cast<const float4*>(u) + i);
+    if (lim > 0.0f) {
+        gv.x = fminf(gv.x, lim); gv.y = fminf(gv.y, lim); gv.z = fminf(gv.z, lim); gv.w = fminf(gv.w, lim);
+        uv.x = fminf(fmaxf(uv.x, -lim), lim); uv.y = fminf(fmaxf(uv.y, -lim), lim);
+        uv.z = fminf(fmaxf(uv.z, -lim), lim); uv.w = fminf(fmaxf(uv.w, -lim), lim);
+    }
+    const float o0 = gv.x / (1.0f + expf(-gv.x)) * uv.x;
+    const float o1 = gv.y / (1.0f + expf(-gv.y)) * uv.y;
+    const float o2 = gv.z / (1.0f + expf(-gv.z)) * uv.z;
+    const float o3 = gv.w / (1.0f + expf(-gv.w)) * uv.w;
+    const __half2 h01 = __floats2half2_rn(o0, o1);
+    const __half2 h23 = __floats2half2_rn(o2, o3);
+    reinterpret_cast<uint2*>(h16)[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&h01),
+                                                  *reinterpret_cast<const uint32_t*>(&h23));
+}
+
+__global__ void __launch_bounds__(kThreads) swiglu_f16_kernel(
+    const float* __restrict__ g, const float* __restrict__ u, int n, float lim, uint16_t* __restrict__ h16) {
+    const int i = (int) blockIdx.x * blockDim.x + (int) threadIdx.x;
+    if (i >= n) return;
+    float gv = g[i], uv = u[i];
+    if (lim > 0.0f) {
+        gv = fminf(gv, lim);
+        uv = fminf(fmaxf(uv, -lim), lim);
+    }
+    h16[i] = __half_as_ushort(__float2half_rn(gv / (1.0f + expf(-gv)) * uv));
+}
+
 // ---------------------------------------------------------------- the compressor (ratio > 1), a window in order
 __global__ void __launch_bounds__(512) compress_kernel(const float* __restrict__ kv, const float* __restrict__ score,
                                                        float* kv_state, float* score_state, int ratio, int p0, int T,
@@ -7024,6 +7058,20 @@ void swiglu(const float* g, const float* u, int n, float lim, float* h, cudaStre
     }
 #endif
     if (n > 0) strata_ds4_launch(swiglu_kernel, cdiv(n, kThreads), kThreads, 0, s, g, u, n, lim, h);
+}
+
+void swiglu_f16(const float* g, const float* u, int n, float lim, uint16_t* h16, cudaStream_t s) {
+    if (n <= 0) return;
+#if !defined(STRATA_METAL)
+    if ((n & 3) == 0 &&
+        ((reinterpret_cast<uintptr_t>(g) | reinterpret_cast<uintptr_t>(u)) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(h16) & 7u) == 0u) {
+        const int n4 = n >> 2;
+        strata_ds4_launch(swiglu_f16_f4_kernel, cdiv(n4, kThreads), kThreads, 0, s, g, u, n4, lim, h16);
+        return;
+    }
+#endif
+    strata_ds4_launch(swiglu_f16_kernel, cdiv(n, kThreads), kThreads, 0, s, g, u, n, lim, h16);
 }
 
 void compress_win(const float* kv, const float* score, float* kv_state, float* score_state, int ratio, int p0, int T,

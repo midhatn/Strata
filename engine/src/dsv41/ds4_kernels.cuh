@@ -176,6 +176,8 @@ void route(const float* logits, const float* bias, int n, int k, int T, float ro
 
 /// h = silu(min(g, lim)) * clamp(u, -lim, lim)  (lim <= 0: no clamp); n values.
 void swiglu(const float* g, const float* u, int n, float lim, float* h, cudaStream_t s);
+/// Wave S48-B: Fused 128-bit float4 SwiGLU -> FP16 directly (eliminates intermediate FP32 write + read for shared expert).
+void swiglu_f16(const float* g, const float* u, int n, float lim, uint16_t* h16, cudaStream_t s);
 
 /// The ratio-r compressor over a window: token t (position p0 + t) takes slot (p0 + t) % r of the state; each token that
 /// completes a group writes the group's pooled latent (softmax over the slots, per value, then rmsnorm(w)) to the next

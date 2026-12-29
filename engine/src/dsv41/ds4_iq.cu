@@ -8,6 +8,7 @@
 #include "ds4_bsoa_s43.hpp"
 #include "ds4_s46_bsoa_shadow.hpp"
 #include "ds4_s47_multiword.hpp"
+#include "ds4_s48_woa_batch.hpp"
 #include "ds4_sample_s36.hpp"
 #if defined(STRATA_METAL)
 #include <ds4_metal_host.h>
@@ -8314,7 +8315,7 @@ __device__ __forceinline__ void q5k_hdr_sc_min(const uint4& hdr, int sb, int& s,
     }
 }
 
-template <int Warps, int TG>
+template <int Warps, int TG, bool kPostScale = false>
 __global__ void __launch_bounds__(Warps * 32, (Warps == 4 && TG == 1) ? 5 : ((Warps == 2 && TG == 1) ? 11 : (16 / Warps)))
 q5k_mma884_kernel(const uint8_t* __restrict__ w, size_t ld, const __half* __restrict__ x,
                   float* __restrict__ y, size_t ycs, const float* __restrict__ bias, float alpha,
@@ -8364,10 +8365,8 @@ q5k_mma884_kernel(const uint8_t* __restrict__ w, size_t ld, const __half* __rest
             const uint4 qv = ld_cs_u4(reinterpret_cast<const uint4*>(qs + pair * 32));
             const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
             uint32_t wreg[8];
-            if constexpr (TG == 1) {
-                // Wave S47-B (Khattak & Mikaitis 2026 [3830409.pdf]): keep exact 5-bit int q in [0..31] unscaled
-                // in FP16 (0 __hfma2 in inner K-loop!), accumulate block-local c=0 in HMMA.884, then apply FP32
-                // sc=d*isc and -mn=-dmin*imn ONCE per 16-weight chunk via IEEE-754 RNE __fmaf_rn!
+            if constexpr (kPostScale && TG == 1) {
+                // Opt-in DS4_Q5K_POSTSCALE=1 (fast 4x __hadd2 xsum + block-local c=0 FP32 RNE post-scaling)
                 const float sc_own = __fmul_rn(d, (float) isc);
                 const float mn_own = -__fmul_rn(dmin, (float) imn);
                 const float sc0 = __shfl_sync(0xffffffffu, sc_own, strata::ds4::s46::mma884_scale_lane0(lane));
@@ -8386,16 +8385,12 @@ q5k_mma884_kernel(const uint8_t* __restrict__ w, size_t ld, const __half* __rest
                 }
                 const uint4 xa = __ldg(x_ptr[0] + 8 * win);
                 const uint4 xb = __ldg(x_ptr[0] + 8 * win + 1);
-                const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&xa.x));
-                const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&xa.y));
-                const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&xa.z));
-                const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&xa.w));
-                const float2 f4 = __half22float2(*reinterpret_cast<const __half2*>(&xb.x));
-                const float2 f5 = __half22float2(*reinterpret_cast<const __half2*>(&xb.y));
-                const float2 f6 = __half22float2(*reinterpret_cast<const __half2*>(&xb.z));
-                const float2 f7 = __half22float2(*reinterpret_cast<const __half2*>(&xb.w));
-                const float xsum_own = ((f0.x + f0.y) + (f1.x + f1.y)) + ((f2.x + f2.y) + (f3.x + f3.y)) +
-                                       ((f4.x + f4.y) + (f5.x + f5.y)) + ((f6.x + f6.y) + (f7.x + f7.y));
+                const __half2 s01 = __hadd2(*reinterpret_cast<const __half2*>(&xa.x), *reinterpret_cast<const __half2*>(&xa.y));
+                const __half2 s23 = __hadd2(*reinterpret_cast<const __half2*>(&xa.z), *reinterpret_cast<const __half2*>(&xa.w));
+                const __half2 s45 = __hadd2(*reinterpret_cast<const __half2*>(&xb.x), *reinterpret_cast<const __half2*>(&xb.y));
+                const __half2 s67 = __hadd2(*reinterpret_cast<const __half2*>(&xb.z), *reinterpret_cast<const __half2*>(&xb.w));
+                const float2 sf = __half22float2(__hadd2(__hadd2(s01, s23), __hadd2(s45, s67)));
+                const float xsum_own = sf.x + sf.y;
                 const float xs0 = __shfl_sync(0xffffffffu, xsum_own, strata::ds4::s47::mma884_tok_lane0(lane));
                 const float xs1 = __shfl_sync(0xffffffffu, xsum_own, strata::ds4::s47::mma884_tok_lane1(lane));
                 const float xs4 = __shfl_sync(0xffffffffu, xsum_own, strata::ds4::s47::mma884_tok_lane4(lane));
@@ -9328,8 +9323,13 @@ bool gemm_q5k_mma884(const uint8_t* w, size_t ld, int k, int n, int ncol,
             mma884::convert_x(xf + (size_t) c0 * xf_cs, xf_cs, nc, k, xh, s);
         float* yc = y + (size_t) c0 * ycs;
         if (nc <= 8) {
-            if (use_w4) strata_ds4_launch(mma884::q5k_mma884_kernel<4, 1>, grid, 128, 0, s, w, ld, xh, yc, ycs, bias, alpha, nc, n, k);
-            else        strata_ds4_launch(mma884::q5k_mma884_kernel<2, 1>, grid, 64,  0, s, w, ld, xh, yc, ycs, bias, alpha, nc, n, k);
+            if (strata::ds4::s48::q5k_postscale_enabled()) {
+                if (use_w4) strata_ds4_launch((mma884::q5k_mma884_kernel<4, 1, true>), grid, 128, 0, s, w, ld, xh, yc, ycs, bias, alpha, nc, n, k);
+                else        strata_ds4_launch((mma884::q5k_mma884_kernel<2, 1, true>), grid, 64,  0, s, w, ld, xh, yc, ycs, bias, alpha, nc, n, k);
+            } else {
+                if (use_w4) strata_ds4_launch((mma884::q5k_mma884_kernel<4, 1, false>), grid, 128, 0, s, w, ld, xh, yc, ycs, bias, alpha, nc, n, k);
+                else        strata_ds4_launch((mma884::q5k_mma884_kernel<2, 1, false>), grid, 64,  0, s, w, ld, xh, yc, ycs, bias, alpha, nc, n, k);
+            }
         } else if (nc <= 16) {
             if (use_w4) strata_ds4_launch(mma884::q5k_mma884_kernel<4, 2>, grid, 128, 0, s, w, ld, xh, yc, ycs, bias, alpha, nc, n, k);
             else        strata_ds4_launch(mma884::q5k_mma884_kernel<2, 2>, grid, 64,  0, s, w, ld, xh, yc, ycs, bias, alpha, nc, n, k);
