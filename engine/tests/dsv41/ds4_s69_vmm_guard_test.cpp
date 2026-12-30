@@ -446,6 +446,44 @@ void test_topk_bounds_math() {
     CHECK(ub_sl == 2048, "slab upper bound exact");
 }
 
+void test_graph_destroy_and_reclaim_policy() {
+    CHECK(!should_allow_trunk_graph_reclaim(false, 0, false), "non-OOM never reclaims trunk graphs");
+    CHECK(!should_allow_trunk_graph_reclaim(false, 2, true), "non-OOM on draft stream never reclaims");
+    CHECK(should_allow_trunk_graph_reclaim(true, 0, false), "OOM on trunk stream with pipe_live_n=0 allows reclaim");
+    CHECK(should_allow_trunk_graph_reclaim(true, 2, false), "OOM on trunk stream allows reclaim");
+    CHECK(should_allow_trunk_graph_reclaim(true, 0, true), "OOM on draft stream with pipe_live_n=0 allows reclaim");
+    CHECK(!should_allow_trunk_graph_reclaim(true, 1, true), "OOM on draft stream with pipe_live_n>0 blocks trunk reclaim");
+    CHECK(!should_allow_trunk_graph_reclaim(true, 4, true), "OOM on draft stream with pipe_live_n=4 blocks trunk reclaim");
+
+    int s1 = 1, s2 = 2, s3 = 3;
+    std::vector<const void*> synced;
+    auto rec = [&](const void* p) { synced.push_back(p); };
+
+    synced.clear();
+    CHECK(sync_streams_for_graph_destroy<const void*>(nullptr, nullptr, nullptr, rec) == 0 && synced.empty(),
+          "sync_streams_for_graph_destroy skips all null streams");
+
+    synced.clear();
+    CHECK(sync_streams_for_graph_destroy<const void*>(&s1, &s2, &s3, rec) == 3 &&
+          synced.size() == 3u && synced[0] == &s1 && synced[1] == &s2 && synced[2] == &s3,
+          "sync_streams_for_graph_destroy syncs st, sh_st, and st_draft in order");
+
+    synced.clear();
+    CHECK(sync_streams_for_graph_destroy<const void*>(&s1, nullptr, &s3, rec) == 2 &&
+          synced.size() == 2u && synced[0] == &s1 && synced[1] == &s3,
+          "sync_streams_for_graph_destroy syncs st_draft when sh_st is null");
+
+    synced.clear();
+    CHECK(sync_streams_for_graph_destroy<const void*>(&s1, &s1, &s1, rec) == 1 &&
+          synced.size() == 1u && synced[0] == &s1,
+          "sync_streams_for_graph_destroy deduplicates aliased stream handles");
+
+    synced.clear();
+    CHECK(sync_streams_for_graph_destroy<const void*>(&s1, &s2, &s2, rec) == 2 &&
+          synced.size() == 2u && synced[0] == &s1 && synced[1] == &s2,
+          "sync_streams_for_graph_destroy deduplicates st_draft == sh_st");
+}
+
 }  // namespace
 
 int main() {
@@ -455,6 +493,7 @@ int main() {
     test_validate_slot_kv_buf_failure_modes();
     test_fault_va_resolver_and_formatter();
     test_topk_bounds_math();
+    test_graph_destroy_and_reclaim_policy();
 
     std::printf("ds4_s69_vmm_guard_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

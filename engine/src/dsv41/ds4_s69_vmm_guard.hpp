@@ -531,4 +531,38 @@ inline int mapped_kv_rows_upper_bound(int64_t pfx_rows, bool in_slab, int64_t sl
     return (int) std::min<int64_t>(clamped, (int64_t) INT_MAX);
 }
 
+// ---------------------------------------------------------------------------
+// Wave S70-F: Stream-Safe CUDA Graph Destroy & Concurrent OOM Reclaim Policy
+// ---------------------------------------------------------------------------
+// Returns true when OOM reclamation of trunk CUDA graph caches (full_stage_graphs,
+// stage_graphs, ffn_graphs) is safe. When executing from a concurrent draft stream
+// (spipe_hd[m].st_draft) while pipe_live_n > 0, trunk streams hold an in-flight
+// pipeline step and must not have their trunk graph caches mutated or drained.
+inline bool should_allow_trunk_graph_reclaim(bool is_oom, int pipe_live_n, bool from_draft_stream) noexcept {
+    if (!is_oom) return false;
+    if (from_draft_stream && pipe_live_n > 0) return false;
+    return true;
+}
+
+// Invokes `sync_fn(stream)` once for each unique non-null stream in `{st, sh_st, st_draft}`.
+// Ensures cudaGraphExecDestroy never frees a graph executable still in flight on any
+// compute, forked-shared, or concurrent head draft stream of the owning device.
+template <typename StreamT, typename SyncFn>
+inline int sync_streams_for_graph_destroy(StreamT st, StreamT sh_st, StreamT st_draft, SyncFn&& sync_fn) noexcept {
+    int count = 0;
+    if (st != nullptr) {
+        sync_fn(st);
+        ++count;
+    }
+    if (sh_st != nullptr && sh_st != st) {
+        sync_fn(sh_st);
+        ++count;
+    }
+    if (st_draft != nullptr && st_draft != st && st_draft != sh_st) {
+        sync_fn(st_draft);
+        ++count;
+    }
+    return count;
+}
+
 }  // namespace strata::ds4::s69

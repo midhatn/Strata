@@ -896,6 +896,7 @@ struct Dev {
     cudaStream_t sh_st = nullptr;
     cudaEvent_t ev_sh_go = nullptr;
     cudaEvent_t ev_sh_done = nullptr;
+    cudaStream_t st_draft_alias = nullptr;   // Wave S70-F: non-owning alias to spipe_hd[m].st_draft for safe graph destroy
 #endif
     unsigned* xcnt = nullptr;
     unsigned* hccnt = nullptr;   // [kWin] hc_mix_split's per-token block counters (zeroed at allocation, left zero)
@@ -1950,8 +1951,9 @@ struct Model::Impl {
         int prev_dev = -1;
         (void) cudaGetDevice(&prev_dev);
         if (cudaSetDevice(dev.id) == cudaSuccess) {
-            if (dev.st != nullptr) (void) cudaStreamSynchronize(dev.st);
-            if (dev.sh_st != nullptr) (void) cudaStreamSynchronize(dev.sh_st);
+            (void) strata::ds4::s69::sync_streams_for_graph_destroy(
+                dev.st, dev.sh_st, dev.st_draft_alias,
+                [](cudaStream_t stream) { (void) cudaStreamSynchronize(stream); });
         }
         if (prev_dev >= 0 && prev_dev != dev.id) (void) cudaSetDevice(prev_dev);
     }
@@ -1960,9 +1962,9 @@ struct Model::Impl {
         sync_dev_streams_for_graph_destroy(dev);
         (void) cudaGraphExecDestroy(old_e);
     }
-    static void reclaim_dev_graphs_on_oom(Dev& dev, cudaError_t e) {
+    static void reclaim_dev_graphs_on_oom(Dev& dev, cudaError_t e, bool allow_trunk_reclaim = true) {
         (void) cudaGetLastError();
-        if (e == cudaErrorMemoryAllocation) {
+        if (allow_trunk_reclaim && e == cudaErrorMemoryAllocation) {
             const size_t n_live = dev.full_stage_graphs.map.size() + dev.stage_graphs.map.size() +
                                   dev.ffn_graphs.live_count();
             if (n_live > 0u) sync_dev_streams_for_graph_destroy(dev);
@@ -1971,12 +1973,13 @@ struct Model::Impl {
             dev.ffn_graphs.clear([](cudaGraphExec_t old_e) { cudaGraphExecDestroy(old_e); });
         }
     }
-    static cudaError_t upload_graph_checked(Dev& dev, cudaGraphExec_t& exec, cudaStream_t st) {
+    static cudaError_t upload_graph_checked(Dev& dev, cudaGraphExec_t& exec, cudaStream_t st,
+                                            bool allow_trunk_reclaim = true) {
         const cudaError_t ue = cudaGraphUpload(exec, st);
         if (ue == cudaSuccess) return cudaSuccess;
         cudaGraphExecDestroy(exec);
         exec = nullptr;
-        reclaim_dev_graphs_on_oom(dev, ue);
+        reclaim_dev_graphs_on_oom(dev, ue, allow_trunk_reclaim);
         return ue;
     }
 #endif
@@ -3588,6 +3591,7 @@ struct Model::Impl {
         if (!spipe_hd.empty() && head_dev >= 0 && (size_t) head_dev < devs.size()) {
             const std::vector<int>& hg = groups[(size_t) devs[(size_t) head_dev].grp].mem;
             for (size_t m = 0; m < spipe_hd.size() && m < hg.size(); ++m) {
+                devs[(size_t) hg[m]].st_draft_alias = nullptr;
                 if (spipe_hd[m].st_draft != nullptr && cudaSetDevice(devs[(size_t) hg[m]].id) == cudaSuccess) {
                     (void) cudaStreamSynchronize(spipe_hd[m].st_draft);
                     (void) cudaStreamDestroy(spipe_hd[m].st_draft);
@@ -13406,8 +13410,6 @@ struct Model::Impl {
                 int prev_dev = -1;
                 (void) cudaGetDevice(&prev_dev);
                 if (cudaSetDevice(d_loc->id) == cudaSuccess) {
-                    if (d_loc->st != nullptr) (void) cudaStreamSynchronize(d_loc->st);
-                    if (d_loc->sh_st != nullptr) (void) cudaStreamSynchronize(d_loc->sh_st);
                     reclaim_dev_graphs_on_oom(*d_loc, cudaErrorMemoryAllocation);
                 }
                 if (prev_dev >= 0) (void) cudaSetDevice(prev_dev);
@@ -34313,6 +34315,7 @@ struct Model::Impl {
                         hd_ok = false;
                         break;
                     }
+                    e.st_draft_alias = sh.st_draft;
                     const int ld = (mk_split && e.mk_vn == vn) ? vn : (m == 0 ? g.vocab : vn);
                     sh.draft_ld = ld;
                     const size_t ao_n = (size_t) kWin * g.dim;
@@ -34329,6 +34332,7 @@ struct Model::Impl {
             }
             if (!hd_ok) {
                 for (size_t m = 0; m < spipe_hd.size() && m < hg.size(); ++m) {
+                    devs[(size_t) hg[m]].st_draft_alias = nullptr;
                     if (cudaSetDevice(devs[(size_t) hg[m]].id) == cudaSuccess) {
                         if (spipe_hd[m].st_draft != nullptr) (void) cudaStreamDestroy(spipe_hd[m].st_draft);
                         if (spipe_hd[m].draft_ao != nullptr) (void) cudaFree(spipe_hd[m].draft_ao);
@@ -34561,8 +34565,12 @@ struct Model::Impl {
                         if (cok && ee == cudaSuccess && gr != nullptr) {
                             const cudaError_t ie = cudaGraphInstantiate(&hexecs[m], gr, nullptr, nullptr, 0);
                             cudaGraphDestroy(gr);
-                            const cudaError_t ue = (ie == cudaSuccess && hexecs[m] != nullptr) ? upload_graph_checked(e, hexecs[m], es) : ie;
-                            if (ue != cudaSuccess) reclaim_dev_graphs_on_oom(e, ue);
+                            const bool allow_trunk_reclaim = strata::ds4::s69::should_allow_trunk_graph_reclaim(
+                                true, pipe_live_n, /*from_draft_stream=*/true);
+                            const cudaError_t ue = (ie == cudaSuccess && hexecs[m] != nullptr)
+                                                       ? upload_graph_checked(e, hexecs[m], es, allow_trunk_reclaim)
+                                                       : ie;
+                            if (ue != cudaSuccess) reclaim_dev_graphs_on_oom(e, ue, allow_trunk_reclaim);
                             if (ue == cudaSuccess && hexecs[m] != nullptr) {
                                 e.head_mk_graphs.store(hkeys[m], hexecs[m],
                                                        [&e](cudaGraphExec_t old_e) { destroy_graph_exec_synced(e, old_e); });
