@@ -368,7 +368,52 @@ void test_fault_va_resolver_and_formatter() {
     CHECK(line_kv.find("kind=kv_buf") != std::string::npos && line_kv.find("chunks=4") != std::string::npos,
           "format_vmm_region_line formats kv_buf");
     CHECK(line_sp.find("kind=shared_pfx") != std::string::npos, "format_vmm_region_line formats shared_pfx");
-    CHECK(line_ar.find("kind=dense_arena") != std::string::npos, "format_vmm_region_line formats dense_arena");
+    CHECK(line_ar.find("kind=dense_arena") != std::string::npos && line_ar.find("used=") == std::string::npos,
+          "format_vmm_region_line formats dense_arena without used when used_bytes=0");
+
+    VmmRegionEntry arena_used = arena;
+    arena_used.used_bytes = 1249000000u;
+    const std::string line_ar_u = format_vmm_region_line(arena_used);
+    CHECK(line_ar_u.find("kind=dense_arena") != std::string::npos && line_ar_u.find("used=1249000000B") != std::string::npos,
+          "format_vmm_region_line includes used_bytes when > 0");
+
+    DenseScratchDumpView dsv{};
+    dsv.dev_idx = 7;
+    dsv.mext_va = 0x264b000000ull;
+    dsv.mext_bytes = 8388608u;
+    dsv.mscr_va = 0x264b800000ull;
+    dsv.mscr_bytes = 16777216u;
+    dsv.mscr_max_t = 32;
+    dsv.mscr_cap = 512;
+    dsv.v8_done_va = 0x2603000000ull;
+    dsv.spill_valid = true;
+    dsv.spill_tp_shared = true;
+    dsv.spill_ckv_va = 0x224c200000ull;
+    dsv.spill_sel_va = 0x224c7f0000ull;
+    dsv.spill_ckv_off = 10485760u;
+    dsv.spill_sel_off = 16711680u;
+    dsv.spill_kcap = 512;
+    dsv.spill_mask = 0x5ull;
+    dsv.spill_hits = 42u;
+    dsv.spill_misses = 3u;
+    const std::string line_dsv = format_dense_scratch_line(dsv);
+    CHECK(line_dsv.find("kind=dense_scratch dev=7") != std::string::npos &&
+          line_dsv.find("mscr=0x264b800000..0x264c800000(16777216B,max_t=32,cap=512)") != std::string::npos &&
+          line_dsv.find("spill_cache(valid=1,tp=1") != std::string::npos &&
+          line_dsv.find("h=42,m=3)") != std::string::npos,
+          "format_dense_scratch_line formats mext/mscr/v8_done/spill_cache");
+
+    SpipeHeadDumpView shv{};
+    shv.member_idx = 1;
+    shv.dev_idx = 7;
+    shv.draft_ao_va = 0x7f1000000000ull;
+    shv.draft_x_va = 0ull;
+    shv.draft_logits_va = 0x7f1001000000ull;
+    shv.draft_ld = 64640;
+    const std::string line_shv = format_spipe_head_line(shv);
+    CHECK(line_shv.find("kind=spipe_head m=1 dev=7") != std::string::npos &&
+          line_shv.find("logits=0x7f1001000000 ld=64640") != std::string::npos,
+          "format_spipe_head_line formats spipe_hd member");
 }
 
 void test_topk_bounds_math() {

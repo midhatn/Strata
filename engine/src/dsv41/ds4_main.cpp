@@ -2261,6 +2261,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::string perr;
             if (!m.pipe_submit(sl, sv.data(), tv.data(), nn, temps.data(), tps.data(), tks.data(), mps.data(),
                                seeds.data(), ctrs.data(), perr)) {
+                if (gpu_fatal_text(perr)) die_gpu_fatal(perr);
                 std::fprintf(stderr, "ds4: %s\n", perr.c_str());
                 for (Act* a : grp) { a->inflight = false; a->finish = "cancel"; a->done = true; }
                 return false;
@@ -2287,6 +2288,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::string perr;
             if (!m.pipe_submit_pass0(sl, sv.data(), tv.data(), nn, temps.data(), tps.data(), tks.data(), mps.data(),
                                      seeds.data(), ctrs.data(), perr)) {
+                if (gpu_fatal_text(perr)) die_gpu_fatal(perr);
                 std::fprintf(stderr, "ds4: %s\n", perr.c_str());
                 for (Act* a : grp) { a->inflight = false; a->finish = "cancel"; a->done = true; }
                 return false;
@@ -2301,6 +2303,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 pipe_p0.pop_front();
                 std::string perr;
                 if (!m.pipe_submit_pass1(pg.slot, perr)) {
+                    if (gpu_fatal_text(perr)) die_gpu_fatal(perr);
                     std::fprintf(stderr, "ds4: %s\n", perr.c_str());
                     pipe_slot_used[pg.slot] = false;
                     for (Act* a : pg.acts) { a->inflight = false; a->finish = "cancel"; a->done = true; }
@@ -2318,7 +2321,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::vector<int> out(pg.acts.size(), -1);
             std::string perr;
             const bool ok = m.pipe_complete(pg.slot, out.data(), perr);
-            if (!ok) std::fprintf(stderr, "ds4: %s\n", perr.c_str());
+            if (!ok) {
+                if (gpu_fatal_text(perr)) die_gpu_fatal(perr);
+                std::fprintf(stderr, "ds4: %s\n", perr.c_str());
+            }
             for (size_t i = 0; i < pg.acts.size(); ++i) {
                 Act& a = *pg.acts[i];
                 a.inflight = false;
@@ -2549,6 +2555,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 std::vector<std::vector<int>> dd;
                 std::vector<std::vector<float>> cc;
                 if (!m.pipe_spec_draft(dsv.data() + g0, dys.data() + g0, gn, dd, cc, serr)) {
+                    if (gpu_fatal_text(serr)) die_gpu_fatal(serr);
                     std::fprintf(stderr, "ds4: %s\n", serr.c_str());
                     return false;
                 }
@@ -2589,6 +2596,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 ? m.pipe_spec_submit_pass0(sl, sv.data(), tps.data(), lens.data(), nn, vspecs.data(), serr)
                 : m.pipe_spec_submit(sl, sv.data(), tps.data(), lens.data(), nn, vspecs.data(), serr);
             if (!sub_ok) {
+                if (gpu_fatal_text(serr)) die_gpu_fatal(serr);
                 std::fprintf(stderr, "ds4: %s\n", serr.c_str());
                 return false;
             }
@@ -2605,6 +2613,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 spipe_p0.pop_front();
                 std::string serr;
                 if (!m.pipe_spec_submit_pass1(pg.slot, serr)) {
+                    if (gpu_fatal_text(serr)) die_gpu_fatal(serr);
                     std::fprintf(stderr, "ds4: %s\n", serr.c_str());
                     spipe_slot_used[pg.slot] = false;
                     for (Act* a : pg.acts) { a->inflight = false; a->finish = "cancel"; a->done = true; }
@@ -2624,7 +2633,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::vector<int> acc((size_t) nn, 0), nxt((size_t) nn, -1);
             std::string serr;
             const bool ok = m.pipe_spec_complete(pg.slot, acc.data(), nxt.data(), serr);
-            if (!ok) std::fprintf(stderr, "ds4: %s\n", serr.c_str());
+            if (!ok) {
+                if (gpu_fatal_text(serr)) die_gpu_fatal(serr);
+                std::fprintf(stderr, "ds4: %s\n", serr.c_str());
+            }
             for (int i = 0; i < nn; ++i) {
                 Act& a = *pg.acts[(size_t) i];
                 a.inflight = false;
@@ -3081,6 +3093,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     int off_ns = 0, acc_ns = 0;
                     if (!round(m, a.tok, 1, false, a.r.conf >= 0 ? a.r.conf : conf_min, a.r.temperature, a.r.top_p,
                                a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off_ns, acc_ns, err, a.r.cum)) {
+                        if (gpu_fatal_text(err)) die_gpu_fatal(err);
                         std::fprintf(stderr, "ds4: %s\n", err.c_str());
                         a.finish = "cancel";
                         a.done = true;
@@ -3098,6 +3111,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     tv[(size_t) i] = nospec_need[b0 + (size_t) i]->tok;
                 }
                 if (!m.step_multi(sv.data(), tv.data(), bsz, err)) {
+                    if (gpu_fatal_text(err)) die_gpu_fatal(err);
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
                     for (int i = 0; i < bsz; ++i) {
                         nospec_need[b0 + (size_t) i]->finish = "cancel";
@@ -3125,6 +3139,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const bool try_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
             if (!round(m, a.tok, room, try_spec, a.r.conf >= 0 ? a.r.conf : conf_min, a.r.temperature, a.r.top_p,
                        a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off, acc, err, a.r.cum)) {
+                if (gpu_fatal_text(err)) die_gpu_fatal(err);
                 std::fprintf(stderr, "ds4: %s\n", err.c_str());
                 a.finish = "cancel";
                 a.done = true;
@@ -3156,6 +3171,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             const int spec_share_b = strata::ds4::s19::mixed_spec_share(vmax, nn, n_spec_b, spec_iso.enabled);
             const auto cancel_all = [&] {
+                if (gpu_fatal_text(err)) die_gpu_fatal(err);
                 std::fprintf(stderr, "ds4: %s\n", err.c_str());
                 for (Act* a : need) {
                     a->finish = "cancel";
@@ -3657,6 +3673,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                             pq_p0.pop_front();
                             std::string perr;
                             if (!m.pipe_feed_pass1(ps.slot, perr)) {
+                                if (gpu_fatal_text(perr)) die_gpu_fatal(perr);
                                 std::fprintf(stderr, "ds4: %s\n", perr.c_str());
                                 used[ps.slot] = false;
                                 for (const PfSeg& sg : ps.segs) {
@@ -3688,6 +3705,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                             ? m.pipe_feed_complete(ps.slot, ps.n_samp > 0 ? &toks[0] : nullptr, perr)
                                             : m.pipe_feed_multi_complete(ps.slot, toks.data(), ps.n_samp, perr);
                         if (!ok) {
+                            if (gpu_fatal_text(perr)) die_gpu_fatal(perr);
                             std::fprintf(stderr, "ds4: %s\n", perr.c_str());
                             for (const PfSeg& sg : ps.segs) {
                                 sg.act->finish = "cancel";
@@ -3849,6 +3867,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                                                       seeds.data(), ctrs.data(), perr, pipe_wf);
                                 }
                                 if (!ok_sub) {
+                                    if (gpu_fatal_text(perr)) die_gpu_fatal(perr);
                                     std::fprintf(stderr, "ds4: %s\n", perr.c_str());
                                     for (const PfSeg& sg : segs) {
                                         sg.act->finish = "cancel";

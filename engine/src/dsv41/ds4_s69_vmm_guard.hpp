@@ -337,6 +337,7 @@ struct VmmRegionEntry {
     uint64_t va_start = 0;
     size_t va_bytes = 0;
     size_t mapped_chunks = 0;
+    size_t used_bytes = 0;
     size_t gran = 0;
     size_t row_bytes = 0;
     int ratio = 1;
@@ -418,6 +419,13 @@ inline std::string format_vmm_region_line(const VmmRegionEntry& e) {
             "ds4 vmm_dump: kind=shared_pfx dev=%d va=0x%llx..0x%llx chunks=%zu gran=%zu pfx_pos=%lld",
             e.dev_idx, (unsigned long long) e.va_start, (unsigned long long) (e.va_start + e.va_bytes),
             e.mapped_chunks, e.gran, (long long) e.pfx_pos);
+    } else if (e.kind == VmmRegionKind::kDenseArena && e.used_bytes > 0) {
+        std::snprintf(
+            buf, sizeof(buf),
+            "ds4 vmm_dump: kind=%s dev=%d va=0x%llx..0x%llx mapped=%zuB used=%zuB gran=%zu",
+            vmm_region_kind_name(e.kind), e.dev_idx,
+            (unsigned long long) e.va_start, (unsigned long long) (e.va_start + e.va_bytes),
+            e.mapped_chunks * (e.gran > 0 ? e.gran : 1u), e.used_bytes, e.gran);
     } else {
         std::snprintf(
             buf, sizeof(buf),
@@ -426,6 +434,69 @@ inline std::string format_vmm_region_line(const VmmRegionEntry& e) {
             (unsigned long long) e.va_start, (unsigned long long) (e.va_start + e.va_bytes),
             e.mapped_chunks * (e.gran > 0 ? e.gran : 1u), e.gran);
     }
+    return std::string(buf);
+}
+
+struct DenseScratchDumpView {
+    int dev_idx = -1;
+    uint64_t mext_va = 0;
+    size_t mext_bytes = 0;
+    uint64_t mscr_va = 0;
+    size_t mscr_bytes = 0;
+    int mscr_max_t = 0;
+    int mscr_cap = 0;
+    uint64_t v8_done_va = 0;
+    bool spill_valid = false;
+    bool spill_tp_shared = false;
+    uint64_t spill_ckv_va = 0;
+    uint64_t spill_sel_va = 0;
+    size_t spill_ckv_off = 0;
+    size_t spill_sel_off = 0;
+    int spill_kcap = 0;
+    uint64_t spill_mask = 0;
+    uint64_t spill_hits = 0;
+    uint64_t spill_misses = 0;
+};
+
+inline std::string format_dense_scratch_line(const DenseScratchDumpView& v) {
+    char buf[512];
+    std::snprintf(
+        buf, sizeof(buf),
+        "ds4 vmm_dump: kind=dense_scratch dev=%d mext=0x%llx..0x%llx(%zuB) "
+        "mscr=0x%llx..0x%llx(%zuB,max_t=%d,cap=%d) v8_done=0x%llx "
+        "spill_cache(valid=%d,tp=%d,ckv=0x%llx,sel=0x%llx,off=%zu/%zu,kcap=%d,mask=0x%llx,h=%llu,m=%llu)",
+        v.dev_idx,
+        (unsigned long long) v.mext_va, (unsigned long long) (v.mext_va + v.mext_bytes), v.mext_bytes,
+        (unsigned long long) v.mscr_va, (unsigned long long) (v.mscr_va + v.mscr_bytes), v.mscr_bytes,
+        v.mscr_max_t, v.mscr_cap,
+        (unsigned long long) v.v8_done_va,
+        v.spill_valid ? 1 : 0, v.spill_tp_shared ? 1 : 0,
+        (unsigned long long) v.spill_ckv_va, (unsigned long long) v.spill_sel_va,
+        v.spill_ckv_off, v.spill_sel_off, v.spill_kcap,
+        (unsigned long long) v.spill_mask,
+        (unsigned long long) v.spill_hits, (unsigned long long) v.spill_misses);
+    return std::string(buf);
+}
+
+struct SpipeHeadDumpView {
+    int member_idx = -1;
+    int dev_idx = -1;
+    uint64_t draft_ao_va = 0;
+    uint64_t draft_x_va = 0;
+    uint64_t draft_logits_va = 0;
+    int draft_ld = 0;
+};
+
+inline std::string format_spipe_head_line(const SpipeHeadDumpView& v) {
+    char buf[256];
+    std::snprintf(
+        buf, sizeof(buf),
+        "ds4 vmm_dump: kind=spipe_head m=%d dev=%d ao=0x%llx x=0x%llx logits=0x%llx ld=%d",
+        v.member_idx, v.dev_idx,
+        (unsigned long long) v.draft_ao_va,
+        (unsigned long long) v.draft_x_va,
+        (unsigned long long) v.draft_logits_va,
+        v.draft_ld);
     return std::string(buf);
 }
 

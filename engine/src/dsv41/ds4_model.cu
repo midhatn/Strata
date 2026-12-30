@@ -15110,9 +15110,33 @@ struct Model::Impl {
                 e.va_bytes = d.vmm_arena.va_cap;
                 e.gran = d.vmm_arena.gran;
                 e.mapped_chunks = (d.vmm_arena.gran > 0) ? (d.vmm_arena.mapped / d.vmm_arena.gran) : 0u;
+                e.used_bytes = d.vmm_arena.used;
                 std::fprintf(stderr, "%s\n", strata::ds4::s69::format_vmm_region_line(e).c_str());
             }
 #endif
+            if (d.mext != nullptr || d.mscr.rows != nullptr || d.v8_split_done != nullptr) {
+                strata::ds4::s69::DenseScratchDumpView sv{};
+                sv.dev_idx = (int) di;
+                sv.mext_va = (uint64_t) (uintptr_t) d.mext;
+                sv.mext_bytes = d.mext != nullptr ? (size_t) ma_rows_max(g.win) * (size_t) g.hd * sizeof(uint16_t) : 0u;
+                sv.mscr_va = (uint64_t) (uintptr_t) d.mscr.rows;
+                sv.mscr_bytes = d.mscr.rows != nullptr
+                    ? (size_t) d.mscr.max_t * (size_t) d.mscr.cap * (size_t) g.hd * sizeof(uint16_t) : 0u;
+                sv.mscr_max_t = d.mscr.max_t;
+                sv.mscr_cap = d.mscr.cap;
+                sv.v8_done_va = (uint64_t) (uintptr_t) d.v8_split_done;
+                sv.spill_valid = d.spill_cache.valid;
+                sv.spill_tp_shared = d.spill_cache.key.tp_shared;
+                sv.spill_ckv_va = (uint64_t) (uintptr_t) d.spill_cache.ckv_base;
+                sv.spill_sel_va = (uint64_t) (uintptr_t) d.spill_cache.sel_base;
+                sv.spill_ckv_off = d.spill_cache.plan.ckv_offset_b;
+                sv.spill_sel_off = d.spill_cache.plan.sel_offset_b;
+                sv.spill_kcap = d.spill_cache.plan.kcap;
+                sv.spill_mask = d.spill_cache.key.spilled_mask;
+                sv.spill_hits = d.spill_cache.hits;
+                sv.spill_misses = d.spill_cache.misses;
+                std::fprintf(stderr, "%s\n", strata::ds4::s69::format_dense_scratch_line(sv).c_str());
+            }
             if (d.tail != nullptr && d.tail_bytes > 0) {
                 strata::ds4::s69::VmmRegionEntry e{};
                 e.kind = strata::ds4::s69::VmmRegionKind::kTail;
@@ -15122,6 +15146,19 @@ struct Model::Impl {
                 e.gran = 1u;
                 e.mapped_chunks = d.tail_bytes;
                 std::fprintf(stderr, "%s\n", strata::ds4::s69::format_vmm_region_line(e).c_str());
+            }
+        }
+        if (!spipe_hd.empty() && head_dev >= 0 && (size_t) head_dev < devs.size()) {
+            const std::vector<int>& hg = groups[(size_t) devs[(size_t) head_dev].grp].mem;
+            for (size_t m = 0; m < spipe_hd.size() && m < hg.size(); ++m) {
+                strata::ds4::s69::SpipeHeadDumpView hv{};
+                hv.member_idx = (int) m;
+                hv.dev_idx = hg[m];
+                hv.draft_ao_va = (uint64_t) (uintptr_t) spipe_hd[m].draft_ao;
+                hv.draft_x_va = (uint64_t) (uintptr_t) spipe_hd[m].draft_x;
+                hv.draft_logits_va = (uint64_t) (uintptr_t) spipe_hd[m].draft_logits;
+                hv.draft_ld = spipe_hd[m].draft_ld;
+                std::fprintf(stderr, "%s\n", strata::ds4::s69::format_spipe_head_line(hv).c_str());
             }
         }
 #if STRATA_DS4_HAS_VMM
@@ -30090,6 +30127,7 @@ struct Model::Impl {
         for (auto& w : workers) w->wait();
         for (const std::string& e : errs)
             if (!e.empty()) {
+                if (is_fatal_cuda_err_text(e)) dump_vmm_va_table("forward_par_wp");
                 err = e;
                 return false;
             }
@@ -30129,6 +30167,7 @@ struct Model::Impl {
         for (auto& w : workers) w->wait();
         for (const std::string& e : errs)
             if (!e.empty()) {
+                if (is_fatal_cuda_err_text(e)) dump_vmm_va_table("forward_par");
                 err = e;
                 return false;
             }
@@ -34704,6 +34743,7 @@ struct Model::Impl {
         const bool use_sep = (pipe_live_n > 0 && !spipe_hd.empty());
         const bool ok = use_sep ? spipe_draft_multi_(sv, ys, n, out, conf, err)
                                 : draft_multi_(sv, ys, n, out, conf, err);
+        if (!ok && is_fatal_cuda_err_text(err)) dump_vmm_va_table(use_sep ? "spipe_draft_multi" : "draft_multi");
         h_emb = saved_emb;
         if (!was_parked) seq_unpark();
         if (ok) {
