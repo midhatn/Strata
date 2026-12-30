@@ -482,6 +482,27 @@ void test_graph_destroy_and_reclaim_policy() {
     CHECK(sync_streams_for_graph_destroy<const void*>(&s1, &s2, &s2, rec) == 2 &&
           synced.size() == 2u && synced[0] == &s1 && synced[1] == &s2,
           "sync_streams_for_graph_destroy deduplicates st_draft == sh_st");
+
+    int s4 = 4;
+    synced.clear();
+    CHECK(sync_streams_for_kv_spill_mutation<const void*>(&s1, &s2, &s3, &s4, rec) == 4 &&
+          synced.size() == 4u && synced[0] == &s1 && synced[1] == &s2 && synced[2] == &s3 && synced[3] == &s4,
+          "sync_streams_for_kv_spill_mutation syncs all 4 distinct streams");
+
+    synced.clear();
+    CHECK(sync_streams_for_kv_spill_mutation<const void*>(&s1, &s1, &s2, &s2, rec) == 2 &&
+          synced.size() == 2u && synced[0] == &s1 && synced[1] == &s2,
+          "sync_streams_for_kv_spill_mutation deduplicates aliased streams");
+
+    synced.clear();
+    CHECK(sync_streams_for_kv_spill_mutation<const void*>(&s1, nullptr, &s3, nullptr, rec) == 2 &&
+          synced.size() == 2u && synced[0] == &s1 && synced[1] == &s3,
+          "sync_streams_for_kv_spill_mutation skips null streams");
+
+    synced.clear();
+    CHECK(sync_streams_for_kv_spill_mutation<const void*>(nullptr, nullptr, nullptr, nullptr, rec) == 0 &&
+          synced.empty(),
+          "sync_streams_for_kv_spill_mutation handles all-null streams");
 }
 
 }  // namespace

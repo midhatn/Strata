@@ -13855,6 +13855,27 @@ struct Model::Impl {
         return true;
     }
 
+    // Wave S70-G: Drain every active device stream (st, sh_st, kv_dma_st, st_draft_alias)
+    // and invalidate per-device YOCO spill_cache before mutating/freeing zero-copy host_spill buffers.
+    void sync_all_devs_for_kv_spill_mutation() {
+        int prev_dev = -1;
+        (void) cudaGetDevice(&prev_dev);
+        for (Dev& d : devs) {
+            if (cudaSetDevice(d.id) == cudaSuccess) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+                (void) strata::ds4::s69::sync_streams_for_kv_spill_mutation(
+                    d.st, d.sh_st, d.kv_dma_st, d.st_draft_alias,
+                    [](cudaStream_t stream) { (void) cudaStreamSynchronize(stream); });
+#else
+                (void) cudaStreamSynchronize(d.st);
+                if (d.kv_dma_st != nullptr) (void) cudaStreamSynchronize(d.kv_dma_st);
+#endif
+            }
+            d.spill_cache.invalidate();
+        }
+        if (prev_dev >= 0) (void) cudaSetDevice(prev_dev);
+    }
+
     bool kv_vmm_grow_spill_slot(int s, int64_t need_pos, std::string& err) {
         SeqState& q = sqs[(size_t) s];
         const int64_t pfx_pos = q.pfx_pos;
@@ -13873,11 +13894,7 @@ struct Model::Impl {
                 }
             }
         if (!need_any) return true;
-        for (Dev& d : devs) {
-            cudaSetDevice(d.id);
-            (void) cudaStreamSynchronize(d.st);
-            if (d.kv_dma_st != nullptr) (void) cudaStreamSynchronize(d.kv_dma_st);
-        }
+        sync_all_devs_for_kv_spill_mutation();
         bool mutated = false;
         struct MirrorGuard {
             Impl* self;
@@ -13921,11 +13938,7 @@ struct Model::Impl {
     bool kv_vmm_spill_slot(int s, int64_t need_pos, std::string& err) {
         if (s < 0 || (size_t) s >= sqs.size() || kv_slot_spilled[(size_t) s]) return true;
         const strata::ds4::vmm::Api& a = strata::ds4::vmm::api();
-        for (Dev& d : devs) {
-            cudaSetDevice(d.id);
-            (void) cudaStreamSynchronize(d.st);
-            if (d.kv_dma_st != nullptr) (void) cudaStreamSynchronize(d.kv_dma_st);
-        }
+        sync_all_devs_for_kv_spill_mutation();
         SeqState& q = sqs[(size_t) s];
         const int64_t pfx_pos = q.pfx_pos;
         bool mutated = false;
@@ -13996,11 +14009,7 @@ struct Model::Impl {
     bool kv_vmm_spill_ckv_only(int s, int64_t need_pos, std::string& err, const char* reason = nullptr) {
         if (s < 0 || (size_t) s >= sqs.size() || kv_slot_spilled[(size_t) s] || kv_ckv_spilled[(size_t) s]) return true;
         const strata::ds4::vmm::Api& a = strata::ds4::vmm::api();
-        for (Dev& d : devs) {
-            cudaSetDevice(d.id);
-            (void) cudaStreamSynchronize(d.st);
-            if (d.kv_dma_st != nullptr) (void) cudaStreamSynchronize(d.kv_dma_st);
-        }
+        sync_all_devs_for_kv_spill_mutation();
         SeqState& q = sqs[(size_t) s];
         const int64_t pfx_pos = q.pfx_pos;
         bool mutated = false;
@@ -14068,11 +14077,7 @@ struct Model::Impl {
 
     void kv_vmm_unspill_slot(int s, bool allow_zero_s0 = false) {
         if (s < 0 || (size_t) s >= sqs.size() || (!kv_slot_spilled[(size_t) s] && !kv_ckv_spilled[(size_t) s])) return;
-        for (Dev& d : devs) {
-            cudaSetDevice(d.id);
-            (void) cudaStreamSynchronize(d.st);
-            if (d.kv_dma_st != nullptr) (void) cudaStreamSynchronize(d.kv_dma_st);
-        }
+        sync_all_devs_for_kv_spill_mutation();
         SeqState& q = sqs[(size_t) s];
         auto restore_one = [&](KvVmmBuf& b, uint8_t*& qptr, uint8_t*& sptr, size_t di) {
             if (b.host_spill == nullptr) return;
@@ -14460,11 +14465,7 @@ struct Model::Impl {
         if (!a.ok) return false;
 
         const auto tp0 = std::chrono::steady_clock::now();
-        for (Dev& d : devs) {
-            cudaSetDevice(d.id);
-            (void) cudaStreamSynchronize(d.st);
-            if (d.kv_dma_st != nullptr) (void) cudaStreamSynchronize(d.kv_dma_st);
-        }
+        sync_all_devs_for_kv_spill_mutation();
 
         struct PromotedBuf {
             KvVmmBuf* b;
@@ -14563,6 +14564,7 @@ struct Model::Impl {
         }
 
         // Commit: switch pointers to GPU HBM2 VMM VA & release host spill buffers
+        sync_all_devs_for_kv_spill_mutation();
         for (const PromotedBuf& pb : mapped) {
             kv_host_spill_free(*pb.b);
             pb.b->in_slab = false;

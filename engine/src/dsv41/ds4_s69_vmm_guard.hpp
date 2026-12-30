@@ -565,4 +565,26 @@ inline int sync_streams_for_graph_destroy(StreamT st, StreamT sh_st, StreamT st_
     return count;
 }
 
+// Wave S70-G: Invokes `sync_fn(stream)` once for each unique non-null stream in
+// `{st, sh_st, kv_dma_st, st_draft}` before mutating or freeing zero-copy host-spill buffers.
+template <typename StreamT, typename SyncFn>
+inline int sync_streams_for_kv_spill_mutation(StreamT st, StreamT sh_st, StreamT kv_dma_st, StreamT st_draft,
+                                              SyncFn&& sync_fn) noexcept {
+    StreamT uniq[4] = {nullptr, nullptr, nullptr, nullptr};
+    int n = 0;
+    auto add = [&](StreamT s) {
+        if (s == nullptr) return;
+        for (int i = 0; i < n; ++i) {
+            if (uniq[i] == s) return;
+        }
+        uniq[n++] = s;
+    };
+    add(st);
+    add(sh_st);
+    add(kv_dma_st);
+    add(st_draft);
+    for (int i = 0; i < n; ++i) sync_fn(uniq[i]);
+    return n;
+}
+
 }  // namespace strata::ds4::s69
