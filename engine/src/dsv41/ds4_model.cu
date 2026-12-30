@@ -1236,6 +1236,7 @@ struct Chunk {
         int k = 0, il = 0, rows = 0;
     };
     std::vector<FlStep> fl_sched;            // Wave S68-A2: exact (k, il, rows) execution order (wavefront / batch)
+    size_t fl_sched_idx = 0;                 // Wave S70-D: next unexecuted entry in fl_sched
     std::vector<int> fl_layers, fl_T;        // the device's trunk layers in order; the run's chunk sizes
     int fl_yoco = -1, fl_cut_k = 0, fl_cut_r = 0, fl_per = 0;   // Run::yoco / cut_k / cut_r / per
     strata::ds4::YocoCone fl_cone;
@@ -9729,6 +9730,42 @@ struct Model::Impl {
         }
         return false;
     }
+    // Wave S70-D: when 2-pass wavefront skips chunk >= min_skipped_k on a decode yield (!chunk_go(k)),
+    // prune all unexecuted fl_sched entries with k >= min_skipped_k, and if the pre-armed speculative
+    // layer belongs to a skipped chunk, cleanly drain/discard its speculative items and re-arm the
+    // next surviving scheduled layer (e.g., Pass 1 of an already-started chunk). Zero overhead when
+    // no yield occurs.
+    bool flow_prune_skipped_chunk(Dev& d, Chunk& c, int min_skipped_k, std::string& err) {
+        if (!c.flow || c.fl_sched.empty()) return true;
+        strata::ds4::s70::prune_fl_sched_from_chunk(c.fl_sched, c.fl_sched_idx, min_skipped_k);
+        if (c.spec_k < min_skipped_k) return true;
+        const size_t keep_n = (c.spec_begin >= c.base) ? (c.spec_begin - c.base) : 0u;
+        if (c.items.size() > keep_n || c.n_read > c.spec_begin || c.n_dma > c.spec_begin) {
+            for (size_t i = c.spec_begin; i < c.n_read; ++i)
+                while (fit(c, i).left.load(std::memory_order_acquire) != 0) c.io->wait_any(500);
+            if (c.cs != nullptr) {
+                CK(cudaSetDevice(d.id));
+                CK(cudaStreamSynchronize(c.cs));
+            }
+            while (c.items.size() > keep_n) {
+                if (c.items.back().stage >= 0 && c.n_file > 0) --c.n_file;
+                c.items.pop_back();
+            }
+            c.n_read = std::min(c.n_read, c.spec_begin);
+            c.n_dma = std::min(c.n_dma, c.spec_begin);
+            std::fill(c.stage_item.begin(), c.stage_item.end(), -1);
+        }
+        c.it_spec -= std::min<uint64_t>(c.it_spec, (uint64_t) std::max(0, c.n_spec));
+        c.spec_k = -1;
+        c.spec_il = -1;
+        c.n_spec = 0;
+        if (c.fl_sched_idx < c.fl_sched.size()) {
+            const Chunk::FlStep& nx = c.fl_sched[c.fl_sched_idx];
+            flow_spec(c, nx.k, nx.il, nx.rows);
+            if (!flow_pump(c, err)) return false;
+        }
+        return true;
+    }
     // the reads (in order, each into its staging slot once that slot's last DMA is done) and the DMAs (in order, each
     // into its ring slot once that slot's last use is queued: the copy stream waits for it) as far as they can go now
     bool flow_pump(Chunk& c, std::string& err) {
@@ -9950,8 +9987,29 @@ struct Model::Impl {
         }
         flow_rest(c, k, L0.il, b, T);
         const size_t lb = c.spec_begin, le = c.base + c.items.size(), n_lay = le - lb;
-        int k2 = 0, il2 = 0;
-        if (flow_next(c, k, L0.il, k2, il2)) flow_spec(c, k2, il2, fl_rows(c, k2, il2));
+        if (!c.fl_sched.empty()) {
+            if (c.fl_sched_idx < c.fl_sched.size() &&
+                c.fl_sched[c.fl_sched_idx].k == k && c.fl_sched[c.fl_sched_idx].il == L0.il) {
+                ++c.fl_sched_idx;
+            }
+            if (c.fl_sched_idx < c.fl_sched.size()) {
+                const Chunk::FlStep& nx = c.fl_sched[c.fl_sched_idx];
+                flow_spec(c, nx.k, nx.il, nx.rows);
+            } else {
+                c.spec_k = c.spec_il = -1;
+                c.n_spec = 0;
+                c.spec_begin = le;
+            }
+        } else {
+            int k2 = 0, il2 = 0;
+            if (flow_next(c, k, L0.il, k2, il2)) {
+                flow_spec(c, k2, il2, fl_rows(c, k2, il2));
+            } else {
+                c.spec_k = c.spec_il = -1;
+                c.n_spec = 0;
+                c.spec_begin = le;
+            }
+        }
         const size_t R = (size_t) c.ring_n, bmax = std::max<size_t>(1, R / 2);
         int v_done = 0;
         while (c.n_comp < le) {
@@ -26605,6 +26663,7 @@ struct Model::Impl {
             c.fl_per = run.per;
             c.fl_cone = run.cone;
             c.fl_sched.clear();
+            c.fl_sched_idx = 0;
             if (!c.lm && (use_2p_wf || run.batched)) {
                 c.fl_sched.reserve(wave_steps.size() * c.fl_layers.size());
                 for (const auto& ws : wave_steps) {
@@ -26617,6 +26676,8 @@ struct Model::Impl {
                 }
             }
             c.spec_k = c.spec_il = -1;
+            c.n_spec = 0;
+            c.spec_begin = 0;
             c.wait_ms = 0;
             c.it_file = c.it_ram = c.it_spec = c.it_spec_unused = c.it_lc = 0;
             c.lc_il = -1;
@@ -26974,6 +27035,7 @@ struct Model::Impl {
                 if (!chunk_go(k)) {
                     if (use_2p_wf) {
                         chunk_skipped[(size_t) k] = 1;
+                        if (!flow_prune_skipped_chunk(d, c, k, err)) return false;
                         continue;
                     }
                     for (int sidx : yoco_defer_list) (void) drain_yoco_sr(sidx, k, true, false);

@@ -1,3 +1,4 @@
+#include "ds4_s68_prefill.hpp"
 #include "ds4_s70_prefill.hpp"
 
 #include <atomic>
@@ -114,10 +115,91 @@ void test_yield_backpressure_abortable() {
 
 }   // namespace
 
+void test_wavefront_yield_fl_sched_prune_and_rearm() {
+    using namespace strata::ds4::s68;
+    using namespace strata::ds4::s70;
+
+    struct Step { int k = 0, il = 0, rows = 0; };
+
+    // Simulate CUDA0 owning Pass-0 layers [0..5] and Pass-1 layers [21..26] under W=4 wavefront
+    // across multiple chunk counts, YOCO kv_only cutoffs, and yield cutoffs halt_k.
+    const std::vector<int> fl_layers = {0, 1, 2, 3, 4, 5, 21, 22, 23, 24, 25, 26};
+    auto layer_pass = [](int il) { return il >= 21 ? 1 : 0; };
+
+    for (int nk : {2, 3, 4, 6, 8}) {
+        for (int kv_only_p1_below : {0, 1, 2, 4}) {
+            for (int halt_k = 0; halt_k <= nk; ++halt_k) {
+                const auto wave_steps = build_2pass_wavefront_steps(nk, 4);
+                std::vector<Step> sched;
+                for (const auto& ws : wave_steps) {
+                    for (int il : fl_layers) {
+                        if (ws.pass >= 0 && layer_pass(il) != ws.pass) continue;
+                        if (layer_pass(il) == 1 && ws.k < kv_only_p1_below) continue;
+                        sched.push_back({ws.k, il, 1024});
+                    }
+                }
+                size_t idx = 0;
+                int spec_k = -1, spec_il = -1;
+                if (!sched.empty()) {
+                    spec_k = sched[0].k;
+                    spec_il = sched[0].il;
+                }
+                std::vector<char> chunk_skipped((size_t) nk, 0);
+                int executed_layers = 0;
+
+                for (const auto& ws : wave_steps) {
+                    const int k = ws.k;
+                    if (ws.pass == 1 && chunk_skipped[(size_t) k]) continue;
+                    if (ws.pass <= 0 && k >= halt_k) {
+                        chunk_skipped[(size_t) k] = 1;
+                        prune_fl_sched_from_chunk(sched, idx, k);
+                        if (spec_k >= k) {
+                            spec_k = spec_il = -1;
+                            if (idx < sched.size()) {
+                                spec_k = sched[idx].k;
+                                spec_il = sched[idx].il;
+                            }
+                        }
+                        continue;
+                    }
+                    for (int il : fl_layers) {
+                        if (ws.pass >= 0 && layer_pass(il) != ws.pass) continue;
+                        if (layer_pass(il) == 1 && k < kv_only_p1_below) continue;
+                        // Exact invariant checked by flow_layer(): MUST NEVER go out of step!
+                        EXPECT_EQ(spec_k, k);
+                        EXPECT_EQ(spec_il, il);
+                        EXPECT_TRUE(idx < sched.size());
+                        if (idx < sched.size()) {
+                            EXPECT_EQ(sched[idx].k, k);
+                            EXPECT_EQ(sched[idx].il, il);
+                            ++idx;
+                        }
+                        if (idx < sched.size()) {
+                            spec_k = sched[idx].k;
+                            spec_il = sched[idx].il;
+                        } else {
+                            spec_k = spec_il = -1;
+                        }
+                        ++executed_layers;
+                    }
+                }
+                // Every surviving scheduled layer was consumed cleanly and spec is disarmed.
+                EXPECT_EQ(idx, sched.size());
+                EXPECT_EQ(spec_k, -1);
+                EXPECT_EQ(spec_il, -1);
+                const int expected_p0 = std::min(nk, halt_k) * 6;
+                const int expected_p1 = std::max(0, std::min(nk, halt_k) - kv_only_p1_below) * 6;
+                EXPECT_EQ(executed_layers, expected_p0 + expected_p1);
+            }
+        }
+    }
+}
+
 int main() {
     test_bounds_ev_guard();
     test_legacy_and_adaptive_chunk_planner();
     test_yield_backpressure_abortable();
+    test_wavefront_yield_fl_sched_prune_and_rearm();
     if (g_fail != 0) {
         std::fprintf(stderr, "ds4_s70_prefill_test: %d FAILED\n", g_fail);
         return 1;

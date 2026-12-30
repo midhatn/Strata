@@ -13,9 +13,12 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <thread>
+#include <vector>
 
 namespace strata::ds4::s70 {
 
@@ -92,6 +95,23 @@ inline YieldBackpressureOutcome wait_yield_backpressure_abortable(
         if (sleep_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
         else std::this_thread::yield();
     }
+}
+
+// S70-D: Prunes all unexecuted flow-schedule entries for chunks >= min_skipped_k
+// starting at cursor `sched_idx` (preserving already-executed prefix [0, sched_idx)).
+// Returns the number of removed entries.
+template <typename Step>
+inline size_t prune_fl_sched_from_chunk(std::vector<Step>& sched,
+                                        size_t sched_idx,
+                                        int min_skipped_k) {
+    if (sched_idx >= sched.size()) return 0u;
+    auto first = sched.begin() + static_cast<std::ptrdiff_t>(sched_idx);
+    auto new_end = std::remove_if(first, sched.end(), [min_skipped_k](const Step& st) {
+        return st.k >= min_skipped_k;
+    });
+    const size_t removed = static_cast<size_t>(std::distance(new_end, sched.end()));
+    sched.erase(new_end, sched.end());
+    return removed;
 }
 
 }   // namespace strata::ds4::s70
