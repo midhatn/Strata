@@ -36,6 +36,7 @@ import contextlib
 import collections
 import base64
 import hashlib
+import secrets
 import hmac
 import codecs
 import itertools
@@ -401,6 +402,7 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             continuation_of, CONTINUE_KEY)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
+from serve.fifo_lock import FifoLock  # noqa: E402
 from serve.hy4_flash_pictures import Hy4FlashPictures
 from serve import runconfig  # noqa: E402
 from serve import expert_heat  # noqa: E402
@@ -1175,6 +1177,7 @@ class StrataEngine:
         ready_window = ENGINE_READY_S                    # (read once: a config's engine_ready_s is applied before this start)
         ready_deadline = None if ready_window is None else ReadyDeadline(ready_window, self._ready_signs)
         timed_out = False
+        ready_err: list[str] = []
         while True:
             left = None if ready_deadline is None else ready_deadline.left()
             if left is not None and left <= 0:
@@ -1188,6 +1191,16 @@ class StrataEngine:
                 break
             if line.startswith("INFO "):
                 self._update_info(line)
+            elif line.startswith("ERR"):
+                clean_line = line.rstrip()
+                ready_err.append(clean_line)
+                self.last_err = (clean_line[4:].strip() if clean_line.startswith("ERR") else clean_line)
+                if self.log not in (None, subprocess.DEVNULL):
+                    try:
+                        self.log.write(f"[strata] {time.strftime('%Y-%m-%d %H:%M:%S')} native {clean_line}\n")
+                        self.log.flush()
+                    except (OSError, ValueError):
+                        pass
             if line.startswith("READY"):
                 f = line.split()
                 self.max_context = int(f[1])
@@ -1273,9 +1286,12 @@ class StrataEngine:
             note = "" if timed_out else start_exit_note(proc.returncode, exe)
             tail = start_log_tail(log, log_start)
             lines = [x for x in tail.split("\n")[2:] if x.strip()]
-            if tail and lines and all(x.strip().startswith("[strata]") for x in lines):
+            if tail and lines and all(x.strip().startswith("[strata]") for x in lines) and not ready_err:
                 tail += "\n  (those are the launcher's own lines: the engine itself wrote nothing)"
-            raise EngineDied(why + (f" (see {log})" if log else "") + note +
+            err_suffix = ""
+            if ready_err and ready_err[-1] not in tail:
+                err_suffix = f"\n  engine error: {ready_err[-1]}"
+            raise EngineDied(why + (f" (see {log})" if log else "") + note + err_suffix +
                              start_failure_hint(log, log_start) + tail)
         self.known_ctx = self.max_context   # survives a failed restart: requests keep their limit and restart it
         # (from PR #41, midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
@@ -1931,7 +1947,7 @@ class StrataEngine:
         keys += StrataEngine._penalty_keys(sampling)
         seed = sampling.get("seed")
         if isinstance(seed, int) and seed == -1:        # standard convention: -1 asks for a fresh seed
-            seed = time.time_ns() & 0x7fffffffffffffff or 1
+            seed = secrets.randbits(63) or 1
         if isinstance(seed, int) and seed > 0:
             keys += f" seed={seed}"
         if hy4 or inkling:
@@ -4265,6 +4281,8 @@ class Vision:
         # unload/restart must not close or replace the reader pipe under an active encode.
         self.lock = threading.RLock()
         self.cache: dict[str, tuple[Path, int]] = {}
+        # #13080: exact input digest and canonical cache key of last converted picture (no image bytes)
+        self._last_conversion: tuple[bytes, str] | None = None
         # opt-in (the vision section's "elastic": true, with the config's "vram_elastic"): the encoder starts with the
         # first picture and stops after elastic_idle_s without one; while it runs, the engine's expert cache keeps
         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
@@ -4616,13 +4634,32 @@ class Vision:
             self.spawn, self.fallback, self.on_cpu = self.gpu_spawn, self.cpu_spawn, False
             self.cpu_note = None
 
+    def _cache_hit(self, key: str) -> bool:
+        cached = self.cache.get(key)
+        if cached is not None and Path(cached[0]).is_file():
+            return True
+        self.cache.pop(key, None)
+        return False
+
+    def _picture_key(self, raw: bytes) -> tuple[str, bytes | None, bytes]:
+        digest = hashlib.sha256(raw).digest()
+        raw_key = digest.hex()[:32]
+        if self._cache_hit(raw_key):
+            return raw_key, raw, digest
+        last = self._last_conversion
+        if last is not None and last[0] == digest and self._cache_hit(last[1]):
+            return last[1], None, digest
+        data = self.normalize(raw)
+        key = raw_key if data is raw else hashlib.sha256(data).hexdigest()[:32]
+        return key, data, digest
+
     def all_cached(self, sources: list, *, strict: bool = False) -> bool:
         """Every picture of `sources` was encoded already (a conversation sends its pictures with each turn): no reader has to run.
         `strict` checks every picture and reports an unreadable one instead of treating it as uncached, so an elastic reader is not started for it."""
         try:
             with self.lock:
                 self._ensure_dir()
-                hits = (hashlib.sha256(self.normalize(src if isinstance(src, bytes) else self.load(src))).hexdigest()[:32] in self.cache
+                hits = (self._cache_hit(self._picture_key(src if isinstance(src, bytes) else self.load(src))[0])
                         for src in sources)
                 return all(list(hits)) if strict else all(hits)
         except (ValueError, OSError):
@@ -4844,17 +4881,24 @@ class Vision:
     def encode(self, source: str | bytes, keep=()) -> tuple[Path, int]:
         """-> (embeddings file, number of image tokens).  `source`: what load() reads, or the image's bytes.
         `keep`: files the caller still needs (never evicted by this call)."""
-        data = self.normalize(source if isinstance(source, bytes) else self.load(source))
-        key = hashlib.sha256(data).hexdigest()[:32]
+        raw = source if isinstance(source, bytes) else self.load(source)
+        key, data, digest = self._picture_key(raw)
         with self.lock:
             if self._ensure_dir() and self.alive():
                 self.restart()              # #5755: that reader's cwd is the removed folder, so the file written below is
                                             # invisible to it and every picture would fail until the server is restarted
             if key in self.cache:
-                self.cache[key] = self.cache.pop(key)                  # most recently used last
-                return self.cache[key]
+                cached = self.cache[key]
+                if Path(cached[0]).is_file():
+                    if data is not raw:
+                        self._last_conversion = (digest, key)
+                    self.cache[key] = self.cache.pop(key)              # most recently used last
+                    return cached
+                self.cache.pop(key, None)
             if self.proc is None or self.proc.stdin is None:           # an elastic encoder not started yet, or one that was unloaded
                 raise ValueError("the picture reader is not running")
+            if data is None:
+                data = self.normalize(raw)
             img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
             img.write_bytes(data)
             try:
@@ -4878,6 +4922,8 @@ class Vision:
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
             self.cache[key] = (out, int(line.split()[1]))
+            if data is not raw:
+                self._last_conversion = (digest, key)
             self.warn_if_over_limit(self.cache[key][1])
             if not self.cache_batches:
                 held = {str(p) for p in keep} | {str(out)}
@@ -6767,7 +6813,7 @@ class Service:
         self.shared_path = None                       # where they are kept between starts (next to the config)
         self.config_effort = None                     # #1641: the config's "reasoning_effort": the level for requests with none
         self.keep_awake = None                        # #1727 (opt-in): serve.keepawake.KeepAwake, the config's "prevent_sleep"
-        self.fifo = threading.Lock()
+        self.fifo = FifoLock()                        # #11411: strict arrival-order turn lock
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
@@ -7155,13 +7201,14 @@ class Service:
             with self.fifo:
                 yield
             return
+        since = time.perf_counter()
         while True:
             if cancel is not None and cancel.is_set():
                 raise QueueCancelled("the client disconnected while waiting for the engine")
             left = deadline - time.monotonic()
             if left <= 0:
                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-            if self.fifo.acquire(timeout=min(0.1, left)):
+            if self.fifo.acquire(timeout=min(0.1, left), since=since):
                 break
         try:
             if cancel is not None and cancel.is_set():
@@ -8492,7 +8539,8 @@ class Service:
         if cancel is None:
             self.fifo.acquire()
         else:
-            while not self.fifo.acquire(timeout=0.25):
+            since = time.perf_counter()
+            while not self.fifo.acquire(timeout=0.25, since=since):
                 if cancel.is_set():
                     raise ClientGone()
         try:
@@ -9514,7 +9562,7 @@ class Service:
                     left = deadline - time.monotonic() if deadline is not None else QUEUE_BEAT_S
                     if left <= 0:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    got = self.fifo.acquire(timeout=min(QUEUE_BEAT_S, left))
+                    got = self.fifo.acquire(timeout=min(QUEUE_BEAT_S, left), since=waiting)
                     if got:
                         if cancel.is_set():
                             self.fifo.release()
@@ -10714,6 +10762,61 @@ def body_limit() -> int:
     return mib << 20 if mib > 0 else CHUNKED_BODY_MAX
 
 
+
+def _zstd_decompressobj():
+    try:
+        from compression import zstd  # noqa: F401
+        return zstd.decompressobj()
+    except (ImportError, AttributeError):
+        pass
+    try:
+        import zstandard
+        return zstandard.ZstdDecompressor().decompressobj()
+    except ImportError:
+        return None
+
+
+def decompress_body(raw: bytes, encoding: str, limit: int) -> bytes:
+    """#12842: decode Content-Encoding (zstd/gzip/deflate) bounded by limit."""
+    enc = encoding.split(",")[-1].strip().lower()
+    if not raw or enc in ("", "identity"):
+        return raw
+    import zlib
+    if enc == "zstd":
+        d = _zstd_decompressobj()
+        if d is None:
+            raise BadBody(415, "the request body is zstd-compressed and this server has no zstd decoder")
+        out = bytearray()
+        for i in range(0, len(raw), 1 << 20):
+            out += d.decompress(raw[i:i + (1 << 20)])
+            if len(out) > limit:
+                raise BadBody(413, f"the decompressed request body is larger than {limit >> 20} MiB "
+                                   "(STRATA_MAX_BODY_MIB raises the limit)")
+        if not getattr(d, "eof", True):
+            raise BadBody(400, "the zstd request body ended early")
+        return bytes(out)
+    if enc in ("gzip", "x-gzip"):
+        obj = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    elif enc == "deflate":
+        obj = zlib.decompressobj()
+    else:
+        raise BadBody(415, f"unsupported Content-Encoding: {encoding.strip() or enc}")
+    try:
+        out = obj.decompress(raw, limit + 1)
+    except zlib.error:
+        if enc != "deflate":
+            raise BadBody(400, f"the {enc} request body does not decode") from None
+        obj, out = zlib.decompressobj(-zlib.MAX_WBITS), b""
+        try:
+            out = obj.decompress(raw, limit + 1)
+        except zlib.error:
+            raise BadBody(400, "the deflate request body does not decode") from None
+    if len(out) > limit:
+        raise BadBody(413, f"the decompressed request body is larger than {limit >> 20} MiB "
+                           "(STRATA_MAX_BODY_MIB raises the limit)")
+    return out
+
+
 class _ChunkedWriter:
     """Wrap a socket `wfile` to emit RFC 9112 chunked transfer encoding for SSE responses (#8121)."""
 
@@ -10910,18 +11013,21 @@ def make_handler(svc: Service):
             self.body_read = True
             limit = body_limit()
             if self._chunked():
-                return self._read_chunked(limit)
-            try:
-                length = int(self.headers.get("Content-Length", 0))
-            except ValueError:
-                raise BadBody(400, "invalid Content-Length") from None
-            if length < 0:
-                raise BadBody(400, "invalid Content-Length")
-            if length > limit:
-                self.close_connection = True               # the body is not read: the connection ends with the answer
-                raise BadBody(413, f"the request body is larger than {limit >> 20} MiB "
-                                   "(STRATA_MAX_BODY_MIB raises the limit)")
-            return self.rfile.read(length)
+                raw = self._read_chunked(limit)
+            else:
+                try:
+                    length = int(self.headers.get("Content-Length", 0))
+                except ValueError:
+                    raise BadBody(400, "invalid Content-Length") from None
+                if length < 0:
+                    raise BadBody(400, "invalid Content-Length")
+                if length > limit:
+                    self.close_connection = True               # the body is not read: the connection ends with the answer
+                    raise BadBody(413, f"the request body is larger than {limit >> 20} MiB "
+                                       "(STRATA_MAX_BODY_MIB raises the limit)")
+                raw = self.rfile.read(length)
+            enc = self.headers.get("Content-Encoding", "")
+            return decompress_body(raw, enc, limit) if enc else raw
 
         def _drain_body(self):
             """An answer sent before the body was read (a 401, a 403, /load, a method with no handler) must not close
@@ -12338,7 +12444,7 @@ def make_handler(svc: Service):
                 if not self._own_page("MCP tools can be used"):   # tools run with the user's rights on this PC
                     return
                 svc.mcp.wait(10)                                  # servers still starting (only right after start)
-                extra = svc.mcp.template_tools(exclude=own)       # the request's own tools win a name clash
+                extra = svc.mcp.template_tools(exclude=own, messages=messages)  # #11207 per-turn MCP routing
                 use_mcp = bool(extra)
                 tools = (tools or []) + extra or None
             if force and use_mcp:
@@ -13796,7 +13902,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         except (OSError, ValueError):
             pass
         try:
-            tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None, normalizer=tcfg.get("normalizer"))
+            tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None,
+                               normalizer=tcfg.get("normalizer"), ignore_merges=tcfg.get("ignore_merges"))
         except ST.UnknownPreTokenizer as e:             # a model with its own splitting rule: stop here, never split with another's
             ap.error(f"the model's tokenizer ({tpath}): {e}")
     if a.engine == "strata" and not cfg.get("arch") and arch_from_tokenizer(None, tcfg.get("pre")):

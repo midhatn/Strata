@@ -101,6 +101,8 @@
 #include "strata/dsv41/moe_win.hpp"
 #include "strata/dsv41/sampler.hpp"
 #include "ds4_s69_splitv_sample.cuh"
+#include "ds4_s71_dspark_keep.hpp"
+#include "ds4_s71_sink_guard.hpp"
 #if defined(STRATA_USE_HIP)
 #include "wmma_gemm.h"   // strata_pf_gemm_f16_ld: the RDNA3 WMMA dense GEMM (gemm() prefers it over hipBLAS on gfx11; -Isrc/prefill)
 #endif
@@ -1331,6 +1333,9 @@ struct Layer {
     std::string name;         // "layers.N." or, for the DSpark drafter's blocks, "mtp.N."
     int n_exp = 0, k_exp = 0; // routed experts, and how many a token takes (the drafter's: 128, 3)
     bool mtp = false;         // a DSpark block (index stage = il - n_layers)
+    int dspark_keep = 0;      // S71-E (DS4_DSPARK_KEEP): kept active DSpark experts (0 = unpruned)
+    std::vector<uint8_t> dspark_keep_mask;
+    std::vector<int> dspark_order;
     bool kv_src = false, ix_src = false, owns_k = false, cand_src = false, uses_cand = false;
     int src = -1;      // the kv source whose compressed KV this layer reads (index into Impl::srcs)
     int ik_src = -1;   // the kv source whose index keys its indexer reads
@@ -1339,7 +1344,8 @@ struct Layer {
     float *q_norm = nullptr, *kv_norm = nullptr, *attn_norm = nullptr, *ffn_norm = nullptr, *c_norm = nullptr,
           *ik_norm = nullptr, *sink = nullptr, *hca_fn = nullptr, *hca_scale = nullptr, *hca_base = nullptr,
           *hcf_fn = nullptr, *hcf_scale = nullptr, *hcf_base = nullptr, *gate_bias = nullptr, *eg_w = nullptr,
-          *gate_bias_vl = nullptr;   // (the image tokens' routing bias, with the vision tower)
+          *gate_bias_vl = nullptr,   // (the image tokens' routing bias, with the vision tower)
+          *gate_bias_decode = nullptr;   // S71-F (DS4_SINK_GUARD=1): decode/verify bias with 1214 BOS-sink experts masked
     uint16_t* i_wproj = nullptr;
     float* gate_w = nullptr;   // the router's weights, F32 (DeepSeek's inference computes the gate in F32)
     uint16_t* gate_w_bf16 = nullptr;   // DS4_GATE_BF16=1: lossless BF16 router weights (FP32-accumulated -> 0 ULP)
@@ -1820,8 +1826,21 @@ struct Model::Impl {
                                      hd.sh_out, scratch_b, hd.st);
     }
 #endif
+    strata::ds4::s71::DSparkKeepPlan dspark_keep_plan;
+    bool sink_guard_on = strata::ds4::s71::sink_guard_enabled();
+    strata::ds4::s71::SinkExperts sink_experts;
+    static int eff_exp(const Layer& l) {
+        return (l.mtp && l.dspark_keep > 0) ? l.dspark_keep : l.n_exp;
+    }
+    static bool dspark_pruned(const Layer& l, int e) {
+        return l.mtp && l.dspark_keep > 0 && (size_t) e < l.dspark_keep_mask.size() && l.dspark_keep_mask[(size_t) e] == 0u;
+    }
+    static const float* decode_gate_bias(const Layer& l) {
+        return l.gate_bias_decode != nullptr ? l.gate_bias_decode : l.gate_bias;
+    }
     bool host_free_mtp(const Layer& l) const {
-        return l.mtp && l.n_exp > 0 && l.n_vram >= l.n_exp && l.eg < 0;
+        const int ne = eff_exp(l);
+        return l.mtp && ne > 0 && l.n_vram >= ne && l.eg < 0;
     }
     bool host_free_trunk(const Layer& l) const {
         if (l.mtp || l.cpu_only || l.n_exp <= 0 || l.n_vram < l.n_exp) return false;
@@ -3994,7 +4013,7 @@ struct Model::Impl {
     // columns (outputs: a range of its rows) or of its rows (inputs: a range of each row, whole Q8_0 blocks) - a
     // standalone [n][k] matrix
     bool mat_bf16(Dev& d, const std::string& pre, const Tensor& t, x3::Mat& m, std::string& err, size_t* acct, int part,
-                  int np, bool cols, int rot = 0, int r_at = -1, int r_wd = 0) {
+                  int np, bool cols, int rot = 0, int r_at = -1, int r_wd = 0, uint8_t* dp_in = nullptr) {
         const bool q8 = t.dtype == "Q8_0";
         // a ggml K-quant dense matrix (Q4_K / Q5_K / Q6_K: 256 values a block; the GEMV path of ds4_iq)
         const int ggt = (t.dtype == "Q4_K" || t.dtype == "Q5_K" || t.dtype == "Q6_K") ? gg_type_of(t.dtype) : -1;
@@ -4073,8 +4092,8 @@ struct Model::Impl {
                 out_q8 = true;
             }
         }
-        uint8_t* dp = nullptr;
-        if (!dalloc(d, dp, w.size(), err, acct)) return false;
+        uint8_t* dp = dp_in;
+        if (dp == nullptr && !dalloc(d, dp, w.size(), err, acct)) return false;
         cudaSetDevice(d.id);
         CK(cudaMemcpy(dp, w.data(), w.size(), cudaMemcpyHostToDevice));
         m = x3::Mat{};
@@ -4231,6 +4250,83 @@ struct Model::Impl {
         if (!dalloc(d, p, n, err, acct)) return false;
         cudaSetDevice(d.id);
         CK(cudaMemcpy(p, v.data(), n * 4, cudaMemcpyHostToDevice));
+        return true;
+    }
+    bool read_f32_host(const std::string& name, std::vector<float>& v, std::string& err, size_t want = 0) {
+        const Tensor* t = pk.get(name);
+        if (t == nullptr) {
+            err = name + ": not in the pack";
+            return false;
+        }
+        std::vector<uint8_t> raw(t->bytes);
+        if (!pk.read(*t, raw.data())) {
+            err = name + ": read failed";
+            return false;
+        }
+        size_t n = 0;
+        if (t->dtype == "F32") {
+            n = t->bytes / 4;
+            v.resize(n);
+            std::memcpy(v.data(), raw.data(), n * 4);
+        } else if (t->dtype == "BF16") {
+            n = t->bytes / 2;
+            v.resize(n);
+            const uint16_t* s = (const uint16_t*) raw.data();
+            for (size_t i = 0; i < n; ++i) {
+                uint32_t u = (uint32_t) s[i] << 16;
+                std::memcpy(&v[i], &u, 4);
+            }
+        } else if (t->dtype == "F16") {
+            n = t->bytes / 2;
+            v.resize(n);
+            const uint16_t* s = (const uint16_t*) raw.data();
+            for (size_t i = 0; i < n; ++i) v[i] = f16_to_f32(s[i]);
+        } else {
+            err = name + ": dtype " + t->dtype + " not covered";
+            return false;
+        }
+        if (want > 0 && n != want) {
+            err = name + ": has " + std::to_string(n) + " values, expected " + std::to_string(want);
+            return false;
+        }
+        return true;
+    }
+    bool upload_f32_vec(Dev& d, const std::vector<float>& v, float*& p, std::string& err, size_t* acct) {
+        if (!dalloc(d, p, v.size(), err, acct)) return false;
+        cudaSetDevice(d.id);
+        CK(cudaMemcpy(p, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
+        return true;
+    }
+    // PR #12990 (DS4_PACK_WOA=1): pack Q8_0 wo_a slices of a layer into a single contiguous allocation
+    // (supports both TP=1 ogn=8 and TP=2 ogn>=2 to save driver allocation granularity & allocation count).
+    bool load_wo_a(Dev& d, Layer& l, const std::string& prefix, std::string& err, size_t* acct) {
+        auto name = [&](int i) { return prefix + std::to_string(l.og0 + i); };
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && !defined(STRATA_DS4_SYCL)
+        if (l.ogn >= 2 && l.ogn <= 16 && !l.mtp && env_tri("DS4_PACK_WOA") == 1) {
+            const size_t stride = 1024 * gg::q8_row_bytes(4096);
+            std::array<const Tensor*, 16> slices{};
+            bool pack = true;
+            for (int i = 0; pack && i < l.ogn; ++i) {
+                const Tensor* t = slices[(size_t) i] = pk.get(name(i) + ".weight");
+                pack = t && t->dtype == "Q8_0" && t->shape.size() == 2 && t->shape[0] == 1024 &&
+                       t->shape[1] == 4096 && t->bytes == stride;
+            }
+            if (pack) {
+                uint8_t* base = nullptr;
+                if (dalloc(d, base, stride * (size_t) l.ogn, err, acct)) {
+                    for (int i = 0; i < l.ogn; ++i)
+                        if (!mat_bf16(d, name(i), *slices[(size_t) i], l.wo_a[i], err, acct, 0, 1, true, 0, -1, 0,
+                                      base + stride * (size_t) i))
+                            return false;
+                    return true;
+                }
+                if (cudaGetLastError() != cudaErrorMemoryAllocation) return false;
+                err.clear();
+            }
+        }
+#endif
+        for (int i = 0; i < l.ogn; ++i)
+            if (!mat(d, name(i), l.wo_a[i], err, acct)) return false;
         return true;
     }
     bool f16raw(Dev& d, const std::string& name, uint16_t*& p, std::string& err, size_t* acct) {
@@ -5873,6 +5969,39 @@ struct Model::Impl {
                 return false;
             }
             l.k_exp = l.mtp ? g.d_k : g.k_exp;
+            if (l.mtp && il == g.nl) {
+                if (const char* dk = std::getenv("DS4_DSPARK_KEEP"); dk != nullptr && *dk) {
+                    std::string dk_err;
+                    if (!strata::ds4::s71::load_dspark_keep_plan(dk, g.n_mtp, g.d_n_exp, g.d_k, dspark_keep_plan, dk_err)) {
+                        err = dk_err;
+                        return false;
+                    }
+                    if (dspark_keep_plan.active) {
+                        int tot_keep = 0, tot_all = g.n_mtp * g.d_n_exp;
+                        std::string detail;
+                        for (int s = 0; s < g.n_mtp; ++s) {
+                            const auto& sp = dspark_keep_plan.stages[(size_t) s];
+                            tot_keep += sp.keep_n;
+                            char buf[64];
+                            std::snprintf(buf, sizeof buf, "%sS%d=%d(%.2f%%)", s ? "," : "", s, sp.keep_n, sp.kept_mass * 100.0);
+                            detail += buf;
+                        }
+                        std::fprintf(stderr, "ds4: DS4_DSPARK_KEEP active (%d/%d experts kept: %s; pruned experts masked -1e4f)\n",
+                                     tot_keep, tot_all, detail.c_str());
+                    }
+                }
+            }
+            if (l.mtp && dspark_keep_plan.active) {
+                const auto& sp = dspark_keep_plan.stages[(size_t) (il - g.nl)];
+                l.dspark_keep = sp.keep_n;
+                l.dspark_keep_mask = sp.keep_mask;
+                l.dspark_order = sp.order;
+            }
+            if (!l.mtp && il == 0 && sink_guard_on) {
+                sink_experts = strata::ds4::s71::resolve_sink_experts(g.nl, g.n_exp);
+                std::fprintf(stderr, "ds4: DS4_SINK_GUARD=1 active (%zu BOS-sink (layer,expert) pairs masked on decode/verify only; pos 0 untouched)\n",
+                             sink_experts.size());
+            }
             if (!l.mtp) {   // experts a word takes: --experts N / the faster-mode rule (ds4_experts_rule.hpp), DS4_TOPK=N over both (a test)
                 if (il == 0) {
                     uint64_t vram_all = 0;
@@ -5983,7 +6112,7 @@ struct Model::Impl {
             avail_sum += avail[gi];
         }
         double need_sum = (double) head_b;
-        for (const Layer& l : L) need_sum += (double) l.dense_bytes + (double) l.blob * l.n_exp;
+        for (const Layer& l : L) need_sum += (double) l.dense_bytes + (double) l.blob * eff_exp(l);
         {
             // contiguous layer ranges, each group's share of the total by its free memory
             size_t d = 0;
@@ -5995,7 +6124,7 @@ struct Model::Impl {
                 if (!l.mtp) order.push_back(&l);
             for (Layer* lp : order) {
                 Layer& l = *lp;
-                const double lb = (double) l.dense_bytes + (double) l.blob * l.n_exp;
+                const double lb = (double) l.dense_bytes + (double) l.blob * eff_exp(l);
                 if (cum + lb / 2 > target && d + 1 < groups.size()) {
                     ++d;
                     target += avail[d] / avail_sum * need_sum;
@@ -6018,7 +6147,7 @@ struct Model::Impl {
                     cap[(size_t) gi] = mn * nm;
                 }
                 for (const Layer& l : L)
-                    if (l.mtp) cap[0] -= (double) l.dense_bytes + (double) l.blob * l.n_exp;
+                    if (l.mtp) cap[0] -= (double) l.dense_bytes + (double) l.blob * eff_exp(l);
                 cap[(size_t) G - 1] -= (double) head_b;
                 std::vector<double> pe(NL + 1, 0.0), pd(NL + 1, 0.0);   // prefix sums: experts, dense
                 for (int il = 0; il < NL; ++il) {
@@ -6269,13 +6398,13 @@ struct Model::Impl {
                     }
                     for (const Layer& l : L)
                         if (l.grp == (int) gi && l.nm == 1 && l.dev == di)
-                            load[(size_t) m] += (double) l.blob * (double) l.n_exp;
+                            load[(size_t) m] += (double) l.blob * (double) eff_exp(l);
                 }
                 std::vector<Layer*> tp_layers;
                 for (Layer& l : L)
                     if (l.grp == (int) gi && l.nm == gnm) tp_layers.push_back(&l);
                 std::stable_sort(tp_layers.begin(), tp_layers.end(), [&](const Layer* a, const Layer* b) {
-                    return (double) a->blob * (double) a->n_exp > (double) b->blob * (double) b->n_exp;
+                    return (double) a->blob * (double) eff_exp(*a) > (double) b->blob * (double) eff_exp(*b);
                 });
                 for (Layer* lp : tp_layers) {
                     Layer& l = *lp;
@@ -6284,7 +6413,7 @@ struct Model::Impl {
                     const double sh_b = (double) mat_bytes(l.name + "ffn.shared_experts.w1") +
                                         (double) mat_bytes(l.name + "ffn.shared_experts.w2") +
                                         (double) mat_bytes(l.name + "ffn.shared_experts.w3");
-                    const double tot_b = (double) l.blob * (double) l.n_exp + sh_b;
+                    const double tot_b = (double) l.blob * (double) eff_exp(l) + sh_b;
                     const int p0_asym = (gi == 0 && l.nm == 2) ? strata::ds4::s17::pair0_asym_mode() : 0;
                     int best_rot = (p0_asym > 0) ? 0 : l.frot;
                     if (do_bal_frot && p0_asym == 0) {
@@ -10274,7 +10403,23 @@ struct Model::Impl {
                         f32(d, P + "hc_ffn_base", l.hcf_base, err, acct))) &&
                       ((tp_gate0_grp(l0.grp) && mi > 0) ||
                        (bf16_gate(d, P + "ffn.gate.weight", l.gate_w, l.gate_w_bf16, err, acct, (size_t) l.n_exp * g.dim) &&
-                        f32(d, P + "ffn.gate.bias", l.gate_bias, err, acct, (size_t) l.n_exp) &&
+                        [&]() -> bool {
+                            if (l0.mtp && l0.dspark_keep > 0) {
+                                std::vector<float> bv;
+                                if (!read_f32_host(P + "ffn.gate.bias", bv, err, (size_t) l.n_exp)) return false;
+                                strata::ds4::s71::apply_dspark_prune_bias(bv, dspark_keep_plan.stages[(size_t) (l0.il - g.nl)]);
+                                return upload_f32_vec(d, bv, l.gate_bias, err, acct);
+                            }
+                            if (!f32(d, P + "ffn.gate.bias", l.gate_bias, err, acct, (size_t) l.n_exp)) return false;
+                            if (!l0.mtp && sink_guard_on && !sink_experts.empty()) {
+                                std::vector<float> bv;
+                                if (!read_f32_host(P + "ffn.gate.bias", bv, err, (size_t) l.n_exp)) return false;
+                                if (strata::ds4::s71::mask_sink_layer_bias(bv, l0.il, sink_experts) > 0) {
+                                    if (!upload_f32_vec(d, bv, l.gate_bias_decode, err, acct)) return false;
+                                }
+                            }
+                            return true;
+                        }() &&
                         (l.mtp || img_tok < 0 || pk.get(P + "ffn.gate.bias_vl") == nullptr ||
                          f32(d, P + "ffn.gate.bias_vl", l.gate_bias_vl, err, acct, (size_t) l.n_exp)))) &&
                       mat(d, P + "ffn.shared_experts.w1", l.s1, err, acct, mi, nm, true, l.s_frot,
@@ -10288,8 +10433,7 @@ struct Model::Impl {
                           (nm > 1 && l.s_ffn > 0 && l.s_ffn < g.ff) ? l.s_ffn : 0);
             if (!ok) return false;
             l.sink += (size_t) l.ah0;
-            for (int gi = 0; gi < l.ogn; ++gi)
-                if (!mat(d, A + "wo_a.slice." + std::to_string(l.og0 + gi), l.wo_a[gi], err, acct)) return false;
+            if (!load_wo_a(d, l, A + "wo_a.slice.", err, acct)) return false;
             if (l.kv_src && (!tp_comp0_grp(l0.grp) || (mi & 1) == 0)) {
                 const std::string C = A + "compressor.";
                 if (!mat(d, C + "wkv", l.c_wkv, err, acct) || !f32(d, C + "norm.weight", l.c_norm, err, acct)) return false;
@@ -10613,6 +10757,23 @@ struct Model::Impl {
     bool place_experts(std::string& err) {
         // a lending device (Chunk::borrow) whose experts' room would hardly hold the prompt path's (a GPU with little
         // left for experts, --vram-experts near 0): its own room after all, taken before the experts' as before
+        std::vector<bool> dev_fits_all(devs.size(), false);
+        for (size_t di = 0; di < devs.size() && chunk > 0; ++di) {
+            if (di >= chunks.size() || chunks[di] == nullptr || !chunks[di]->borrow) continue;
+            Dev& d = devs[di];
+            Chunk& c = *chunks[di];
+            cudaSetDevice(d.id);
+            size_t fr = 0, tot = 0;
+            CK(mem_info(&fr, &tot));
+            const double room_e = std::max(0.0, (double) fr - (double) dev_reserve(di)) * o.vram_experts;
+            const size_t need = borrow_need(c, chunk);
+            double dev_exp = 0.0;
+            for (const Layer& l : L)
+                for (int m = 0; m < l.nm; ++m)
+                    if (member(l, m).dev == (int) di && !l.cpu_only)
+                        dev_exp += (double) align256(unit(member(l, m))) * ((double) eff_exp(l) / (double) std::max(1, l.ep));
+            dev_fits_all[di] = (room_e >= dev_exp + (double) need);
+        }
         for (size_t di = 0; di < devs.size() && chunk > 0; ++di) {
             if (di >= chunks.size() || chunks[di] == nullptr || !chunks[di]->borrow) continue;
             Dev& d = devs[di];
@@ -10628,10 +10789,15 @@ struct Model::Impl {
                 for (int m = 0; m < l.nm; ++m)
                     if (member(l, m).dev == (int) di && !l.cpu_only) {
                         if (l.ep > 1) has_ep = true;
-                        dev_exp += (double) align256(unit(member(l, m))) * ((double) l.n_exp / (double) std::max(1, l.ep));
+                        dev_exp += (double) align256(unit(member(l, m))) * ((double) eff_exp(l) / (double) std::max(1, l.ep));
                     }
-            const bool fits_all = room_e >= dev_exp + (double) need;
-            if (!has_ep && !fits_all && room_e >= 2.0 * (double) need) continue;   // (keep own room when all experts + chunk fit, or EP, or too tight to lend)
+            bool grp_fits_all = dev_fits_all[di];
+            if (grp_fits_all && d.grp >= 0 && (size_t) d.grp < groups.size()) {
+                for (int gm : groups[(size_t) d.grp].mem)
+                    if ((size_t) gm < dev_fits_all.size() && !dev_fits_all[(size_t) gm]) grp_fits_all = false;
+            }
+            const bool fits_all = grp_fits_all;
+            if (!has_ep && !fits_all && room_e >= 2.0 * (double) need) continue;   // (keep own room when all group experts + chunk fit, or EP, or too tight to lend)
             // Tight-VRAM safeguard: shrink prompt chunk so borrow stays active (keeping 100% of VRAM for hot experts!)
             if (!has_ep && !fits_all && o.prefill_chunk < 0 && std::getenv("DS4_CHUNK") == nullptr) {
                 int c_shrunk = chunk;
@@ -10721,7 +10887,7 @@ struct Model::Impl {
             if (charged && room < 1e300) {   // (each member's slots charged: the group's share of the room)
                 double all = 0;
                 for (const Layer& l : L)
-                    if (l.grp == (int) gi) all += (double) unit(l) * l.n_exp;
+                    if (l.grp == (int) gi) all += (double) unit(l) * eff_exp(l);
                 const double nm = (double) groups[gi].mem.size(), capped = std::min(budget, room / nm);
                 kept += std::max(0.0, std::min(budget, all) - std::min(capped, all)) * nm;
                 budget = capped;
@@ -10731,7 +10897,7 @@ struct Model::Impl {
             double want = 0, want_mtp = 0;
             for (const Layer& l : L) {
                 if (l.grp != (int) gi || l.cpu_only) continue;
-                if (l.mtp) want_mtp += (double) ucount(l) * l.n_exp;
+                if (l.mtp) want_mtp += (double) ucount(l) * eff_exp(l);
                 else want += (double) ucount(l) * l.n_exp;
             }
             // Keep DSpark's MXFP4 experts in VRAM when >=60% of main experts fit (e.g. PRO 6000 96 GB / GB10 UMA / M5 Max UMA).
@@ -10762,7 +10928,7 @@ struct Model::Impl {
             double budget_t = budget;
             for (Layer& l : L)
                 if (l.grp == (int) gi && l.mtp) {
-                    int fit_m = l.n_exp;
+                    int fit_m = eff_exp(l);
                     for (int m = 0; m < l.nm && (size_t) m < gnm; ++m) {
                         const double um = (double) unit(member(l, m));
                         if (um > 0.0) fit_m = std::min(fit_m, (int) std::floor(std::max(0.0, mem_rem[(size_t) m]) / um));
@@ -11074,7 +11240,7 @@ struct Model::Impl {
             if (tail_bak_on && !commit_charged(d) && cap > 0) {
                 double host_need = 0.0;
                 for (const Layer& l : L)
-                    if (!l.cpu_only && l.n_vram < l.n_exp) host_need += (double) l.blob * (l.n_exp - l.n_vram);
+                    if (!l.cpu_only && l.n_vram < eff_exp(l)) host_need += (double) l.blob * (eff_exp(l) - l.n_vram);
                 const uint64_t av = ram_avail();
                 if (av == ~uint64_t{0} || (double) av >= host_need + (double) cap + (double) kRamMargin) {
                     int tail_numa = -1;
@@ -11256,16 +11422,21 @@ struct Model::Impl {
         }
 #endif
         for (Layer& l : L) {
-            // the hottest experts of the profile first, then by index
+            // the hottest experts of the profile first, then by index (or DS4_DSPARK_KEEP ranked order for pruned DSpark)
             std::vector<int> order((size_t) l.n_exp);
-            std::iota(order.begin(), order.end(), 0);
             const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
-            std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return p[a] > p[b]; });
+            if (l.mtp && l.dspark_keep > 0 && (int) l.dspark_order.size() == l.n_exp) {
+                order = l.dspark_order;
+            } else {
+                std::iota(order.begin(), order.end(), 0);
+                std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return p[a] > p[b]; });
+            }
             l.slot.assign((size_t) l.n_exp, -1);
             l.host.assign((size_t) l.n_exp, nullptr);
+            const int eff_n = eff_exp(l);
             // a layer with experts on both sides keeps one VRAM slot free for the cache's swaps
-            l.n_slots = std::min(l.n_vram, l.n_exp);
-            if (o.expert_cache && l.ep == 1 && l.n_slots >= 2 && l.n_slots < l.n_exp) {   // (every expert fits: nothing to swap)
+            l.n_slots = std::min(l.n_vram, eff_n);
+            if (o.expert_cache && l.ep == 1 && l.n_slots >= 2 && l.n_slots < eff_n) {   // (every expert fits: nothing to swap)
                 const int r = recent_n > 0 && !l.mtp && l.n_slots >= 8
                               ? std::min(recent_n, std::max(0, (l.n_slots - 1) / 4))
                               : 0;
@@ -11336,7 +11507,7 @@ struct Model::Impl {
                 const double sc = sum > 0 ? 512.0 / sum : 0.0;
                 for (int e = 0; e < l.n_exp; ++e) l.heat[(size_t) e] = (float) (p[e] * sc);
             }
-            const int n_host = l.n_exp - l.n_vram;
+            const int n_host = std::max(0, eff_exp(l) - l.n_vram);
             {   // the CPU lane's parts of an expert (in place: the whole expert, its pieces where the file has them)
                 size_t off = 0;
                 for (int r = 0; r < 3; ++r) {
@@ -11549,7 +11720,7 @@ struct Model::Impl {
                 if (l.slot[(size_t) e] >= 0) {
                     for (int r = 0; r < 3; ++r)
                         os::advise(pk.fds[(size_t) l.mx_file[r]], (l.mx_off[r] + (uint64_t) e * l.mx_stride[r]), mx_part_bytes(l, r), false);
-                } else {
+                } else if (!dspark_pruned(l, e)) {
                     warm.push_back({l.il, e, sum > 0 ? p[e] / sum : 0.0});
                 }
             }
@@ -12377,8 +12548,9 @@ struct Model::Impl {
         int nh = 0;
         size_t hb_ = 0;
         for (const Layer& l : L) {
-            nh += l.n_exp - l.n_vram;
-            hb_ += (size_t) (l.n_exp - l.n_vram) * l.blob;
+            const int lh = std::max(0, eff_exp(l) - l.n_vram);
+            nh += lh;
+            hb_ += (size_t) lh * l.blob;
         }
         if (std::getenv("DS4_PLACE_HASH")) {   // debugging: which experts hold a VRAM slot, as one hash (is the placement the same from run to run?)
             uint64_t h = 1469598103934665603ull;
@@ -15388,8 +15560,8 @@ struct Model::Impl {
                     double want0 = 0.0, want1 = 0.0;
                     for (const Layer& l : L)
                         if (l.grp == d.grp && !l.cpu_only && l.nm == 2) {
-                            want0 += (double) unit(member(l, 0)) * (double) l.n_exp;
-                            want1 += (double) unit(member(l, 1)) * (double) l.n_exp;
+                            want0 += (double) unit(member(l, 0)) * (double) eff_exp(l);
+                            want1 += (double) unit(member(l, 1)) * (double) eff_exp(l);
                         }
                     // Also anticipate post-alloc_seqs slab + init_topk_par delta on owner vs peer
                     double post0 = 0.0;
@@ -18159,13 +18331,13 @@ struct Model::Impl {
             for (int64_t x : t->shape) n_el *= (size_t) x;
             return dst == nullptr || read_bf16(*t, n_el, dst);
         };
-        // Vision placement policy: explicit --vision-mode cpu|gpu overrides; default "auto" uses CPU (0 VRAM)
-        // on discrete cards < 22 GiB and GPU on >= 22 GiB discrete cards or UMA/integrated GPUs.
+        // Universal ALL-GPU Dynamic Elastic Vision policy: explicit --vision-mode cpu|gpu overrides; default "auto"
+        // enables elastic GPU vision on ALL discrete GPUs (6..96 GB) + UMA via lazy in-place expert-tail lend
+        // (0 MiB idle VRAM on discrete GPUs; automatic CPU fallback if VRAM + lendable tail cannot fit ViT).
         const bool integ = gpu_integrated(d.id);
-        const bool use_cpu = o.vision_mode == "cpu" ||
-                             (o.vision_mode != "gpu" && !integ && d.total < (22ull << 30));
-        // lazy: the reserve every GPU keeps free is what the tower takes its graphics memory from for a picture turn
-        const int64_t lazy_reserve = !use_cpu && o.vision_lazy && !integ ? o.reserve_mib : -1;
+        const bool use_cpu = (o.vision_mode == "cpu");
+        // lazy on all discrete GPUs (0 MiB startup/idle VRAM; expert-tail lend supplies room when needed)
+        const int64_t lazy_reserve = !use_cpu && o.vision_lazy && !integ ? std::max<int64_t>(o.reserve_mib, 0) : -1;
         if (!vt.load(vg, d.id, read, err, lazy_reserve, use_cpu)) return false;
         if (vt.lazy())
             vt.set_lender([this](size_t bytes, uint8_t*& base, std::string& e) { return vision_lend(bytes, base, e); },
@@ -18204,6 +18376,24 @@ struct Model::Impl {
         std::vector<uint16_t> rows;
         int nh = 0, nw = 0;
         if (!vt.encode(rgb, w, h, rows, nh, nw, err)) return false;
+        // Immediate post-encode VRAM reclaim whenever experts were borrowed or VRAM is partial (0% decode regression);
+        // keep warm ONLY when all experts fit with >= ViT + 1 GiB free or on UMA.
+        if (vt.lazy() && vt.resident()) {
+            bool warm_keep = false;
+            if (!vt.on_loan()) {
+                bool all_res = true;
+                for (const Layer& l : L) {
+                    if (!l.mtp && l.n_slots < l.n_exp) { all_res = false; break; }
+                }
+                if (all_res) {
+                    size_t fb = 0, tb = 0;
+                    if (cudaSetDevice(devs[0].id) == cudaSuccess && cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                        warm_keep = fb >= vt.device_bytes() + (1ull << 30);
+                    }
+                }
+            }
+            if (!warm_keep) vt.release_device();
+        }
         const size_t D = (size_t) g.dim;
         span.resize(((size_t) nh * (nw + 1) + 2) * D);
         uint16_t* o = span.data();
@@ -29069,6 +29259,7 @@ struct Model::Impl {
             toks.push_back(tk[t]);
             ctoks.push_back(ctok(pos + t, tk[t]));
         }
+        slot_held = false;   // #12843: state grows now; prior slot snapshot is no longer current
         warm_end();   // (the last prompt's warm-up: this one streams what it needs)
         CkvStageGuard ckv_stage(this);
         ckv_stage.prepare({{sq_bound, n}}, per);
@@ -32257,7 +32448,7 @@ struct Model::Impl {
                         const bool gate0_sg = (nm == 2) && tp_gate0_grp(l.grp);
                         if (!gate0_sg || mi == 0) {
                             run_gate(l, d.x, D, T, d.glog, s);
-                            route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx,
+                            route_publish(d.glog, decode_gate_bias(l), l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx,
                                           d.rw, d.plan_ptr, nullptr, 0u, s, l.gate_bias_vl, 0ull, 0, 0);
                             strata::ds4::s16::maybe_prune_decode(d.rw, d.plan_ptr, l.k_exp, T, 0ull, s, d.ridx);
                         }
@@ -32527,7 +32718,7 @@ struct Model::Impl {
                     const bool gate0_fg = (nm == 2) && tp_gate0_grp(l.grp);
                     if (!gate0_fg || mi == 0) {
                         run_gate(l, d.x, D, T, d.glog, s);
-                        route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx,
+                        route_publish(d.glog, decode_gate_bias(l), l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx,
                                       d.rw, d.plan_ptr, nullptr, 0u, s, l.gate_bias_vl, 0ull, 0, 0);
                         if (!l.mtp) strata::ds4::s16::maybe_prune_decode(d.rw, d.plan_ptr, l.k_exp, T, 0ull, s, d.ridx);
                     }
@@ -32773,10 +32964,10 @@ struct Model::Impl {
                     float* gl = d.glog_a + (size_t) (a - 1) * kWin * 1024;
                     run_gate(*nx, d.x, D, T, gl, s);   // (normed with the next layer's FFN
                                                                              // weights instead: the same hit rate)
-                    route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, reqs + slot, (a - 1) * kAhead1, s);
+                    route_ahead(gl, decode_gate_bias(*nx), nx->n_exp, m, T, reqs + slot, (a - 1) * kAhead1, s);
                     na[a - 1] = m;
                 }
-                route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
+                route_publish(d.glog, decode_gate_bias(l), l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
                               d.plan_ptr, use_host ? reqs + slot : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0ull : wp.vl, na[0],
                               na[1]);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
@@ -32966,7 +33157,7 @@ struct Model::Impl {
         if (metal_gpu_only && l.n_vram == l.n_exp && l.lay.fmt == gg::kFmtMXFP4 && l.vram_tab != nullptr &&
             dump_s == nullptr && !ds4_dbg("DS4_PHASES") && !ds4_dbg("DS4_DBG_MOE")) {
             run_gate(l, d.x, D, T, d.glog, s);
-            route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
+            route_publish(d.glog, decode_gate_bias(l), l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
                           d.plan_ptr, nullptr, 0u, s, l.gate_bias_vl, l.mtp ? 0ull : wp.vl, 0, 0);
             const int SFF = l.s1.n;
             if (!gg::mv_swiglu(l.s1, l.s3, d.x, T, (size_t) D, g.lim, d.sh, (size_t) SFF, s)) {
@@ -33040,7 +33231,7 @@ struct Model::Impl {
         const uint64_t vl_mask = l.mtp ? 0ull : wp.vl;
         vb.w[0] = (uint32_t) (vl_mask & 0xffffffffull);
         vb.w[1] = (uint32_t) (vl_mask >> 32);
-        route(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, d.ridx, d.rw, s, l.gate_bias_vl,
+        route(d.glog, decode_gate_bias(l), l.n_exp, l.k_exp, T, g.route_scale, d.ridx, d.rw, s, l.gate_bias_vl,
               vl_mask != 0ull ? &vb : nullptr);
         CK(cudaMemcpyAsync(h_idx, d.ridx, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaMemcpyAsync(h_w, d.rw, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, s));
@@ -33062,7 +33253,7 @@ struct Model::Impl {
                 const Layer& nx = L[(size_t) il];
                 if (nx.nm != 1 || nx.lay.fmt != gg::kFmtMXFP4 || nx.gate_bias == nullptr || !has_gate(nx)) break;
                 run_gate(nx, d.x, D, 1, d.glog_a + (size_t) (a - 1) * kWin * 1024, s);
-                route(d.glog_a + (size_t) (a - 1) * kWin * 1024, nx.gate_bias, nx.n_exp, nx.k_exp, 1, g.route_scale, d.ridx_a + (a - 1) * kPicks,
+                route(d.glog_a + (size_t) (a - 1) * kWin * 1024, decode_gate_bias(nx), nx.n_exp, nx.k_exp, 1, g.route_scale, d.ridx_a + (a - 1) * kPicks,
                       d.rw_a + (a - 1) * kPicks, s, nullptr, nullptr);
                 CK(cudaMemcpyAsync(h_idx_a + (a - 1) * kPicks, d.ridx_a + (a - 1) * kPicks, (size_t) kPicks * 4, cudaMemcpyDeviceToHost, s));
                 la_n = a;
@@ -36014,7 +36205,7 @@ struct Model::Impl {
     std::vector<std::string> info_lines() const {
         std::vector<std::string> v;
         int nh = 0;
-        for (const Layer& l : L) nh += l.n_exp - l.n_vram;
+        for (const Layer& l : L) nh += std::max(0, eff_exp(l) - l.n_vram);
         char b[512];
         // kv=fp4: DeepSeek's own cache layout (the compressed KV and the index keys FP4, the window FP8)
         std::snprintf(b, sizeof b, "INFO context=%lld kv=fp4 kv_resident=%lld expert_slots=%d engine_kind=ds4 "

@@ -52,10 +52,10 @@ int main() {
     CHECK(lnl.arch == SyclArch::XeLPG && lnl.sub_group_size == 16 && !lnl.has_xmx_dpas, "Xe-LPG tuning mismatch");
     CHECK(a770.arch == SyclArch::XeHPG && a770.sub_group_size == 16 && a770.has_xmx_dpas, "Xe-HPG tuning mismatch");
 
-    // 4. Vision CPU/GPU policy (< 22 GiB CPU, >= 24 GiB or UMA GPU)
+    // 4. Universal ALL-GPU Dynamic Elastic Vision policy (48445937c: kVisionGpuVramThresholdBytes = 0)
     constexpr uint64_t GiB = 1024ull * 1024ull * 1024ull;
-    CHECK(!resolve_vision_use_gpu(VisionMode::Auto, 12 * GiB, false), "RX 6700 XT 12G must default Vision CPU");
-    CHECK(!resolve_vision_use_gpu(VisionMode::Auto, 20 * GiB, false), "RX 7900 XT 20G must default Vision CPU");
+    CHECK(resolve_vision_use_gpu(VisionMode::Auto, 12 * GiB, false), "RX 6700 XT 12G must default elastic Vision GPU");
+    CHECK(resolve_vision_use_gpu(VisionMode::Auto, 20 * GiB, false), "RX 7900 XT 20G must default elastic Vision GPU");
     CHECK(resolve_vision_use_gpu(VisionMode::Auto, 32 * GiB, false), "R9700 / B70 32G must default Vision GPU");
     CHECK(resolve_vision_use_gpu(VisionMode::Auto, 16 * GiB, true), "UMA must default Vision GPU");
     CHECK(!resolve_vision_use_gpu(VisionMode::Cpu, 128 * GiB, true), "CPU override must win");

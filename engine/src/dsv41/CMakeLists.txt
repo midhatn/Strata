@@ -1451,6 +1451,30 @@ if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s69_splitv_sample_test
   add_test(NAME ds4_s69_splitv_sample_test COMMAND ds4_s69_splitv_sample_test)
 endif()
 
+# Wave S71-E/A pure-CPU DSpark dead-expert pruning + DS4META3 picture slot test (zero GPU required).
+if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s71_dspark_keep_test.cpp")
+  add_executable(ds4_s71_dspark_keep_test "${_dsv41_tests_dir}/ds4_s71_dspark_keep_test.cpp")
+  target_include_directories(ds4_s71_dspark_keep_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_features(ds4_s71_dspark_keep_test PRIVATE cxx_std_20)
+  if(MSVC)
+    target_compile_options(ds4_s71_dspark_keep_test PRIVATE /utf-8)
+  endif()
+  set_target_properties(ds4_s71_dspark_keep_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME ds4_s71_dspark_keep_test COMMAND ds4_s71_dspark_keep_test)
+endif()
+
+# Wave S71-F pure-CPU 1214 BOS-sink router guard test (zero GPU required).
+if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_s71_sink_guard_test.cpp")
+  add_executable(ds4_s71_sink_guard_test "${_dsv41_tests_dir}/ds4_s71_sink_guard_test.cpp")
+  target_include_directories(ds4_s71_sink_guard_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_features(ds4_s71_sink_guard_test PRIVATE cxx_std_20)
+  if(MSVC)
+    target_compile_options(ds4_s71_sink_guard_test PRIVATE /utf-8)
+  endif()
+  set_target_properties(ds4_s71_sink_guard_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME ds4_s71_sink_guard_test COMMAND ds4_s71_sink_guard_test)
+endif()
+
 # Cleanroom multi-vendor backends (Apple Metal + AMD HIP 4-arch + Intel SYCL Xe2).
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dsv41_multivendor.cmake")
   include("${CMAKE_CURRENT_SOURCE_DIR}/dsv41_multivendor.cmake")
